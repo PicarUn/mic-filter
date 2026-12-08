@@ -1,0 +1,62 @@
+# Mic Filter
+
+A Windows desktop app written in Rust that processes your microphone in real time. It runs your mic through a reorderable audio filter chain (noise suppression, high-pass, expander, de-esser, EQ, compressor, limiter) and sends the cleaned audio to any output device, like a virtual cable for Discord or OBS, with optional headphone monitoring.
+
+## Download
+
+Grab the latest `MicFilter.exe` from the [Releases](https://github.com/PicarUn/mic-filter/releases) page.
+
+There is no installer. Put `MicFilter.exe` in its own folder and run it. All config files, presets, backups, and exported test clips stay in that same folder.
+
+## Features
+
+- Noise suppression via RNNoise (`nnnoiseless`) with a max reduction cap, wet/dry blend, optional VAD gate, a 2-second room noise-print capture for steady fan/AC hum, and optional room de-reverb.
+- Reorderable 7-stage filter chain (drag rows to reorder, press 1 through 7 to jump between modules):
+  - High-Pass Filter: 12 or 24 dB/oct Butterworth slope plus 50 Hz / 60 Hz power-hum notch filters (up to 3 harmonics).
+  - Downward Expander: 0 to 10 ms look-ahead, open/close hysteresis, hold time, live transfer curve, and gain reduction history.
+  - De-Esser: split-band sibilance reduction with an audition button to listen to just the sibilance band, plus an interactive frequency graph.
+  - Parametric EQ: 5 bands with draggable nodes, band solo, live pre/post FFT spectrum, scrolling spectrogram view, and optional tape/tube vocal warmth.
+  - Compressor: soft-knee compression, sidechain high-pass filter (0 to 250 Hz), and an optional VAD-gated auto-leveler that freezes during silence.
+  - Safety Limiter: 1.5 ms look-ahead brick-wall limiter with a live peak/ceiling scope.
+- Device routing and safeguards: pick any input (plus single-channel selection on multi-channel interfaces), follow Windows default device changes automatically, route to a virtual cable or speakers, listen through a separate headphone monitor stream, block VB-Cable feedback loops, and lock your Windows mic volume so apps like Discord, Chrome, or Steam cannot change it behind your back.
+- Tuning tools: 5-second auto-calibrate (measures room silence then normal speech), 15-second raw mic-check recorder/looper with raw vs. filtered toggle and 48 kHz WAV export, A/B chain slots, undo/redo (`Ctrl+Z` / `Ctrl+Y`), and live LUFS, latency, clipping, and DSP load readouts.
+- System tray and hotkeys: single-instance launch, start minimized to tray, minimize to tray, disconnect notifications, always-on-top mini mode, global hotkeys (toggle mute, push-to-talk with release tail, push-to-mute, bypass, next/previous preset), and optional local chime cues on headphones.
+- Windows 7 Aero UI: light and dark glass themes with color tints, a see-through slider, optional frosted blur, and UI zoom (80% to 150%).
+- Presets and sharing: 4 built-in presets (*Discord Clean*, *Broadcast Warm*, *Noisy Room*, *Studio Raw*), local saved presets, full settings backup/import, and clipboard share codes (`MICFILTER1:...`).
+
+## Setup with Discord, OBS, or games
+
+1. Install [VB-Audio Virtual Cable](https://vb-audio.com/Cable/) (free) and reboot if Windows asks.
+2. Open Mic Filter and run the **Setup Wizard** (or pick your physical mic as **Input** and `Speakers (VB-Audio Virtual Cable)` as **Output**).
+3. In Discord, OBS, or your game, select `CABLE Output (VB-Audio Virtual Cable)` as your microphone.
+4. Turn off Discord's built-in Krisp / noise suppression and automatic gain control so your voice is not double-processed.
+5. Turn on **Monitor** in Mic Filter and select your headphones if you want to hear yourself while dialing in settings.
+
+## Building from source
+
+Requires the [Rust toolchain](https://rustup.rs/) on Windows (MSVC target).
+
+```powershell
+powershell -ExecutionPolicy Bypass -File build.ps1
+.\MicFilter.exe
+```
+
+`build.ps1` keeps Cargo's cache in `.cargo-home` inside the repo folder and copies the release binary to `MicFilter.exe`. Standard `cargo build --release` works as well.
+
+## Files written by the app
+
+Everything is stored next to `MicFilter.exe` (nothing is written to `%APPDATA%`):
+
+- `mic_filter_config.json`: current settings and learned room noise fingerprint
+- `presets\*.json`: saved user presets
+- `backups\*.json`: exported settings backups
+- `recordings\*.wav`: exported mic-check clips
+
+## Source layout
+
+- `src/main.rs`: entry point, single-instance check, window creation
+- `src/dsp.rs`: biquads, RNNoise wrapper, spectral noise-print/de-reverb, dynamics, crossfading chain, FFT analyzer, windowed-sinc resampler
+- `src/audio.rs`: `cpal` device enumeration, input/output/monitor streams, mic-check recorder/looper, lock-free ring buffers
+- `src/sys_win.rs`: Win32 system tray, global hotkeys, DWM Aero glass, clipboard helpers, off-thread WASAPI mic volume lock
+- `src/app.rs`: `eframe`/`egui` interface, meters, interactive EQ/spectrum/spectrogram and dynamics graphs
+- `src/settings.rs`: config structs, sanitization, built-in presets, JSON/share-code persistence

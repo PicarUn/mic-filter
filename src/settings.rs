@@ -1,0 +1,1115 @@
+//! All user-adjustable parameters. Everything in `ChainSettings` is `Copy` so
+//! the audio thread can grab a snapshot without allocating.
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+pub const EQ_BANDS: usize = 5;
+pub const MODULE_COUNT: usize = 7;
+pub const NOISE_PRINT_BINS: usize = 257; // 512-pt STFT half-spectrum + Nyquist
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ModuleKind {
+    NoiseSuppression,
+    HighPass,
+    Expander,
+    DeEsser,
+    Eq,
+    Compressor,
+    Limiter,
+}
+
+impl ModuleKind {
+    pub const ALL: [ModuleKind; MODULE_COUNT] = [
+        ModuleKind::NoiseSuppression,
+        ModuleKind::HighPass,
+        ModuleKind::Expander,
+        ModuleKind::DeEsser,
+        ModuleKind::Eq,
+        ModuleKind::Compressor,
+        ModuleKind::Limiter,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            ModuleKind::NoiseSuppression => "NOISE SUPPRESSION",
+            ModuleKind::HighPass => "HIGH-PASS",
+            ModuleKind::Expander => "DOWNWARD EXPANDER",
+            ModuleKind::DeEsser => "DE-ESSER",
+            ModuleKind::Eq => "EQ",
+            ModuleKind::Compressor => "COMPRESSOR",
+            ModuleKind::Limiter => "LIMITER",
+        }
+    }
+    pub fn short_label(self) -> &'static str {
+        match self {
+            ModuleKind::NoiseSuppression => "NOISE",
+            ModuleKind::HighPass => "HPF",
+            ModuleKind::Expander => "EXP",
+            ModuleKind::DeEsser => "DE-ESS",
+            ModuleKind::Eq => "EQ",
+            ModuleKind::Compressor => "COMP",
+            ModuleKind::Limiter => "LIM",
+        }
+    }
+    pub fn description(self) -> &'static str {
+        match self {
+            ModuleKind::NoiseSuppression => {
+                "RNNoise neural denoising, ReaFIR-style Spectral Noise-Print subtraction, and Room De-Reverb."
+            }
+            ModuleKind::HighPass => "Removes low rumble, desk bumps, plosives, and 50/60 Hz power-line ground-loop hum.",
+            ModuleKind::Expander => "Look-ahead downward expander with open/close hysteresis to remove room noise without clipping word starts.",
+            ModuleKind::DeEsser => "Tames harsh 's', 'sh' and 't' sounds by ducking only the sibilant band.",
+            ModuleKind::Eq => "5-band parametric EQ with per-band Solo and optional broadcast Vocal Warmth saturation.",
+            ModuleKind::Compressor => "VAD-gated Auto-Leveler (vocal rider) and soft-knee compressor with sidechain high-pass.",
+            ModuleKind::Limiter => "Brick-wall safety limiter so the output never clips.",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NoiseSettings {
+    pub enabled: bool,
+    /// 0 = dry, 1 = fully denoised
+    pub strength: f32,
+    /// Maximum noise attenuation in dB (0..=60 dB; 60 dB = full RNNoise, 20–30 dB = natural floor).
+    pub max_reduction_db: f32,
+    pub vad_gate: bool,
+    pub vad_threshold: f32,
+    /// Spectral Noise-Print ("Learn Room Noise") subtraction (ReaFIR-style)
+    pub noise_print_enabled: bool,
+    pub noise_print_amount: f32,
+    /// Room De-Reverb (echo/reflection tail reducer)
+    pub dereverb_enabled: bool,
+    pub dereverb_amount: f32,
+    pub dereverb_decay_ms: f32,
+}
+impl Default for NoiseSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            strength: 1.0,
+            max_reduction_db: 60.0,
+            vad_gate: false,
+            vad_threshold: 0.5,
+            noise_print_enabled: false,
+            noise_print_amount: 0.75,
+            dereverb_enabled: false,
+            dereverb_amount: 0.45,
+            dereverb_decay_ms: 300.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HumFilter {
+    Off,
+    Hz60,
+    Hz50,
+}
+impl HumFilter {
+    pub const ALL: [HumFilter; 3] = [HumFilter::Off, HumFilter::Hz60, HumFilter::Hz50];
+    pub fn label(self) -> &'static str {
+        match self {
+            HumFilter::Off => "Off",
+            HumFilter::Hz60 => "60 Hz (US / Americas)",
+            HumFilter::Hz50 => "50 Hz (EU / Asia / UK)",
+        }
+    }
+    pub fn base_hz(self) -> Option<f32> {
+        match self {
+            HumFilter::Off => None,
+            HumFilter::Hz60 => Some(60.0),
+            HumFilter::Hz50 => Some(50.0),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HighPassSettings {
+    pub enabled: bool,
+    pub freq: f32,
+    /// 24 dB/oct instead of 12 dB/oct
+    pub steep: bool,
+    /// Optional narrow notch filter at 50/60 Hz + harmonics to remove electrical ground-loop hum
+    pub hum_filter: HumFilter,
+    pub hum_harmonics: u8,
+}
+impl Default for HighPassSettings {
+    fn default() -> Self {
+        Self { enabled: true, freq: 80.0, steep: true, hum_filter: HumFilter::Off, hum_harmonics: 3 }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExpanderSettings {
+    pub enabled: bool,
+    pub threshold_db: f32,
+    /// Close threshold offset below `threshold_db` (hysteresis) to eliminate gate chatter.
+    pub hysteresis_db: f32,
+    pub ratio: f32,
+    pub attack_ms: f32,
+    pub release_ms: f32,
+    pub range_db: f32,
+    /// Keeps the expander fully open this long after the level drops below close threshold.
+    pub hold_ms: f32,
+    /// Look-ahead delay (0..=10 ms) so the gate opens before consonants hit (prevents word clipping).
+    pub lookahead_ms: f32,
+}
+impl Default for ExpanderSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            threshold_db: -50.0,
+            hysteresis_db: 4.0,
+            ratio: 2.0,
+            attack_ms: 2.0,
+            release_ms: 150.0,
+            range_db: 20.0,
+            hold_ms: 80.0,
+            lookahead_ms: 3.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeEsserSettings {
+    pub enabled: bool,
+    pub freq: f32,
+    pub threshold_db: f32,
+    pub max_reduction_db: f32,
+    /// Temporary audition mode: outputs only the detected sibilance band. Never saved to disk.
+    #[serde(skip)]
+    pub audition: bool,
+}
+impl Default for DeEsserSettings {
+    fn default() -> Self {
+        Self { enabled: true, freq: 6500.0, threshold_db: -30.0, max_reduction_db: 8.0, audition: false }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BandKind {
+    LowShelf,
+    Peak,
+    HighShelf,
+}
+impl BandKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            BandKind::LowShelf => "Low shelf",
+            BandKind::Peak => "Peak",
+            BandKind::HighShelf => "High shelf",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EqBand {
+    pub enabled: bool,
+    pub kind: BandKind,
+    pub freq: f32,
+    pub gain_db: f32,
+    pub q: f32,
+}
+impl Default for EqBand {
+    fn default() -> Self {
+        Self { enabled: true, kind: BandKind::Peak, freq: 1000.0, gain_db: 0.0, q: 1.0 }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EqSettings {
+    pub enabled: bool,
+    pub bands: [EqBand; EQ_BANDS],
+    /// Subtle broadcast tube/tape harmonic saturation
+    pub warmth_enabled: bool,
+    pub warmth: f32,
+    /// Temporary "listen to this band only" mode. Never saved to disk.
+    #[serde(skip)]
+    pub solo: Option<u8>,
+}
+impl Default for EqSettings {
+    fn default() -> Self {
+        let b = |kind, freq, gain_db, q| EqBand { enabled: true, kind, freq, gain_db, q };
+        Self {
+            enabled: true,
+            warmth_enabled: false,
+            warmth: 0.30,
+            solo: None,
+            bands: [
+                b(BandKind::LowShelf, 120.0, 0.0, 0.707),
+                b(BandKind::Peak, 300.0, -2.0, 1.0),
+                b(BandKind::Peak, 1000.0, 0.0, 1.0),
+                b(BandKind::Peak, 4000.0, 2.0, 1.0),
+                b(BandKind::HighShelf, 10000.0, 1.0, 0.707),
+            ],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CompressorSettings {
+    pub enabled: bool,
+    pub threshold_db: f32,
+    pub ratio: f32,
+    pub attack_ms: f32,
+    pub release_ms: f32,
+    pub knee_db: f32,
+    pub makeup_db: f32,
+    /// Optional sidechain detector high-pass (0 = Off, 20..=250 Hz) so plosives don't pump compression.
+    pub sc_hpf_hz: f32,
+    /// VAD-gated Auto-Leveler (slow vocal rider targeting a consistent LUFS level during speech only).
+    pub leveler_enabled: bool,
+    pub leveler_target_lufs: f32,
+    pub leveler_max_boost_db: f32,
+    pub leveler_max_cut_db: f32,
+    pub leveler_speed: f32,
+}
+impl Default for CompressorSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            threshold_db: -24.0,
+            ratio: 3.0,
+            attack_ms: 5.0,
+            release_ms: 120.0,
+            knee_db: 6.0,
+            makeup_db: 6.0,
+            sc_hpf_hz: 100.0,
+            leveler_enabled: false,
+            leveler_target_lufs: -16.0,
+            leveler_max_boost_db: 12.0,
+            leveler_max_cut_db: 12.0,
+            leveler_speed: 0.45,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LimiterSettings {
+    pub enabled: bool,
+    pub ceiling_db: f32,
+    pub release_ms: f32,
+}
+impl Default for LimiterSettings {
+    fn default() -> Self {
+        Self { enabled: true, ceiling_db: -1.0, release_ms: 80.0 }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChainSettings {
+    pub bypass: bool,
+    #[serde(skip)]
+    pub muted: bool,
+    pub input_gain_db: f32,
+    pub output_gain_db: f32,
+    pub order: [ModuleKind; MODULE_COUNT],
+    pub noise: NoiseSettings,
+    pub highpass: HighPassSettings,
+    pub expander: ExpanderSettings,
+    pub deesser: DeEsserSettings,
+    pub eq: EqSettings,
+    pub compressor: CompressorSettings,
+    pub limiter: LimiterSettings,
+}
+impl Default for ChainSettings {
+    fn default() -> Self {
+        Self {
+            bypass: false,
+            muted: false,
+            input_gain_db: 0.0,
+            output_gain_db: 0.0,
+            order: ModuleKind::ALL,
+            noise: Default::default(),
+            highpass: Default::default(),
+            expander: Default::default(),
+            deesser: Default::default(),
+            eq: Default::default(),
+            compressor: Default::default(),
+            limiter: Default::default(),
+        }
+    }
+}
+
+fn clean_f32(v: f32, default: f32, min: f32, max: f32) -> f32 {
+    if v.is_finite() { v.clamp(min, max) } else { default }
+}
+
+impl ChainSettings {
+    pub fn is_enabled(&self, k: ModuleKind) -> bool {
+        match k {
+            ModuleKind::NoiseSuppression => self.noise.enabled,
+            ModuleKind::HighPass => self.highpass.enabled,
+            ModuleKind::Expander => self.expander.enabled,
+            ModuleKind::DeEsser => self.deesser.enabled,
+            ModuleKind::Eq => self.eq.enabled,
+            ModuleKind::Compressor => self.compressor.enabled,
+            ModuleKind::Limiter => self.limiter.enabled,
+        }
+    }
+    pub fn enabled_mut(&mut self, k: ModuleKind) -> &mut bool {
+        match k {
+            ModuleKind::NoiseSuppression => &mut self.noise.enabled,
+            ModuleKind::HighPass => &mut self.highpass.enabled,
+            ModuleKind::Expander => &mut self.expander.enabled,
+            ModuleKind::DeEsser => &mut self.deesser.enabled,
+            ModuleKind::Eq => &mut self.eq.enabled,
+            ModuleKind::Compressor => &mut self.compressor.enabled,
+            ModuleKind::Limiter => &mut self.limiter.enabled,
+        }
+    }
+    pub fn reset_module(&mut self, k: ModuleKind) {
+        let d = ChainSettings::default();
+        match k {
+            ModuleKind::NoiseSuppression => self.noise = d.noise,
+            ModuleKind::HighPass => self.highpass = d.highpass,
+            ModuleKind::Expander => self.expander = d.expander,
+            ModuleKind::DeEsser => self.deesser = d.deesser,
+            ModuleKind::Eq => self.eq = d.eq,
+            ModuleKind::Compressor => self.compressor = d.compressor,
+            ModuleKind::Limiter => self.limiter = d.limiter,
+        }
+    }
+    /// Make sure every module appears exactly once and all floats are finite & in safe DSP bounds
+    /// (protects against hand-edited configs or crafted clipboard preset strings).
+    pub fn sanitize(&mut self) {
+        let mut seen = [false; MODULE_COUNT];
+        let ok = self.order.iter().all(|k| {
+            let i = ModuleKind::ALL.iter().position(|a| a == k).unwrap();
+            !std::mem::replace(&mut seen[i], true)
+        });
+        if !ok {
+            self.order = ModuleKind::ALL;
+        }
+        let d = ChainSettings::default();
+        self.input_gain_db = clean_f32(self.input_gain_db, d.input_gain_db, -24.0, 24.0);
+        self.output_gain_db = clean_f32(self.output_gain_db, d.output_gain_db, -24.0, 24.0);
+
+        self.noise.strength = clean_f32(self.noise.strength, d.noise.strength, 0.0, 1.0);
+        self.noise.max_reduction_db = clean_f32(self.noise.max_reduction_db, d.noise.max_reduction_db, 0.0, 60.0);
+        self.noise.vad_threshold = clean_f32(self.noise.vad_threshold, d.noise.vad_threshold, 0.0, 1.0);
+        self.noise.noise_print_amount = clean_f32(self.noise.noise_print_amount, d.noise.noise_print_amount, 0.0, 1.0);
+        self.noise.dereverb_amount = clean_f32(self.noise.dereverb_amount, d.noise.dereverb_amount, 0.0, 1.0);
+        self.noise.dereverb_decay_ms = clean_f32(self.noise.dereverb_decay_ms, d.noise.dereverb_decay_ms, 100.0, 800.0);
+
+        self.highpass.freq = clean_f32(self.highpass.freq, d.highpass.freq, 20.0, 400.0);
+        self.highpass.hum_harmonics = self.highpass.hum_harmonics.clamp(1, 3);
+
+        self.expander.threshold_db = clean_f32(self.expander.threshold_db, d.expander.threshold_db, -90.0, -10.0);
+        self.expander.hysteresis_db = clean_f32(self.expander.hysteresis_db, d.expander.hysteresis_db, 0.0, 18.0);
+        self.expander.ratio = clean_f32(self.expander.ratio, d.expander.ratio, 1.0, 10.0);
+        self.expander.attack_ms = clean_f32(self.expander.attack_ms, d.expander.attack_ms, 0.1, 50.0);
+        self.expander.release_ms = clean_f32(self.expander.release_ms, d.expander.release_ms, 10.0, 2000.0);
+        self.expander.range_db = clean_f32(self.expander.range_db, d.expander.range_db, 0.0, 80.0);
+        self.expander.hold_ms = clean_f32(self.expander.hold_ms, d.expander.hold_ms, 0.0, 500.0);
+        self.expander.lookahead_ms = clean_f32(self.expander.lookahead_ms, d.expander.lookahead_ms, 0.0, 10.0);
+        self.eq.warmth = clean_f32(self.eq.warmth, d.eq.warmth, 0.0, 1.0);
+        if self.eq.solo.is_some_and(|s| s as usize >= EQ_BANDS) {
+            self.eq.solo = None;
+        }
+
+        self.deesser.freq = clean_f32(self.deesser.freq, d.deesser.freq, 2000.0, 12000.0);
+        self.deesser.threshold_db = clean_f32(self.deesser.threshold_db, d.deesser.threshold_db, -60.0, 0.0);
+        self.deesser.max_reduction_db = clean_f32(self.deesser.max_reduction_db, d.deesser.max_reduction_db, 0.0, 24.0);
+
+        for (b, db) in self.eq.bands.iter_mut().zip(d.eq.bands.iter()) {
+            b.freq = clean_f32(b.freq, db.freq, 20.0, 20000.0);
+            b.gain_db = clean_f32(b.gain_db, db.gain_db, -18.0, 18.0);
+            b.q = clean_f32(b.q, db.q, 0.1, 10.0);
+        }
+
+        self.compressor.threshold_db = clean_f32(self.compressor.threshold_db, d.compressor.threshold_db, -60.0, 0.0);
+        self.compressor.ratio = clean_f32(self.compressor.ratio, d.compressor.ratio, 1.0, 20.0);
+        self.compressor.attack_ms = clean_f32(self.compressor.attack_ms, d.compressor.attack_ms, 0.1, 100.0);
+        self.compressor.release_ms = clean_f32(self.compressor.release_ms, d.compressor.release_ms, 10.0, 1000.0);
+        self.compressor.knee_db = clean_f32(self.compressor.knee_db, d.compressor.knee_db, 0.0, 24.0);
+        self.compressor.makeup_db = clean_f32(self.compressor.makeup_db, d.compressor.makeup_db, 0.0, 24.0);
+        self.compressor.sc_hpf_hz = clean_f32(self.compressor.sc_hpf_hz, d.compressor.sc_hpf_hz, 0.0, 250.0);
+        self.compressor.leveler_target_lufs = clean_f32(self.compressor.leveler_target_lufs, d.compressor.leveler_target_lufs, -24.0, -10.0);
+        self.compressor.leveler_max_boost_db = clean_f32(self.compressor.leveler_max_boost_db, d.compressor.leveler_max_boost_db, 0.0, 18.0);
+        self.compressor.leveler_max_cut_db = clean_f32(self.compressor.leveler_max_cut_db, d.compressor.leveler_max_cut_db, 0.0, 18.0);
+        self.compressor.leveler_speed = clean_f32(self.compressor.leveler_speed, d.compressor.leveler_speed, 0.1, 1.0);
+
+        self.limiter.ceiling_db = clean_f32(self.limiter.ceiling_db, d.limiter.ceiling_db, -12.0, 0.0);
+        self.limiter.release_ms = clean_f32(self.limiter.release_ms, d.limiter.release_ms, 10.0, 500.0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Global hotkeys, Mute modes, and Windows 7 Aero Glass tints
+// ---------------------------------------------------------------------------
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MuteMode {
+    Toggle,
+    PushToMute,
+    PushToTalk,
+}
+impl MuteMode {
+    pub const ALL: [MuteMode; 3] = [MuteMode::Toggle, MuteMode::PushToMute, MuteMode::PushToTalk];
+    pub fn label(self) -> &'static str {
+        match self {
+            MuteMode::Toggle => "Toggle (press)",
+            MuteMode::PushToMute => "Push-to-Mute (hold)",
+            MuteMode::PushToTalk => "Push-to-Talk (hold)",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AeroTint {
+    Sky,
+    Frost,
+    Emerald,
+    Graphite,
+    Violet,
+    Amber,
+    Ruby,
+}
+impl AeroTint {
+    pub const ALL: [AeroTint; 7] = [
+        AeroTint::Sky,
+        AeroTint::Frost,
+        AeroTint::Emerald,
+        AeroTint::Graphite,
+        AeroTint::Violet,
+        AeroTint::Amber,
+        AeroTint::Ruby,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            AeroTint::Sky => "Sky",
+            AeroTint::Frost => "Frost",
+            AeroTint::Emerald => "Emerald",
+            AeroTint::Graphite => "Graphite",
+            AeroTint::Violet => "Violet",
+            AeroTint::Amber => "Amber",
+            AeroTint::Ruby => "Ruby",
+        }
+    }
+    /// Base RGB color used for the Aero glass tint & DWM Acrylic backdrop.
+    pub fn rgb(self) -> [u8; 3] {
+        match self {
+            AeroTint::Sky => [86, 178, 246],
+            AeroTint::Frost => [204, 224, 242],
+            AeroTint::Emerald => [66, 198, 128],
+            AeroTint::Graphite => [110, 124, 140],
+            AeroTint::Violet => [156, 114, 232],
+            AeroTint::Amber => [242, 178, 62],
+            AeroTint::Ruby => [228, 86, 98],
+        }
+    }
+}
+
+/// Modifier bit flags for custom recorded hotkeys.
+pub const HK_MOD_CTRL: u8 = 1;
+pub const HK_MOD_ALT: u8 = 2;
+pub const HK_MOD_SHIFT: u8 = 4;
+pub const HK_MOD_WIN: u8 = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HotkeyChoice {
+    None,
+    CtrlShiftM,
+    CtrlShiftB,
+    CtrlAltM,
+    CtrlAltB,
+    F9,
+    F10,
+    F11,
+    F12,
+    Pause,
+    ScrollLock,
+    /// Any user-recorded key combination (Windows virtual-key code + modifier flags).
+    Custom { mods: u8, vk: u16 },
+}
+
+/// Human readable name for a Windows virtual-key code.
+pub fn vk_name(vk: u16) -> String {
+    match vk {
+        0x30..=0x39 | 0x41..=0x5A => ((vk as u8) as char).to_string(),
+        0x70..=0x87 => format!("F{}", vk - 0x6F),
+        0x08 => "Backspace".into(),
+        0x09 => "Tab".into(),
+        0x0D => "Enter".into(),
+        0x13 => "Pause".into(),
+        0x14 => "Caps Lock".into(),
+        0x20 => "Space".into(),
+        0x21 => "Page Up".into(),
+        0x22 => "Page Down".into(),
+        0x23 => "End".into(),
+        0x24 => "Home".into(),
+        0x25 => "Left".into(),
+        0x26 => "Up".into(),
+        0x27 => "Right".into(),
+        0x28 => "Down".into(),
+        0x2D => "Insert".into(),
+        0x2E => "Delete".into(),
+        0x60..=0x69 => format!("Num {}", vk - 0x60),
+        0x6A => "Num *".into(),
+        0x6B => "Num +".into(),
+        0x6D => "Num -".into(),
+        0x6E => "Num .".into(),
+        0x6F => "Num /".into(),
+        0x91 => "Scroll Lock".into(),
+        0xBA => ";".into(),
+        0xBB => "=".into(),
+        0xBC => ",".into(),
+        0xBD => "-".into(),
+        0xBE => ".".into(),
+        0xBF => "/".into(),
+        0xC0 => "`".into(),
+        0xDB => "[".into(),
+        0xDC => "\\".into(),
+        0xDD => "]".into(),
+        0xDE => "'".into(),
+        _ => format!("Key 0x{vk:02X}"),
+    }
+}
+
+impl HotkeyChoice {
+    pub fn label(self) -> String {
+        match self {
+            HotkeyChoice::None => "Disabled".into(),
+            HotkeyChoice::CtrlShiftM => "Ctrl + Shift + M".into(),
+            HotkeyChoice::CtrlShiftB => "Ctrl + Shift + B".into(),
+            HotkeyChoice::CtrlAltM => "Ctrl + Alt + M".into(),
+            HotkeyChoice::CtrlAltB => "Ctrl + Alt + B".into(),
+            HotkeyChoice::F9 => "F9".into(),
+            HotkeyChoice::F10 => "F10".into(),
+            HotkeyChoice::F11 => "F11".into(),
+            HotkeyChoice::F12 => "F12".into(),
+            HotkeyChoice::Pause => "Pause / Break".into(),
+            HotkeyChoice::ScrollLock => "Scroll Lock".into(),
+            HotkeyChoice::Custom { mods, vk } => {
+                let mut s = String::new();
+                for (bit, name) in [(HK_MOD_CTRL, "Ctrl"), (HK_MOD_ALT, "Alt"), (HK_MOD_SHIFT, "Shift"), (HK_MOD_WIN, "Win")] {
+                    if mods & bit != 0 {
+                        s.push_str(name);
+                        s.push_str(" + ");
+                    }
+                }
+                s.push_str(&vk_name(vk));
+                s
+            }
+        }
+    }
+
+    /// (modifier flags, virtual-key code) for any hotkey, including the fixed presets.
+    pub fn spec(self) -> Option<(u8, u16)> {
+        match self {
+            HotkeyChoice::None => None,
+            HotkeyChoice::CtrlShiftM => Some((HK_MOD_CTRL | HK_MOD_SHIFT, b'M' as u16)),
+            HotkeyChoice::CtrlShiftB => Some((HK_MOD_CTRL | HK_MOD_SHIFT, b'B' as u16)),
+            HotkeyChoice::CtrlAltM => Some((HK_MOD_CTRL | HK_MOD_ALT, b'M' as u16)),
+            HotkeyChoice::CtrlAltB => Some((HK_MOD_CTRL | HK_MOD_ALT, b'B' as u16)),
+            HotkeyChoice::F9 => Some((0, 0x78)),
+            HotkeyChoice::F10 => Some((0, 0x79)),
+            HotkeyChoice::F11 => Some((0, 0x7A)),
+            HotkeyChoice::F12 => Some((0, 0x7B)),
+            HotkeyChoice::Pause => Some((0, 0x13)),
+            HotkeyChoice::ScrollLock => Some((0, 0x91)),
+            HotkeyChoice::Custom { mods, vk } => Some((mods, vk)),
+        }
+    }
+
+    /// Two choices conflict if they resolve to the same physical key combination.
+    pub fn conflicts_with(self, other: HotkeyChoice) -> bool {
+        matches!((self.spec(), other.spec()), (Some(a), Some(b)) if a == b)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Built-in starter presets
+// ---------------------------------------------------------------------------
+pub fn built_in_presets() -> Vec<(&'static str, ChainSettings)> {
+    let band = |kind, freq, gain_db, q| EqBand { enabled: true, kind, freq, gain_db, q };
+
+    let discord_clean = ChainSettings {
+        noise: NoiseSettings { enabled: true, strength: 1.0, max_reduction_db: 36.0, vad_gate: false, vad_threshold: 0.45, ..Default::default() },
+        highpass: HighPassSettings { enabled: true, freq: 85.0, steep: true, ..Default::default() },
+        expander: ExpanderSettings { enabled: true, threshold_db: -52.0, ratio: 2.0, attack_ms: 2.0, release_ms: 150.0, range_db: 18.0, hold_ms: 80.0, ..Default::default() },
+        deesser: DeEsserSettings { enabled: true, freq: 6500.0, threshold_db: -28.0, max_reduction_db: 7.0, audition: false },
+        eq: EqSettings {
+            enabled: true,
+            warmth_enabled: false,
+            warmth: 0.25,
+            solo: None,
+            bands: [
+                band(BandKind::LowShelf, 120.0, 0.5, 0.707),
+                band(BandKind::Peak, 300.0, -2.0, 1.1),
+                band(BandKind::Peak, 1000.0, 0.0, 1.0),
+                band(BandKind::Peak, 3800.0, 2.0, 1.0),
+                band(BandKind::HighShelf, 10000.0, 1.0, 0.707),
+            ],
+        },
+        compressor: CompressorSettings { enabled: true, threshold_db: -24.0, ratio: 3.0, attack_ms: 5.0, release_ms: 120.0, knee_db: 6.0, makeup_db: 6.0, ..Default::default() },
+        limiter: LimiterSettings { enabled: true, ceiling_db: -1.0, release_ms: 80.0 },
+        ..ChainSettings::default()
+    };
+
+    let broadcast_warm = ChainSettings {
+        noise: NoiseSettings { enabled: true, strength: 1.0, max_reduction_db: 24.0, vad_gate: false, vad_threshold: 0.4, ..Default::default() },
+        highpass: HighPassSettings { enabled: true, freq: 70.0, steep: true, ..Default::default() },
+        expander: ExpanderSettings { enabled: true, threshold_db: -54.0, ratio: 2.2, attack_ms: 2.0, release_ms: 180.0, range_db: 16.0, hold_ms: 100.0, ..Default::default() },
+        deesser: DeEsserSettings { enabled: true, freq: 6200.0, threshold_db: -26.0, max_reduction_db: 9.0, audition: false },
+        eq: EqSettings {
+            enabled: true,
+            warmth_enabled: true,
+            warmth: 0.35,
+            solo: None,
+            bands: [
+                band(BandKind::LowShelf, 115.0, 3.0, 0.707),
+                band(BandKind::Peak, 320.0, -3.0, 1.2),
+                band(BandKind::Peak, 1200.0, 0.5, 1.0),
+                band(BandKind::Peak, 3500.0, 2.5, 1.1),
+                band(BandKind::HighShelf, 10000.0, 2.0, 0.707),
+            ],
+        },
+        compressor: CompressorSettings { enabled: true, threshold_db: -26.0, ratio: 3.8, attack_ms: 4.0, release_ms: 110.0, knee_db: 8.0, makeup_db: 8.5, sc_hpf_hz: 110.0, leveler_enabled: true, ..Default::default() },
+        limiter: LimiterSettings { enabled: true, ceiling_db: -1.0, release_ms: 70.0 },
+        ..ChainSettings::default()
+    };
+
+    let noisy_room = ChainSettings {
+        noise: NoiseSettings { enabled: true, strength: 1.0, max_reduction_db: 60.0, vad_gate: true, vad_threshold: 0.45, dereverb_enabled: true, dereverb_amount: 0.40, ..Default::default() },
+        highpass: HighPassSettings { enabled: true, freq: 105.0, steep: true, ..Default::default() },
+        expander: ExpanderSettings { enabled: true, threshold_db: -44.0, ratio: 3.2, attack_ms: 1.5, release_ms: 140.0, range_db: 30.0, hold_ms: 60.0, ..Default::default() },
+        deesser: DeEsserSettings { enabled: true, freq: 6800.0, threshold_db: -28.0, max_reduction_db: 8.0, audition: false },
+        eq: EqSettings {
+            enabled: true,
+            warmth_enabled: false,
+            warmth: 0.20,
+            solo: None,
+            bands: [
+                band(BandKind::LowShelf, 130.0, -1.0, 0.707),
+                band(BandKind::Peak, 350.0, -2.5, 1.0),
+                band(BandKind::Peak, 1000.0, 0.0, 1.0),
+                band(BandKind::Peak, 3500.0, 2.0, 1.0),
+                band(BandKind::HighShelf, 11000.0, -1.0, 0.707),
+            ],
+        },
+        compressor: CompressorSettings { enabled: true, threshold_db: -22.0, ratio: 2.8, attack_ms: 6.0, release_ms: 130.0, knee_db: 6.0, makeup_db: 5.0, ..Default::default() },
+        limiter: LimiterSettings { enabled: true, ceiling_db: -1.0, release_ms: 80.0 },
+        ..ChainSettings::default()
+    };
+
+    let studio_raw = ChainSettings {
+        noise: NoiseSettings { enabled: false, ..Default::default() },
+        highpass: HighPassSettings { enabled: true, freq: 60.0, steep: false, ..Default::default() },
+        expander: ExpanderSettings { enabled: false, ..Default::default() },
+        deesser: DeEsserSettings { enabled: false, ..Default::default() },
+        eq: EqSettings {
+            enabled: false,
+            warmth_enabled: false,
+            warmth: 0.0,
+            solo: None,
+            bands: [
+                band(BandKind::LowShelf, 120.0, 0.0, 0.707),
+                band(BandKind::Peak, 300.0, 0.0, 1.0),
+                band(BandKind::Peak, 1000.0, 0.0, 1.0),
+                band(BandKind::Peak, 4000.0, 0.0, 1.0),
+                band(BandKind::HighShelf, 10000.0, 0.0, 0.707),
+            ],
+        },
+        compressor: CompressorSettings { enabled: false, ..Default::default() },
+        limiter: LimiterSettings { enabled: true, ceiling_db: -0.5, release_ms: 60.0 },
+        ..ChainSettings::default()
+    };
+
+    vec![
+        ("Discord Clean", discord_clean),
+        ("Broadcast Warm", broadcast_warm),
+        ("Noisy Room", noisy_room),
+        ("Studio Raw (Safety Only)", studio_raw),
+    ]
+}
+
+/// Everything that gets written to `mic_filter_config.json`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    pub chain: ChainSettings,
+    /// cpal device IDs (None = system default)
+    pub input_device: Option<String>,
+    pub output_device: Option<String>,
+    /// Optional secondary headphone monitor output
+    pub monitor_device: Option<String>,
+    pub monitor_enabled: bool,
+    pub monitor_volume_db: f32,
+    /// Which channel of the input to use (None = mix all channels)
+    pub input_channel: Option<u16>,
+    /// Target output buffer in milliseconds
+    pub buffer_ms: f32,
+    pub auto_start: bool,
+    pub auto_reconnect: bool,
+    pub minimize_to_tray: bool,
+    pub mute_hotkey: HotkeyChoice,
+    pub mute_mode: MuteMode,
+    pub ptt_release_ms: f32,
+    pub bypass_hotkey: HotkeyChoice,
+    pub preset_next_hotkey: HotkeyChoice,
+    pub preset_prev_hotkey: HotkeyChoice,
+    pub sound_cues: bool,
+    pub tray_notifications: bool,
+    pub start_minimized: bool,
+    pub minimize_button_to_tray: bool,
+    pub setup_done: bool,
+    /// Windows Mic Volume Lock (Anti-AGC Guard) — prevents Discord/Chrome/Steam from changing mic level
+    pub mic_vol_lock_enabled: bool,
+    pub mic_vol_lock_pct: f32,
+    /// Learned 257-bin room noise fingerprint for Spectral Noise-Print subtraction
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub noise_profile: Option<Vec<f32>>,
+    pub aero_tint: AeroTint,
+    pub aero_opacity: f32,
+    pub aero_blur: bool,
+    pub dark_mode: bool,
+    pub ui_zoom: f32,
+    pub window_pos: Option<[f32; 2]>,
+    pub window_size: Option<[f32; 2]>,
+    pub mini_pos: Option<[f32; 2]>,
+}
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            chain: ChainSettings::default(),
+            input_device: None,
+            output_device: None,
+            monitor_device: None,
+            monitor_enabled: false,
+            monitor_volume_db: 0.0,
+            input_channel: None,
+            buffer_ms: 30.0,
+            auto_start: false,
+            auto_reconnect: true,
+            minimize_to_tray: true,
+            mute_hotkey: HotkeyChoice::CtrlShiftM,
+            mute_mode: MuteMode::Toggle,
+            ptt_release_ms: 150.0,
+            bypass_hotkey: HotkeyChoice::CtrlShiftB,
+            preset_next_hotkey: HotkeyChoice::None,
+            preset_prev_hotkey: HotkeyChoice::None,
+            sound_cues: true,
+            tray_notifications: true,
+            start_minimized: false,
+            minimize_button_to_tray: false,
+            setup_done: false,
+            mic_vol_lock_enabled: false,
+            mic_vol_lock_pct: 85.0,
+            noise_profile: None,
+            aero_tint: AeroTint::Sky,
+            aero_opacity: 0.42,
+            aero_blur: false,
+            dark_mode: false,
+            ui_zoom: 1.0,
+            window_pos: None,
+            window_size: None,
+            mini_pos: None,
+        }
+    }
+}
+
+/// Config and presets live next to the executable, so the app never writes outside its own folder.
+pub fn app_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|p| p.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+pub fn config_path() -> PathBuf {
+    app_dir().join("mic_filter_config.json")
+}
+pub fn presets_dir() -> PathBuf {
+    app_dir().join("presets")
+}
+pub fn backups_dir() -> PathBuf {
+    app_dir().join("backups")
+}
+pub fn recordings_dir() -> PathBuf {
+    app_dir().join("recordings")
+}
+
+/// Find the first unused `<prefix>_NNN<suffix>` path inside `dir`.
+pub fn next_numbered_path(dir: &std::path::Path, prefix: &str, suffix: &str) -> PathBuf {
+    for n in 1..10_000 {
+        let p = dir.join(format!("{prefix}_{n:03}{suffix}"));
+        if !p.exists() {
+            return p;
+        }
+    }
+    dir.join(format!("{prefix}_overflow{suffix}"))
+}
+
+/// Write the full app configuration (devices, hotkeys, chain, appearance) to `backups\`.
+pub fn export_settings_backup(cfg: &AppConfig) -> Result<PathBuf, String> {
+    let dir = backups_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = next_numbered_path(&dir, "MicFilter_Settings", ".json");
+    let s = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
+    std::fs::write(&path, s).map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
+pub fn list_settings_backups() -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(backups_dir())
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .filter_map(|e| {
+                    let p = e.path();
+                    if p.extension()? != "json" {
+                        return None;
+                    }
+                    Some(p.file_name()?.to_string_lossy().into_owned())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v.reverse(); // newest (highest number) first
+    v
+}
+
+pub fn load_settings_backup(file_name: &str) -> Result<AppConfig, String> {
+    // Only allow plain file names inside backups\ (no path traversal)
+    if file_name.contains(['/', '\\', ':']) || file_name.contains("..") {
+        return Err("Invalid backup name".into());
+    }
+    let s = std::fs::read_to_string(backups_dir().join(file_name)).map_err(|e| e.to_string())?;
+    let mut c: AppConfig = serde_json::from_str(&s).map_err(|e| format!("Not a valid Mic Filter settings file: {e}"))?;
+    c.sanitize();
+    Ok(c)
+}
+
+impl AppConfig {
+    pub fn sanitize(&mut self) {
+        let d = AppConfig::default();
+        self.chain.sanitize();
+        self.monitor_volume_db = clean_f32(self.monitor_volume_db, d.monitor_volume_db, -40.0, 12.0);
+        self.buffer_ms = clean_f32(self.buffer_ms, d.buffer_ms, 10.0, 200.0);
+        self.ptt_release_ms = clean_f32(self.ptt_release_ms, d.ptt_release_ms, 0.0, 600.0);
+        self.aero_opacity = clean_f32(self.aero_opacity, d.aero_opacity, 0.0, 1.0);
+        self.mic_vol_lock_pct = clean_f32(self.mic_vol_lock_pct, d.mic_vol_lock_pct, 1.0, 100.0);
+        self.ui_zoom = clean_f32(self.ui_zoom, d.ui_zoom, 0.80, 1.50);
+        if let Some(ref mut prof) = self.noise_profile {
+            if prof.len() != NOISE_PRINT_BINS {
+                self.noise_profile = None;
+            } else {
+                for v in prof.iter_mut() {
+                    *v = clean_f32(*v, 0.0, 0.0, 100.0);
+                }
+            }
+        }
+        // Sanitize window geometry & custom hotkeys
+        if let Some([w, h]) = self.window_size {
+            if w.is_finite() && h.is_finite() {
+                self.window_size = Some([w.clamp(980.0, 3840.0), h.clamp(640.0, 2160.0)]);
+            } else {
+                self.window_size = None;
+            }
+        }
+        for pos_slot in [&mut self.window_pos, &mut self.mini_pos] {
+            if let Some([x, y]) = *pos_slot {
+                if !x.is_finite() || !y.is_finite() || x <= -4000.0 || x >= 8000.0 || y <= -200.0 || y >= 4000.0 {
+                    *pos_slot = None;
+                }
+            }
+        }
+        // Sanitize custom hotkey bitmasks & resolve duplicated bindings (keep earlier in priority order)
+        let mut used: Vec<HotkeyChoice> = Vec::new();
+        for hk in [
+            &mut self.mute_hotkey,
+            &mut self.bypass_hotkey,
+            &mut self.preset_next_hotkey,
+            &mut self.preset_prev_hotkey,
+        ] {
+            if let HotkeyChoice::Custom { mods, vk } = *hk {
+                if vk == 0 || vk > 0xFE {
+                    *hk = HotkeyChoice::None;
+                } else {
+                    *hk = HotkeyChoice::Custom { mods: mods & 0x0F, vk };
+                }
+            }
+            if used.iter().any(|u| u.conflicts_with(*hk)) {
+                *hk = HotkeyChoice::None;
+            } else if *hk != HotkeyChoice::None {
+                used.push(*hk);
+            }
+        }
+    }
+    pub fn load() -> Self {
+        let mut c: AppConfig = std::fs::read_to_string(config_path())
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        c.sanitize();
+        c
+    }
+    pub fn save(&self) -> Result<(), String> {
+        let s = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        std::fs::write(config_path(), s).map_err(|e| e.to_string())
+    }
+}
+
+pub fn list_presets() -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(presets_dir())
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .filter_map(|e| {
+                    let p = e.path();
+                    if p.extension()? != "json" {
+                        return None;
+                    }
+                    Some(p.file_stem()?.to_string_lossy().into_owned())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort_by_key(|s| s.to_lowercase());
+    v
+}
+
+fn safe_name(name: &str) -> String {
+    name.chars()
+        .map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' || c == '_' { c } else { '_' })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+pub fn save_preset(name: &str, chain: &ChainSettings) -> Result<String, String> {
+    let name = safe_name(name);
+    if name.is_empty() {
+        return Err("Preset name is empty".into());
+    }
+    std::fs::create_dir_all(presets_dir()).map_err(|e| e.to_string())?;
+    let s = serde_json::to_string_pretty(chain).map_err(|e| e.to_string())?;
+    std::fs::write(presets_dir().join(format!("{name}.json")), s).map_err(|e| e.to_string())?;
+    Ok(name)
+}
+
+pub fn load_preset(name: &str) -> Result<ChainSettings, String> {
+    let s = std::fs::read_to_string(presets_dir().join(format!("{}.json", safe_name(name))))
+        .map_err(|e| e.to_string())?;
+    let mut c: ChainSettings = serde_json::from_str(&s).map_err(|e| e.to_string())?;
+    c.sanitize();
+    Ok(c)
+}
+
+pub fn delete_preset(name: &str) -> Result<(), String> {
+    std::fs::remove_file(presets_dir().join(format!("{}.json", safe_name(name)))).map_err(|e| e.to_string())
+}
+
+const CLIPBOARD_PREFIX: &str = "MICFILTER1:";
+
+/// Encode a filter chain as a compact single-line string suitable for pasting in Discord chat.
+pub fn encode_shareable_preset(chain: &ChainSettings) -> Result<String, String> {
+    let json = serde_json::to_string(chain).map_err(|e| e.to_string())?;
+    Ok(format!("{CLIPBOARD_PREFIX}{json}"))
+}
+
+/// Decode a preset string from clipboard (supports `MICFILTER1:<json>` or raw JSON).
+pub fn decode_shareable_preset(text: &str) -> Result<ChainSettings, String> {
+    let trimmed = text.trim();
+    let raw = trimmed.strip_prefix(CLIPBOARD_PREFIX).unwrap_or(trimmed);
+    let mut c: ChainSettings = serde_json::from_str(raw).map_err(|_| "Clipboard does not contain a valid Mic Filter preset".to_string())?;
+    c.sanitize();
+    c.muted = false;
+    c.deesser.audition = false;
+    c.eq.solo = None;
+    Ok(c)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_round_trip_and_sanitize() {
+        let mut cfg = AppConfig::default();
+        cfg.chain.order.reverse();
+        cfg.monitor_enabled = true;
+        cfg.monitor_volume_db = -6.0;
+        cfg.mute_hotkey = HotkeyChoice::F10;
+        let json = serde_json::to_string(&cfg).unwrap();
+        let parsed: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(cfg, parsed);
+
+        let mut broken = ChainSettings { order: [ModuleKind::Eq; MODULE_COUNT], ..Default::default() };
+        broken.sanitize();
+        assert_eq!(broken.order, ModuleKind::ALL);
+
+        let mut bad_cfg = AppConfig {
+            window_size: Some([f32::NAN, 800.0]),
+            window_pos: Some([-9999.0, 50.0]),
+            mini_pos: Some([200.0, f32::INFINITY]),
+            mute_hotkey: HotkeyChoice::Custom { mods: 0xFF, vk: 0 },
+            bypass_hotkey: HotkeyChoice::Custom { mods: 0xFF, vk: b'K' as u16 },
+            ..Default::default()
+        };
+        bad_cfg.sanitize();
+        assert_eq!(bad_cfg.window_size, None);
+        assert_eq!(bad_cfg.window_pos, None);
+        assert_eq!(bad_cfg.mini_pos, None);
+        assert_eq!(bad_cfg.mute_hotkey, HotkeyChoice::None);
+        assert_eq!(bad_cfg.bypass_hotkey, HotkeyChoice::Custom { mods: 0x0F, vk: b'K' as u16 });
+    }
+
+    #[test]
+    fn built_in_presets_are_valid() {
+        let presets = built_in_presets();
+        assert_eq!(presets.len(), 4);
+        for (name, mut c) in presets {
+            assert!(!name.is_empty());
+            let before = c.order;
+            c.sanitize();
+            assert_eq!(c.order, before);
+        }
+    }
+
+    #[test]
+    fn shareable_preset_round_trip() {
+        let mut c = ChainSettings::default();
+        c.eq.bands[0].gain_db = 4.5;
+        c.compressor.ratio = 5.0;
+        let encoded = encode_shareable_preset(&c).unwrap();
+        assert!(encoded.starts_with(CLIPBOARD_PREFIX));
+        let decoded = decode_shareable_preset(&encoded).unwrap();
+        assert_eq!(c, decoded);
+        assert!(decode_shareable_preset("not a preset").is_err());
+
+        // Extreme / invalid values in a crafted share code must be clamped safely
+        let bad_json = r#"MICFILTER1:{"input_gain_db":999.0,"compressor":{"ratio":0.0},"eq":{"bands":[{"freq":5.0,"gain_db":120.0,"q":0.0},{"freq":300.0},{"freq":1000.0},{"freq":4000.0},{"freq":10000.0}]}}"#;
+        let safe = decode_shareable_preset(bad_json).unwrap();
+        assert_eq!(safe.input_gain_db, 24.0);
+        assert_eq!(safe.compressor.ratio, 1.0);
+        assert_eq!(safe.eq.bands[0].freq, 20.0);
+        assert_eq!(safe.eq.bands[0].gain_db, 18.0);
+        assert_eq!(safe.eq.bands[0].q, 0.1);
+    }
+
+    #[test]
+    fn custom_hotkeys_label_conflict_and_round_trip() {
+        let hk = HotkeyChoice::Custom { mods: HK_MOD_CTRL | HK_MOD_SHIFT, vk: b'M' as u16 };
+        assert_eq!(hk.label(), "Ctrl + Shift + M");
+        assert!(hk.conflicts_with(HotkeyChoice::CtrlShiftM));
+        assert!(!hk.conflicts_with(HotkeyChoice::None));
+        let mut cfg = AppConfig { mute_hotkey: HotkeyChoice::CtrlShiftM, bypass_hotkey: hk, ..Default::default() };
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.bypass_hotkey, hk);
+        cfg.sanitize();
+        assert_eq!(cfg.mute_hotkey, HotkeyChoice::CtrlShiftM);
+        assert_eq!(cfg.bypass_hotkey, HotkeyChoice::None);
+        assert_eq!(HotkeyChoice::Custom { mods: HK_MOD_ALT, vk: 0x70 }.label(), "Alt + F1");
+    }
+}

@@ -1,0 +1,7 @@
+target/
+.cargo-home/
+MicFilter.exe
+mic_filter_config.json
+presets/
+backups/
+recordings/
