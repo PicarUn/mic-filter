@@ -775,6 +775,12 @@ pub struct AppConfig {
     pub aero_blur: bool,
     pub dark_mode: bool,
     pub ui_zoom: f32,
+    /// Built-in GitHub Releases auto-updater preferences
+    pub auto_check_updates: bool,
+    pub auto_download_updates: bool,
+    pub install_update_on_exit: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub skipped_update_version: String,
     pub window_pos: Option<[f32; 2]>,
     pub window_size: Option<[f32; 2]>,
     pub mini_pos: Option<[f32; 2]>,
@@ -812,6 +818,10 @@ impl Default for AppConfig {
             aero_blur: false,
             dark_mode: false,
             ui_zoom: 1.0,
+            auto_check_updates: true,
+            auto_download_updates: true,
+            install_update_on_exit: true,
+            skipped_update_version: String::new(),
             window_pos: None,
             window_size: None,
             mini_pos: None,

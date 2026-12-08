@@ -167,22 +167,25 @@ mod imp {
     };
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-    use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
+    use windows_sys::Win32::System::Threading::{
+        CreateMutexW, GetCurrentProcessId, OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+    };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
         VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
     };
     use windows_sys::Win32::UI::Shell::{
-        Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD, NIM_DELETE,
-        NIM_MODIFY, NOTIFYICONDATAW,
+        ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD,
+        NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AllowSetForegroundWindow, AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
         DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows, FindWindowW, GetCursorPos, GetMessageW,
         GetWindowTextW, GetWindowThreadProcessId, IsWindow, IsWindowVisible, KillTimer, PostMessageW, PostQuitMessage,
         RegisterClassW, SetForegroundWindow, SetTimer, TrackPopupMenu, TranslateMessage, HICON, ICONINFO, MF_CHECKED,
-        MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, WM_APP,
-        WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+        MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+        TPM_RETURNCMD, WM_APP, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER,
+        WNDCLASSW,
     };
 
     const TRAY_CLASS_NAME: &str = "MicFilterTrayWndClass";
@@ -211,19 +214,51 @@ mod imp {
     const CF_UNICODETEXT: u32 = 13;
 
     // -----------------------------------------------------------------------
-    // Single-Instance Guard
+    // Single-Instance Guard + Self-Update Handoff Helpers
     // -----------------------------------------------------------------------
-    pub struct SingleInstanceGuard {
-        handle: HANDLE,
-    }
+    static INSTANCE_MUTEX: AtomicIsize = AtomicIsize::new(0);
+
+    pub struct SingleInstanceGuard;
 
     impl Drop for SingleInstanceGuard {
         fn drop(&mut self) {
-            if !self.handle.is_null() {
-                unsafe {
-                    CloseHandle(self.handle);
-                }
+            release_single_instance();
+        }
+    }
+
+    /// Explicitly release the single-instance mutex (used right before relaunching an updated binary).
+    pub fn release_single_instance() {
+        let h = INSTANCE_MUTEX.swap(0, Ordering::AcqRel) as HANDLE;
+        if !h.is_null() {
+            unsafe {
+                CloseHandle(h);
             }
+        }
+    }
+
+    /// Wait up to `timeout_ms` for an exiting parent PID to finish (used by a freshly updated binary).
+    pub fn wait_for_pid_exit(pid: u32, timeout_ms: u32) {
+        if pid == 0 || pid == unsafe { GetCurrentProcessId() } {
+            return;
+        }
+        unsafe {
+            let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+            if !h.is_null() {
+                WaitForSingleObject(h, timeout_ms);
+                CloseHandle(h);
+            }
+        }
+    }
+
+    /// Open an HTTPS URL in the user's default Windows browser.
+    pub fn open_url(url: &str) {
+        if !url.starts_with("https://") {
+            return;
+        }
+        unsafe {
+            let verb = wide("open");
+            let target = wide(url);
+            ShellExecuteW(null_mut(), verb.as_ptr(), target.as_ptr(), null(), null(), SW_SHOWNORMAL);
         }
     }
 
@@ -235,7 +270,7 @@ mod imp {
             let h = CreateMutexW(null(), 0, name.as_ptr());
             if h.is_null() {
                 // Fail-open if the OS refuses mutex creation.
-                return Some(SingleInstanceGuard { handle: null_mut() });
+                return Some(SingleInstanceGuard);
             }
             if GetLastError() == ERROR_ALREADY_EXISTS {
                 CloseHandle(h);
@@ -251,7 +286,8 @@ mod imp {
                 }
                 return None;
             }
-            Some(SingleInstanceGuard { handle: h })
+            INSTANCE_MUTEX.store(h as isize, Ordering::Release);
+            Some(SingleInstanceGuard)
         }
     }
 
@@ -418,11 +454,9 @@ mod imp {
                 }
             }
         }
-    }
-
-    impl Drop for SystemBridge {
-        fn drop(&mut self) {
-            let h = self.hwnd.load(Ordering::Acquire);
+        /// Cleanly unregister global hotkeys, remove the tray icon, and join the tray thread.
+        pub fn shutdown(&mut self) {
+            let h = self.hwnd.swap(0, Ordering::AcqRel);
             if h != 0 {
                 unsafe {
                     PostMessageW(h as HWND, WM_STOP, 0, 0);
@@ -431,6 +465,12 @@ mod imp {
             if let Some(t) = self.thread.take() {
                 let _ = t.join();
             }
+        }
+    }
+
+    impl Drop for SystemBridge {
+        fn drop(&mut self) {
+            self.shutdown();
         }
     }
 
@@ -1467,6 +1507,9 @@ mod imp {
     pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
         Some(SingleInstanceGuard)
     }
+    pub fn release_single_instance() {}
+    pub fn wait_for_pid_exit(_pid: u32, _timeout_ms: u32) {}
+    pub fn open_url(_url: &str) {}
     pub fn clipboard_set_text(_text: &str) -> Result<(), String> {
         Err("Clipboard unavailable on this platform.".into())
     }
@@ -1483,6 +1526,7 @@ mod imp {
         }
         pub fn update(&mut self, _state: TrayState) {}
         pub fn notify(&self, _title: &str, _body: &str, _warning: bool) {}
+        pub fn shutdown(&mut self) {}
     }
     pub fn poll_hotkey_capture() -> Option<Result<HotkeyChoice, ()>> {
         None
@@ -1515,7 +1559,7 @@ mod imp {
 
 pub use imp::{
     acquire_single_instance, apply_aero_glass, clipboard_get_text, clipboard_set_text, is_main_window_visible,
-    poll_hotkey_capture, MicVolumeWorker, SystemBridge,
+    open_url, poll_hotkey_capture, release_single_instance, wait_for_pid_exit, MicVolumeWorker, SystemBridge,
 };
 
 #[cfg(test)]

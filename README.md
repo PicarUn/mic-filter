@@ -23,6 +23,7 @@ There is no installer. Put `MicFilter.exe` in its own folder and run it. All con
 - System tray and hotkeys: single-instance launch, start minimized to tray, minimize to tray, disconnect notifications, always-on-top mini mode, global hotkeys (toggle mute, push-to-talk with release tail, push-to-mute, bypass, next/previous preset), and optional local chime cues on headphones.
 - Windows 7 Aero UI: light and dark glass themes with color tints, a see-through slider, optional frosted blur, and UI zoom (80% to 150%).
 - Presets and sharing: 4 built-in presets (*Discord Clean*, *Broadcast Warm*, *Noisy Room*, *Studio Raw*), local saved presets, full settings backup/import, and clipboard share codes (`MICFILTER1:...`).
+- Built-in auto-updater: checks GitHub Releases in the background, verifies downloads against the published SHA-256 checksum, and lets you install with a 1-click **Update & Restart** button (or apply automatically when quitting) without interrupting a live mic session.
 
 ## Setup with Discord, OBS, or games
 
@@ -60,3 +61,4 @@ Everything is stored next to `MicFilter.exe` (nothing is written to `%APPDATA%`)
 - `src/sys_win.rs`: Win32 system tray, global hotkeys, DWM Aero glass, clipboard helpers, off-thread WASAPI mic volume lock
 - `src/app.rs`: `eframe`/`egui` interface, meters, interactive EQ/spectrum/spectrogram and dynamics graphs
 - `src/settings.rs`: config structs, sanitization, built-in presets, JSON/share-code persistence
+- `src/updater.rs`: GitHub Releases auto-updater using Windows WinHTTP, streaming SHA-256 verification, and atomic rename-swap restart

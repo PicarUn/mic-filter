@@ -5,8 +5,39 @@ mod audio;
 mod dsp;
 mod settings;
 mod sys_win;
+mod updater;
+
+fn parse_launch_flags() -> (Option<u32>, Option<String>, bool) {
+    let mut args = std::env::args().skip(1);
+    let mut wait_pid: Option<u32> = None;
+    let mut updated_from: Option<String> = None;
+    let mut force_show = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--wait-pid" => {
+                if let Some(v) = args.next() {
+                    wait_pid = v.parse::<u32>().ok();
+                }
+            }
+            "--updated-from" => {
+                updated_from = args.next();
+            }
+            "--show" => {
+                force_show = true;
+            }
+            _ => {}
+        }
+    }
+    (wait_pid, updated_from, force_show)
+}
 
 fn main() -> eframe::Result {
+    let (wait_pid, updated_from, force_show) = parse_launch_flags();
+    if let Some(pid) = wait_pid {
+        sys_win::wait_for_pid_exit(pid, 4000);
+    }
+    updater::cleanup_old_binary_on_startup();
+
     // Prevent duplicate instances: if Mic Filter is already running (even in the tray),
     // wake and focus the existing window and exit cleanly.
     let Some(_instance_guard) = sys_win::acquire_single_instance() else {
@@ -14,6 +45,7 @@ fn main() -> eframe::Result {
     };
 
     let cfg = settings::AppConfig::load();
+    let start_visible = force_show || !cfg.start_minimized;
     let icon = eframe::egui::IconData {
         rgba: sys_win::generate_aero_orb_rgba(64, cfg.aero_tint.rgb()),
         width: 64,
@@ -26,7 +58,7 @@ fn main() -> eframe::Result {
         .with_min_inner_size([980.0, 640.0])
         .with_decorations(false)
         .with_transparent(true)
-        .with_visible(!cfg.start_minimized);
+        .with_visible(start_visible);
 
     if let Some([w, h]) = cfg.window_size {
         vp = vp.with_inner_size([w.clamp(980.0, 3840.0), h.clamp(640.0, 2160.0)]);
@@ -40,5 +72,9 @@ fn main() -> eframe::Result {
     }
 
     let options = eframe::NativeOptions { viewport: vp, persist_window: false, ..Default::default() };
-    eframe::run_native("Mic Filter", options, Box::new(|cc| Ok(Box::new(app::MicFilterApp::new(cc)))))
+    eframe::run_native(
+        "Mic Filter",
+        options,
+        Box::new(move |cc| Ok(Box::new(app::MicFilterApp::new(cc, force_show, updated_from)))),
+    )
 }

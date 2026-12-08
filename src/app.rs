@@ -6,6 +6,7 @@ use crate::audio::{self, ChimeKind, DeviceEntry, Engine, RecMode, Shared, MAX_RE
 use crate::dsp::{self, db_to_lin, lin_to_db, SpectrumAnalyzer, FFT_SIZE, SAMPLE_RATE};
 use crate::settings::*;
 use crate::sys_win::{self, SysEvent, SystemBridge, TrayState};
+use crate::updater::{self, ReleaseInfo, UpdateManager, UpdateState};
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Mesh, Pos2, Rect,
     RichText, Sense, Shape, Stroke, StrokeKind, Ui,
@@ -482,6 +483,13 @@ pub struct MicFilterApp {
     sec_tray_open: bool,
     sec_appearance_open: bool,
     sec_backup_open: bool,
+    sec_updates_open: bool,
+    // Auto-updater (GitHub Releases + SHA-256 + Update & Restart)
+    updater: UpdateManager,
+    startup_update_at: Option<Instant>,
+    update_banner_dismissed_ver: Option<String>,
+    update_notified_ver: Option<String>,
+    show_release_notes: Option<ReleaseInfo>,
     // Desktop Gadget Mini-Mode
     mini_mode: bool,
     pre_mini_size: [f32; 2],
@@ -499,7 +507,7 @@ pub struct MicFilterApp {
 }
 
 impl MicFilterApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, force_show: bool, updated_from: Option<String>) -> Self {
         setup_win7_fonts(&cc.egui_ctx);
         let config_exists = config_path().exists();
         let mut config = AppConfig::load();
@@ -518,7 +526,7 @@ impl MicFilterApp {
         let presets = list_presets();
         let mut all_presets: Vec<String> = built_in_presets().into_iter().map(|(n, _)| n.to_string()).collect();
         all_presets.extend(presets.iter().cloned());
-        let start_visible = !config.start_minimized;
+        let start_visible = force_show || !config.start_minimized;
         let tray_sig_init = TraySig {
             running: false,
             muted: config.chain.muted,
@@ -593,8 +601,20 @@ impl MicFilterApp {
                 .map(|d| d.id.clone())
         });
 
-        let pending_start_hide = config.start_minimized;
+        let pending_start_hide = !force_show && config.start_minimized;
         let now = Instant::now();
+        let startup_update_at = if config.auto_check_updates {
+            Some(now + Duration::from_secs(5))
+        } else {
+            None
+        };
+        let updater = UpdateManager::new(cc.egui_ctx.clone());
+        let post_update_notice = updated_from.map(|old| {
+            (
+                format!("Updated Mic Filter v{old} -> v{}!", updater::CURRENT_VERSION),
+                now,
+            )
+        });
         let mut app = Self {
             saved: config.clone(),
             published: initial_chain,
@@ -607,7 +627,7 @@ impl MicFilterApp {
             next_monitor_reconnect: None,
             status: "Ready — click Start to activate microphone filtering".into(),
             error: None,
-            notice: None,
+            notice: post_update_notice,
             inputs,
             outputs,
             selected: ModuleKind::NoiseSuppression,
@@ -657,6 +677,12 @@ impl MicFilterApp {
             sec_tray_open: false,
             sec_appearance_open: false,
             sec_backup_open: false,
+            sec_updates_open: false,
+            updater,
+            startup_update_at,
+            update_banner_dismissed_ver: None,
+            update_notified_ver: None,
+            show_release_notes: None,
             mini_mode: false,
             pre_mini_size,
             sys,
@@ -693,6 +719,20 @@ impl MicFilterApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    fn apply_update_and_restart(&mut self, staged_path: &std::path::Path) {
+        self.stop();
+        self.save_config();
+        self.sys.shutdown();
+        sys_win::release_single_instance();
+        match updater::swap_and_relaunch(staged_path) {
+            Ok(()) => std::process::exit(0),
+            Err(e) => {
+                let _ = sys_win::acquire_single_instance();
+                self.error = Some(format!("Update failed (original binary kept safely): {e}"));
+            }
+        }
     }
 
     fn show_notice(&mut self, msg: impl Into<String>) {
@@ -1382,6 +1422,30 @@ impl MicFilterApp {
             active_ui,
         );
 
+        // Delayed background update check on startup + optional tray balloon when an update is ready
+        if self.startup_update_at.is_some_and(|t| Instant::now() >= t) {
+            self.startup_update_at = None;
+            if self.config.auto_check_updates {
+                self.updater.check_now(
+                    true,
+                    self.config.auto_download_updates,
+                    &self.config.skipped_update_version,
+                );
+            }
+        }
+        if !self.visible && self.config.tray_notifications {
+            if let UpdateState::Ready { info, .. } = self.updater.snapshot() {
+                if self.update_notified_ver.as_deref() != Some(info.version.as_str()) {
+                    self.update_notified_ver = Some(info.version.clone());
+                    self.sys.notify(
+                        &format!("Mic Filter v{} Ready", info.version),
+                        "Open Mic Filter and click Update & Restart whenever you're ready.",
+                        false,
+                    );
+                }
+            }
+        }
+
         // Raw pre-gain microphone clip detection
         if self.shared.input_clipped.swap(false, Ordering::AcqRel) {
             self.input_clip_until = Some(Instant::now() + Duration::from_secs(8));
@@ -1979,9 +2043,10 @@ impl MicFilterApp {
             self.load_preset_by_name(&name);
         }
 
-        // --- Banners (Mic-Check Clip Controls, Auto-Calibrate, Clipping, Monitor Echo, Solo/Audition, Notice, Errors) ---
+        // --- Banners (Mic-Check Clip Controls, Auto-Calibrate, Updates, Clipping, Monitor Echo, Solo/Audition, Notice, Errors) ---
         self.mic_check_banner(ui, glass_rgb, glass_op);
         self.calibration_banner(ui);
+        self.update_banner(ui, glass_rgb, glass_op);
 
         if self.input_clip_until.is_some() {
             let mut dismiss = false;
@@ -2132,6 +2197,100 @@ impl MicFilterApp {
             self.config.chain.muted = muted;
             self.sync_undo_baseline();
             self.calib = CalibState::Idle;
+        }
+    }
+
+    fn update_banner(&mut self, ui: &mut Ui, glass_rgb: [u8; 3], glass_op: f32) {
+        let th = pal(ui);
+        let upd = self.updater.snapshot();
+        let mut do_download: Option<ReleaseInfo> = None;
+        let mut do_cancel = false;
+        let mut do_restart: Option<std::path::PathBuf> = None;
+        let mut do_notes: Option<ReleaseInfo> = None;
+        let mut do_dismiss: Option<String> = None;
+
+        match upd {
+            UpdateState::Available(info) => {
+                if self.update_banner_dismissed_ver.as_deref() == Some(info.version.as_str()) {
+                    return;
+                }
+                let ver = info.version.clone();
+                let info_dl = info.clone();
+                let info_notes = info.clone();
+                info_banner(ui, th.banner_info_bg, th.banner_info_border, glass_rgb, glass_op, |ui| {
+                    ui.label(RichText::new(format!("Update available: Mic Filter v{ver}")).color(th.heading).strong());
+                    if aero_button(ui, "Download", BtnIcon::None, BtnTone::Blue, true, 82.0).clicked() {
+                        do_download = Some(info_dl);
+                    }
+                    if aero_button(ui, "What's New", BtnIcon::None, BtnTone::Neutral, false, 84.0).clicked() {
+                        do_notes = Some(info_notes);
+                    }
+                    if aero_button(ui, "Later", BtnIcon::None, BtnTone::Neutral, false, 52.0).clicked() {
+                        do_dismiss = Some(ver);
+                    }
+                });
+            }
+            UpdateState::Downloading { info, downloaded, total } => {
+                let mb_done = downloaded as f64 / (1024.0 * 1024.0);
+                let frac = if total > 0 { (downloaded as f32 / total as f32).clamp(0.0, 1.0) } else { 0.0 };
+                let lbl = if total > 0 {
+                    let mb_tot = total as f64 / (1024.0 * 1024.0);
+                    format!("Downloading Mic Filter v{} ({mb_done:.1} / {mb_tot:.1} MB)…", info.version)
+                } else {
+                    format!("Downloading Mic Filter v{} ({mb_done:.1} MB)…", info.version)
+                };
+                info_banner(ui, th.banner_info_bg, th.banner_info_border, glass_rgb, glass_op, |ui| {
+                    ui.label(RichText::new(lbl).color(th.heading).strong());
+                    win7_mini_progress(ui, frac, BtnTone::Blue, 130.0);
+                    if aero_button(ui, "Cancel", BtnIcon::None, BtnTone::Neutral, false, 60.0).clicked() {
+                        do_cancel = true;
+                    }
+                });
+            }
+            UpdateState::Ready { info, staged_path } => {
+                if self.update_banner_dismissed_ver.as_deref() == Some(info.version.as_str()) {
+                    return;
+                }
+                let ver = info.version.clone();
+                let info_notes = info.clone();
+                let staged = staged_path.clone();
+                info_banner(ui, th.banner_ok_bg, th.banner_ok_border, glass_rgb, glass_op, |ui| {
+                    ui.label(
+                        RichText::new(format!("Mic Filter v{ver} is verified and ready to install"))
+                            .color(th.ok_text)
+                            .strong(),
+                    );
+                    if aero_button(ui, "Update & Restart", BtnIcon::Refresh, BtnTone::Green, true, 128.0)
+                        .on_hover_text("Safely swaps MicFilter.exe and restarts immediately with your current settings")
+                        .clicked()
+                    {
+                        do_restart = Some(staged);
+                    }
+                    if aero_button(ui, "What's New", BtnIcon::None, BtnTone::Neutral, false, 84.0).clicked() {
+                        do_notes = Some(info_notes);
+                    }
+                    if aero_button(ui, "Later", BtnIcon::None, BtnTone::Neutral, false, 52.0).clicked() {
+                        do_dismiss = Some(ver);
+                    }
+                });
+            }
+            _ => {}
+        }
+
+        if let Some(info) = do_download {
+            self.updater.download(info);
+        }
+        if do_cancel {
+            self.updater.cancel();
+        }
+        if let Some(info) = do_notes {
+            self.show_release_notes = Some(info);
+        }
+        if let Some(ver) = do_dismiss {
+            self.update_banner_dismissed_ver = Some(ver);
+        }
+        if let Some(path) = do_restart {
+            self.apply_update_and_restart(&path);
         }
     }
 
@@ -2464,6 +2623,26 @@ impl MicFilterApp {
                 self.backup_reset_ui(ui);
             });
             self.sec_backup_open = open;
+
+            ui.add_space(5.0);
+            let upd_badge = match self.updater.snapshot() {
+                UpdateState::Checking => "Checking…".to_string(),
+                UpdateState::Available(info) => format!("v{} new", info.version),
+                UpdateState::Downloading { downloaded, total, .. } => {
+                    if total > 0 {
+                        format!("DL {:.0}%", (downloaded as f32 / total as f32 * 100.0).clamp(0.0, 100.0))
+                    } else {
+                        "Downloading…".to_string()
+                    }
+                }
+                UpdateState::Ready { info, .. } => format!("v{} ready!", info.version),
+                _ => format!("v{}", updater::CURRENT_VERSION),
+            };
+            let mut open = self.sec_updates_open;
+            win7_collapsible_section(ui, "sec_updates", "Updates", &upd_badge, &mut open, |ui| {
+                self.updates_sidebar_ui(ui);
+            });
+            self.sec_updates_open = open;
             ui.add_space(4.0);
         });
     }
@@ -3038,6 +3217,230 @@ impl MicFilterApp {
                 self.set_ui_zoom(ui.ctx(), 1.0);
             }
         });
+    }
+
+    fn updates_sidebar_ui(&mut self, ui: &mut Ui) {
+        let th = pal(ui);
+        let upd = self.updater.snapshot();
+        let mut do_check = false;
+        let mut do_download: Option<ReleaseInfo> = None;
+        let mut do_cancel = false;
+        let mut do_restart: Option<std::path::PathBuf> = None;
+        let mut do_notes: Option<ReleaseInfo> = None;
+        let mut do_skip: Option<String> = None;
+
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("Installed: v{}", updater::CURRENT_VERSION)).color(th.text).strong().size(11.5));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("GitHub").on_hover_text("Open GitHub Releases page in your browser").clicked() {
+                    sys_win::open_url(updater::RELEASES_PAGE_URL);
+                }
+            });
+        });
+
+        match &upd {
+            UpdateState::Idle => {
+                ui.label(RichText::new("Checks GitHub Releases (SHA-256 verified)").color(th.text_muted).size(11.0));
+            }
+            UpdateState::Checking => {
+                ui.label(RichText::new("Checking GitHub for updates…").color(th.heading).size(11.5));
+            }
+            UpdateState::UpToDate { checked_at } => {
+                let secs = checked_at.elapsed().as_secs();
+                let ago = if secs < 5 {
+                    "just now".to_string()
+                } else if secs < 60 {
+                    format!("{secs}s ago")
+                } else {
+                    format!("{}m ago", secs / 60)
+                };
+                ui.label(RichText::new(format!("✓ Up to date ({ago})")).color(th.ok_text).strong().size(11.5));
+            }
+            UpdateState::Available(info) => {
+                ui.label(RichText::new(format!("New version available: v{}", info.version)).color(th.heading).strong().size(11.5));
+            }
+            UpdateState::Downloading { info, downloaded, total } => {
+                let mb_done = *downloaded as f64 / (1024.0 * 1024.0);
+                let frac = if *total > 0 { (*downloaded as f32 / *total as f32).clamp(0.0, 1.0) } else { 0.0 };
+                let lbl = if *total > 0 {
+                    let mb_tot = *total as f64 / (1024.0 * 1024.0);
+                    format!("Downloading v{} ({mb_done:.1} / {mb_tot:.1} MB)…", info.version)
+                } else {
+                    format!("Downloading v{} ({mb_done:.1} MB)…", info.version)
+                };
+                ui.label(RichText::new(lbl).color(th.heading).size(11.0));
+                win7_mini_progress(ui, frac, BtnTone::Blue, (ui.available_width() - 6.0).max(120.0));
+            }
+            UpdateState::Ready { info, .. } => {
+                ui.label(
+                    RichText::new(format!("✓ v{} downloaded & SHA-256 verified", info.version))
+                        .color(th.ok_text)
+                        .strong()
+                        .size(11.5),
+                );
+            }
+            UpdateState::Error(msg) => {
+                ui.label(RichText::new(msg).color(th.err_text).size(11.0));
+            }
+        }
+
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            match &upd {
+                UpdateState::Ready { info, staged_path } => {
+                    if aero_button(ui, "Update & Restart", BtnIcon::Refresh, BtnTone::Green, true, 134.0)
+                        .on_hover_text("Replace MicFilter.exe and restart immediately")
+                        .clicked()
+                    {
+                        do_restart = Some(staged_path.clone());
+                    }
+                    if aero_button(ui, "Notes", BtnIcon::None, BtnTone::Neutral, false, 56.0).clicked() {
+                        do_notes = Some(info.clone());
+                    }
+                }
+                UpdateState::Downloading { .. } => {
+                    if aero_button(ui, "Cancel Download", BtnIcon::None, BtnTone::Neutral, false, 120.0).clicked() {
+                        do_cancel = true;
+                    }
+                }
+                UpdateState::Available(info) => {
+                    if aero_button(ui, "Download", BtnIcon::None, BtnTone::Blue, true, 82.0).clicked() {
+                        do_download = Some(info.clone());
+                    }
+                    if aero_button(ui, "Notes", BtnIcon::None, BtnTone::Neutral, false, 52.0).clicked() {
+                        do_notes = Some(info.clone());
+                    }
+                    if ui.small_button("Skip").on_hover_text("Skip startup alerts for this version").clicked() {
+                        do_skip = Some(info.version.clone());
+                    }
+                }
+                UpdateState::Checking => {
+                    ui.add_enabled_ui(false, |ui| {
+                        let _ = aero_button(ui, "Checking…", BtnIcon::Refresh, BtnTone::Neutral, false, 118.0);
+                    });
+                }
+                _ => {
+                    if aero_button(ui, "Check for Updates", BtnIcon::Refresh, BtnTone::Neutral, false, 132.0).clicked() {
+                        do_check = true;
+                    }
+                }
+            }
+        });
+
+        ui.add_space(4.0);
+        ui.checkbox(&mut self.config.auto_check_updates, "Auto-check on startup");
+        ui.checkbox(&mut self.config.auto_download_updates, "Auto-download updates in background")
+            .on_hover_text("Downloads and verifies new releases quietly so Update & Restart is 1-click without interrupting your mic.");
+        ui.checkbox(&mut self.config.install_update_on_exit, "Install staged update when quitting")
+            .on_hover_text("If an update was downloaded while you were busy, automatically apply it when you close Mic Filter.");
+
+        if !self.config.skipped_update_version.is_empty() {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("Skipped v{}", self.config.skipped_update_version))
+                        .color(th.text_muted)
+                        .size(10.5),
+                );
+                if ui.small_button("Reset").clicked() {
+                    self.config.skipped_update_version.clear();
+                }
+            });
+        }
+
+        if do_check {
+            self.update_banner_dismissed_ver = None;
+            self.updater.check_now(false, self.config.auto_download_updates, "");
+        }
+        if let Some(info) = do_download {
+            self.update_banner_dismissed_ver = None;
+            self.updater.download(info);
+        }
+        if do_cancel {
+            self.updater.cancel();
+        }
+        if let Some(info) = do_notes {
+            self.show_release_notes = Some(info);
+        }
+        if let Some(ver) = do_skip {
+            self.config.skipped_update_version = ver.clone();
+            self.update_banner_dismissed_ver = Some(ver);
+            self.show_notice("Skipped this release for startup prompts.");
+        }
+        if let Some(path) = do_restart {
+            self.apply_update_and_restart(&path);
+        }
+    }
+
+    fn release_notes_modal(&mut self, ctx: &egui::Context) {
+        let Some(info) = self.show_release_notes.clone() else {
+            return;
+        };
+        let th = ThemePalette::get(self.config.dark_mode);
+        let upd = self.updater.snapshot();
+        let staged = match &upd {
+            UpdateState::Ready { info: r, staged_path } if r.version == info.version => Some(staged_path.clone()),
+            _ => None,
+        };
+        let is_dl = matches!(&upd, UpdateState::Downloading { info: r, .. } if r.version == info.version);
+        let mut open = true;
+        let mut do_download = false;
+        let mut do_restart: Option<std::path::PathBuf> = None;
+
+        egui::Window::new(format!("What's New in {}", info.name))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .fixed_size(vec2(480.0, 320.0))
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(format!("Current: v{}  ->  New: v{}", updater::CURRENT_VERSION, info.version))
+                        .color(th.heading)
+                        .strong(),
+                );
+                ui.add_space(6.0);
+                win7_card(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    egui::ScrollArea::vertical().max_height(195.0).show(ui, |ui| {
+                        let body = if info.notes.is_empty() {
+                            "No release notes were included for this tag."
+                        } else {
+                            info.notes.as_str()
+                        };
+                        ui.label(RichText::new(body).color(th.text).size(12.0));
+                    });
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if aero_button(ui, "View on GitHub", BtnIcon::None, BtnTone::Neutral, false, 112.0).clicked() {
+                        sys_win::open_url(&info.html_url);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if let Some(ref path) = staged {
+                            if aero_button(ui, "Update & Restart", BtnIcon::Refresh, BtnTone::Green, true, 132.0).clicked() {
+                                do_restart = Some(path.clone());
+                            }
+                        } else if !is_dl {
+                            if aero_button(ui, "Download Update", BtnIcon::None, BtnTone::Blue, true, 122.0).clicked() {
+                                do_download = true;
+                            }
+                        } else {
+                            ui.label(RichText::new("Downloading…").color(th.heading));
+                        }
+                    });
+                });
+            });
+
+        if !open {
+            self.show_release_notes = None;
+        }
+        if do_download {
+            self.updater.download(info);
+        }
+        if let Some(path) = do_restart {
+            self.show_release_notes = None;
+            self.apply_update_and_restart(&path);
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -4030,13 +4433,17 @@ impl eframe::App for MicFilterApp {
                 || self.devices_dirty_at.is_some()
                 || self.input_clip_until.is_some()
                 || self.shared.noise_print_learning_progress().is_some()
+                || self.updater.is_busy()
+                || self.startup_update_at.is_some()
                 || self.glass_reapply > 0)
         {
             ctx.request_repaint_after(Duration::from_millis(15));
         } else if !active_ui
             && (self.want_running
                 || self.changed_at.is_some()
-                || self.devices_dirty_at.is_some())
+                || self.devices_dirty_at.is_some()
+                || self.updater.is_busy()
+                || self.startup_update_at.is_some())
         {
             ctx.request_repaint_after(Duration::from_millis(450));
         }
@@ -4049,7 +4456,11 @@ impl eframe::App for MicFilterApp {
             return;
         }
         // Keyboard shortcuts: Undo/Redo, UI Zoom (Ctrl +/-/0), and Focused Quick Keys (1–7, M, B)
-        if !ui.ctx().egui_wants_keyboard_input() && self.recording_hotkey.is_none() && !self.show_wizard {
+        if !ui.ctx().egui_wants_keyboard_input()
+            && self.recording_hotkey.is_none()
+            && !self.show_wizard
+            && self.show_release_notes.is_none()
+        {
             let (do_undo, do_redo, zoom_delta, zoom_reset, quick_mod, quick_mute, quick_bypass) = ui.ctx().input(|i| {
                 let ctrl = i.modifiers.ctrl && !i.modifiers.alt;
                 let bare = !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift;
@@ -4166,6 +4577,7 @@ impl eframe::App for MicFilterApp {
                 .show(ui, |ui| self.editor(ui));
 
             self.setup_wizard_modal(ui.ctx());
+            self.release_notes_modal(ui.ctx());
         }
 
         handle_window_resize(ui, self.mini_mode);
@@ -4197,6 +4609,11 @@ impl Drop for MicFilterApp {
     fn drop(&mut self) {
         self.engine = None;
         let _ = self.config.save();
+        if self.config.install_update_on_exit {
+            if let Some((_, staged)) = self.updater.staged_ready() {
+                let _ = updater::swap_executable_in_place(&staged);
+            }
+        }
     }
 }
 
