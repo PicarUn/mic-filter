@@ -1749,7 +1749,7 @@ dependencies = [
 
 [[package]]
 name = "mic_filter"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "cpal",
  "dfn3_rs",

@@ -32,7 +32,7 @@ pub struct ReleaseInfo {
     pub html_url: String,
     pub exe_url: String,
     pub exe_size: u64,
-    pub sha256_url: Option<String>,
+    pub sha256_url: String,
 }
 
 #[derive(Clone, Debug)]
@@ -63,9 +63,19 @@ pub fn parse_semver(raw: &str) -> Option<(u32, u32, u32)> {
     Some((major, minor, patch))
 }
 
+fn is_prerelease_tag(raw: &str) -> bool {
+    let s = raw.trim().trim_start_matches(['v', 'V']);
+    let without_build = s.split('+').next().unwrap_or(s);
+    without_build.contains('-')
+}
+
 pub fn is_newer_version(remote: &str, current: &str) -> bool {
     match (parse_semver(remote), parse_semver(current)) {
-        (Some(r), Some(c)) => r > c,
+        (Some(r), Some(c)) => {
+            let r_stable = !is_prerelease_tag(remote);
+            let c_stable = !is_prerelease_tag(current);
+            (r, r_stable) > (c, c_stable)
+        }
         _ => false,
     }
 }
@@ -220,11 +230,15 @@ pub fn staged_exe_path(current_exe: &Path) -> PathBuf {
     append_suffix(current_exe, ".new")
 }
 
+pub fn partial_exe_path(current_exe: &Path) -> PathBuf {
+    append_suffix(current_exe, ".part")
+}
+
 pub fn backup_exe_path(current_exe: &Path) -> PathBuf {
     append_suffix(current_exe, ".old")
 }
 
-/// Remove any leftover `.old` executable from a previous self-update (and stale `.new` downloads).
+/// Remove any leftover `.old` executable from a previous self-update (and stale `.new`/`.part` downloads).
 pub fn cleanup_old_binary_on_startup() {
     let Ok(cur) = std::env::current_exe() else {
         return;
@@ -238,38 +252,90 @@ pub fn cleanup_old_binary_on_startup() {
             std::thread::sleep(Duration::from_millis(120));
         }
     }
-    let partial = staged_exe_path(&cur);
-    if partial.exists() {
-        let _ = fs::remove_file(&partial);
+    for leftover in [staged_exe_path(&cur), partial_exe_path(&cur)] {
+        if leftover.exists() {
+            let _ = fs::remove_file(&leftover);
+        }
     }
 }
 
 fn verify_pe_header(path: &Path) -> Result<(), String> {
+    use std::io::{Seek, SeekFrom};
     let mut f = File::open(path).map_err(|e| format!("Could not read staged update: {e}"))?;
     let meta = f.metadata().map_err(|e| format!("Could not inspect staged update: {e}"))?;
-    if meta.len() < MIN_EXE_BYTES {
+    let len = meta.len();
+    if len < MIN_EXE_BYTES {
         return Err("Downloaded update file is unexpectedly small or incomplete.".into());
     }
-    let mut magic = [0u8; 2];
-    f.read_exact(&mut magic).map_err(|e| format!("Could not read update header: {e}"))?;
-    if &magic != b"MZ" {
+    if len > MAX_EXE_BYTES {
+        return Err("Downloaded update file exceeds maximum allowed size.".into());
+    }
+    let mut dos = [0u8; 64];
+    f.read_exact(&mut dos).map_err(|e| format!("Could not read update header: {e}"))?;
+    if &dos[0..2] != b"MZ" {
         return Err("Downloaded file is not a valid Windows executable.".into());
+    }
+    let pe_off = u32::from_le_bytes([dos[60], dos[61], dos[62], dos[63]]) as u64;
+    if pe_off < 64 || pe_off.saturating_add(6) > len {
+        return Err("Downloaded executable has an invalid PE header offset.".into());
+    }
+    f.seek(SeekFrom::Start(pe_off))
+        .map_err(|e| format!("Could not seek to PE header: {e}"))?;
+    let mut pe_hdr = [0u8; 6];
+    f.read_exact(&mut pe_hdr)
+        .map_err(|e| format!("Could not read PE signature: {e}"))?;
+    if &pe_hdr[0..4] != b"PE\0\0" {
+        return Err("Downloaded file does not contain a valid PE signature.".into());
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let machine = u16::from_le_bytes([pe_hdr[4], pe_hdr[5]]);
+        if machine != 0x8664 {
+            return Err(format!(
+                "Downloaded executable architecture (0x{machine:04X}) does not match x64 Windows."
+            ));
+        }
     }
     Ok(())
 }
 
+fn retry_fs_op<F>(mut op: F) -> std::io::Result<()>
+where
+    F: FnMut() -> std::io::Result<()>,
+{
+    let mut last_err = None;
+    for attempt in 0..5 {
+        match op() {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 4 {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("filesystem operation failed")))
+}
+
 /// Atomically replace the running executable with `staged_path` (same folder rename-swap).
-/// On failure, restores the original executable cleanly.
+/// Retries briefly to ride out transient Windows Defender sharing locks and rolls back cleanly on failure.
 pub fn swap_executable_in_place(staged_path: &Path) -> Result<PathBuf, String> {
     verify_pe_header(staged_path)?;
     let cur = std::env::current_exe().map_err(|e| format!("Could not locate current executable: {e}"))?;
     let old = backup_exe_path(&cur);
     if old.exists() {
-        let _ = fs::remove_file(&old);
+        let _ = retry_fs_op(|| {
+            if !old.exists() {
+                return Ok(());
+            }
+            fs::remove_file(&old)
+        });
     }
-    fs::rename(&cur, &old).map_err(|e| format!("Could not move current executable aside: {e}"))?;
-    if let Err(e) = fs::rename(staged_path, &cur) {
-        let _ = fs::rename(&old, &cur);
+    retry_fs_op(|| fs::rename(&cur, &old))
+        .map_err(|e| format!("Could not move current executable aside: {e}"))?;
+    if let Err(e) = retry_fs_op(|| fs::rename(staged_path, &cur)) {
+        let _ = retry_fs_op(|| fs::rename(&old, &cur));
         return Err(format!("Could not install new executable: {e}"));
     }
     Ok(cur)
@@ -325,9 +391,14 @@ struct GhAsset {
     browser_download_url: String,
     #[serde(default)]
     size: u64,
+    #[serde(default)]
+    state: String,
 }
 
 fn parse_https_url(url: &str) -> Result<(&str, &str), String> {
+    if url.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return Err("Refusing update URL containing control characters.".into());
+    }
     let rest = url
         .strip_prefix("https://")
         .ok_or_else(|| "Refusing non-HTTPS update URL.".to_string())?;
@@ -341,6 +412,7 @@ fn parse_https_url(url: &str) -> Result<(&str, &str), String> {
             | "github.com"
             | "objects.githubusercontent.com"
             | "release-assets.githubusercontent.com"
+            | "github-releases.githubusercontent.com"
     );
     if !host_ok {
         return Err(format!("Unexpected update host: {host}"));
@@ -348,9 +420,13 @@ fn parse_https_url(url: &str) -> Result<(&str, &str), String> {
     Ok((host, path))
 }
 
+fn asset_ready(a: &GhAsset) -> bool {
+    a.state.is_empty() || a.state.eq_ignore_ascii_case("uploaded")
+}
+
 fn parse_release_json(json: &[u8]) -> Result<ReleaseInfo, String> {
     let rel: GhRelease = serde_json::from_slice(json).map_err(|e| format!("Invalid GitHub release data: {e}"))?;
-    if rel.draft || rel.prerelease {
+    if rel.draft || rel.prerelease || is_prerelease_tag(&rel.tag_name) {
         return Err("Latest release is not a stable release.".into());
     }
     let version = rel.tag_name.trim().trim_start_matches(['v', 'V']).to_string();
@@ -360,20 +436,19 @@ fn parse_release_json(json: &[u8]) -> Result<ReleaseInfo, String> {
     let exe_asset = rel
         .assets
         .iter()
-        .find(|a| a.name.eq_ignore_ascii_case("MicFilter.exe"))
+        .find(|a| a.name.eq_ignore_ascii_case("MicFilter.exe") && asset_ready(a))
         .ok_or_else(|| "Latest GitHub release does not contain MicFilter.exe yet.".to_string())?;
+    if exe_asset.size > MAX_EXE_BYTES || (exe_asset.size > 0 && exe_asset.size < MIN_EXE_BYTES) {
+        return Err("Published MicFilter.exe asset has an unexpected file size.".into());
+    }
     let _ = parse_https_url(&exe_asset.browser_download_url)?;
     let sha_asset = rel
         .assets
         .iter()
-        .find(|a| a.name.eq_ignore_ascii_case("MicFilter.exe.sha256"));
-    let sha256_url = match sha_asset {
-        Some(a) => {
-            let _ = parse_https_url(&a.browser_download_url)?;
-            Some(a.browser_download_url.clone())
-        }
-        None => None,
-    };
+        .find(|a| a.name.eq_ignore_ascii_case("MicFilter.exe.sha256") && asset_ready(a))
+        .ok_or_else(|| "Latest GitHub release does not contain MicFilter.exe.sha256 yet.".to_string())?;
+    let _ = parse_https_url(&sha_asset.browser_download_url)?;
+    let sha256_url = sha_asset.browser_download_url.clone();
     let html_url = if rel.html_url.starts_with("https://github.com/") {
         rel.html_url
     } else {
@@ -405,14 +480,16 @@ mod http {
     use std::ffi::c_void;
     use std::ptr::null;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::Networking::WinHttp::{
         WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
         WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
         WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
-        WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP,
-        WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER64, WINHTTP_QUERY_FLAG_NUMBER,
-        WINHTTP_QUERY_STATUS_CODE,
+        WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2, WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3,
+        WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_OPTION_SECURE_PROTOCOLS,
+        WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_FLAG_NUMBER64,
+        WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE,
     };
 
     fn wide(s: &str) -> Vec<u16> {
@@ -430,6 +507,36 @@ mod http {
         }
     }
 
+    unsafe fn query_location_header(req: *mut c_void) -> Option<String> {
+        let mut byte_len: u32 = 0;
+        let _ = WinHttpQueryHeaders(
+            req,
+            WINHTTP_QUERY_LOCATION,
+            null(),
+            std::ptr::null_mut(),
+            &mut byte_len,
+            std::ptr::null_mut(),
+        );
+        if byte_len == 0 || byte_len > 16 * 1024 {
+            return None;
+        }
+        let mut buf = vec![0u16; (byte_len as usize).div_ceil(2) + 1];
+        if WinHttpQueryHeaders(
+            req,
+            WINHTTP_QUERY_LOCATION,
+            null(),
+            buf.as_mut_ptr().cast(),
+            &mut byte_len,
+            std::ptr::null_mut(),
+        ) == 0
+        {
+            return None;
+        }
+        let n = (byte_len as usize / 2).min(buf.len());
+        let end = buf[..n].iter().position(|&c| c == 0).unwrap_or(n);
+        Some(String::from_utf16_lossy(&buf[..end]).trim().to_string())
+    }
+
     pub fn get_stream(
         url: &str,
         extra_headers: Option<&str>,
@@ -437,130 +544,203 @@ mod http {
         cancel: &AtomicBool,
         mut on_chunk: impl FnMut(&[u8], u64, u64) -> Result<(), String>,
     ) -> Result<(), String> {
-        let (host, path) = parse_https_url(url)?;
+        if cancel.load(Ordering::Acquire) {
+            return Err("Update canceled.".into());
+        }
+        let (init_host, _) = parse_https_url(url)?;
+        let initial_host = init_host.to_string();
+        let total_deadline = Instant::now()
+            + if max_bytes <= 1024 * 1024 {
+                Duration::from_secs(30)
+            } else {
+                Duration::from_secs(300)
+            };
+
         unsafe {
             let ua = wide(&format!("MicFilter/{CURRENT_VERSION}"));
             let session = Handle(WinHttpOpen(ua.as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, null(), null(), 0));
             if session.0.is_null() {
                 return Err(format!("Could not open Windows HTTP session (err {}).", GetLastError()));
             }
-            let _ = WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, 30_000);
-            let policy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
-            let _ = WinHttpSetOption(
+            let _ = WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, 15_000);
+
+            // Best-effort restrict to TLS 1.2+ (fall back to TLS 1.2 if older Windows rejects TLS 1.3 flag).
+            let tls_12_13 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+            if WinHttpSetOption(
+                session.0,
+                WINHTTP_OPTION_SECURE_PROTOCOLS,
+                &tls_12_13 as *const _ as *const _,
+                std::mem::size_of::<u32>() as u32,
+            ) == 0
+            {
+                let tls_12 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+                let _ = WinHttpSetOption(
+                    session.0,
+                    WINHTTP_OPTION_SECURE_PROTOCOLS,
+                    &tls_12 as *const _ as *const _,
+                    std::mem::size_of::<u32>() as u32,
+                );
+            }
+
+            // Disable automatic redirects so every redirect hop is explicitly checked against `parse_https_url`.
+            let policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+            if WinHttpSetOption(
                 session.0,
                 WINHTTP_OPTION_REDIRECT_POLICY,
                 &policy as *const _ as *const _,
                 std::mem::size_of::<u32>() as u32,
-            );
-
-            let whost = wide(host);
-            let conn = Handle(WinHttpConnect(session.0, whost.as_ptr(), 443, 0));
-            if conn.0.is_null() {
-                return Err(format!("Could not connect to {host} (err {}).", GetLastError()));
+            ) == 0
+            {
+                return Err(format!("Could not configure HTTP redirect policy (err {}).", GetLastError()));
             }
 
-            let wverb = wide("GET");
-            let wpath = wide(path);
-            let req = Handle(WinHttpOpenRequest(
-                conn.0,
-                wverb.as_ptr(),
-                wpath.as_ptr(),
-                null(),
-                null(),
-                null(),
-                WINHTTP_FLAG_SECURE,
-            ));
-            if req.0.is_null() {
-                return Err(format!("Could not prepare HTTPS request (err {}).", GetLastError()));
-            }
-
-            let (hdr_ptr, hdr_len) = match extra_headers {
-                Some(h) => {
-                    let w = wide(h);
-                    (Some(w), (h.encode_utf16().count()) as u32)
-                }
-                None => (None, 0),
-            };
-            let ok = WinHttpSendRequest(
-                req.0,
-                hdr_ptr.as_ref().map_or(null(), |v| v.as_ptr()),
-                hdr_len,
-                null(),
-                0,
-                0,
-                0,
-            );
-            if ok == 0 {
-                return Err("Could not reach GitHub (check your internet connection).".into());
-            }
-            if WinHttpReceiveResponse(req.0, std::ptr::null_mut()) == 0 {
-                return Err("No response from GitHub (connection timed out or interrupted).".into());
-            }
-
-            let mut status: u32 = 0;
-            let mut status_len = std::mem::size_of::<u32>() as u32;
-            WinHttpQueryHeaders(
-                req.0,
-                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                null(),
-                &mut status as *mut _ as *mut _,
-                &mut status_len,
-                std::ptr::null_mut(),
-            );
-            if status == 403 || status == 429 {
-                return Err("GitHub API rate limit reached — please try again in a few minutes.".into());
-            }
-            if status == 404 {
-                return Err("No published release found on GitHub yet.".into());
-            }
-            if status != 200 {
-                return Err(format!("GitHub returned HTTP {status}."));
-            }
-
-            let mut content_len: u64 = 0;
-            let mut cl_size = std::mem::size_of::<u64>() as u32;
-            let has_cl = WinHttpQueryHeaders(
-                req.0,
-                WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER64,
-                null(),
-                &mut content_len as *mut _ as *mut _,
-                &mut cl_size,
-                std::ptr::null_mut(),
-            ) != 0;
-            let total = if has_cl { content_len } else { 0 };
-            if total > max_bytes {
-                return Err("Update file exceeds safe size limit.".into());
-            }
-
-            let mut downloaded: u64 = 0;
-            let mut buf = vec![0u8; 64 * 1024];
-            loop {
+            let mut current_url = url.to_string();
+            for _hop in 0..=5 {
                 if cancel.load(Ordering::Acquire) {
                     return Err("Update canceled.".into());
                 }
-                let mut avail: u32 = 0;
-                if WinHttpQueryDataAvailable(req.0, &mut avail) == 0 {
-                    return Err("Download interrupted while reading response.".into());
+                if Instant::now() > total_deadline {
+                    return Err("Update request timed out.".into());
                 }
-                if avail == 0 {
-                    break;
+                let (host, path) = parse_https_url(&current_url)?;
+                let send_headers = if host == initial_host { extra_headers } else { None };
+
+                let whost = wide(host);
+                let conn = Handle(WinHttpConnect(session.0, whost.as_ptr(), 443, 0));
+                if conn.0.is_null() {
+                    return Err(format!("Could not connect to {host} (err {}).", GetLastError()));
                 }
-                let to_read = (avail as usize).min(buf.len()) as u32;
-                let mut read: u32 = 0;
-                if WinHttpReadData(req.0, buf.as_mut_ptr().cast(), to_read, &mut read) == 0 {
-                    return Err("Download interrupted while receiving data.".into());
+
+                let wverb = wide("GET");
+                let wpath = wide(path);
+                let req = Handle(WinHttpOpenRequest(
+                    conn.0,
+                    wverb.as_ptr(),
+                    wpath.as_ptr(),
+                    null(),
+                    null(),
+                    null(),
+                    WINHTTP_FLAG_SECURE,
+                ));
+                if req.0.is_null() {
+                    return Err(format!("Could not prepare HTTPS request (err {}).", GetLastError()));
                 }
-                if read == 0 {
-                    break;
+
+                let (hdr_ptr, hdr_len) = match send_headers {
+                    Some(h) => {
+                        let w = wide(h);
+                        (Some(w), (h.encode_utf16().count()) as u32)
+                    }
+                    None => (None, 0),
+                };
+                let ok = WinHttpSendRequest(
+                    req.0,
+                    hdr_ptr.as_ref().map_or(null(), |v| v.as_ptr()),
+                    hdr_len,
+                    null(),
+                    0,
+                    0,
+                    0,
+                );
+                if ok == 0 {
+                    return Err(format!(
+                        "Could not reach update server (check your internet connection; err {}).",
+                        GetLastError()
+                    ));
                 }
-                downloaded = downloaded.saturating_add(read as u64);
-                if downloaded > max_bytes {
-                    return Err("Update file exceeded safe size limit.".into());
+                if cancel.load(Ordering::Acquire) {
+                    return Err("Update canceled.".into());
                 }
-                on_chunk(&buf[..read as usize], downloaded, total)?;
+                if WinHttpReceiveResponse(req.0, std::ptr::null_mut()) == 0 {
+                    return Err(format!(
+                        "No response from update server (connection timed out or interrupted; err {}).",
+                        GetLastError()
+                    ));
+                }
+
+                let mut status: u32 = 0;
+                let mut status_len = std::mem::size_of::<u32>() as u32;
+                WinHttpQueryHeaders(
+                    req.0,
+                    WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                    null(),
+                    &mut status as *mut _ as *mut _,
+                    &mut status_len,
+                    std::ptr::null_mut(),
+                );
+
+                if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                    let loc = query_location_header(req.0)
+                        .ok_or_else(|| format!("Update server returned HTTP {status} without a Location header."))?;
+                    current_url = if loc.starts_with('/') {
+                        format!("https://{host}{loc}")
+                    } else {
+                        loc
+                    };
+                    // Validate redirect target immediately before next hop.
+                    let _ = parse_https_url(&current_url)?;
+                    continue;
+                }
+
+                if status == 403 || status == 429 {
+                    return Err("GitHub rate limit or access restriction reached — please try again in a few minutes.".into());
+                }
+                if status == 404 {
+                    return Err("Requested update resource was not found on GitHub.".into());
+                }
+                if status != 200 {
+                    return Err(format!("Update server returned HTTP {status}."));
+                }
+
+                let mut content_len: u64 = 0;
+                let mut cl_size = std::mem::size_of::<u64>() as u32;
+                let has_cl = WinHttpQueryHeaders(
+                    req.0,
+                    WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER64,
+                    null(),
+                    &mut content_len as *mut _ as *mut _,
+                    &mut cl_size,
+                    std::ptr::null_mut(),
+                ) != 0;
+                let total = if has_cl { content_len } else { 0 };
+                if total > max_bytes {
+                    return Err("Update file exceeds safe size limit.".into());
+                }
+
+                let mut downloaded: u64 = 0;
+                let mut buf = vec![0u8; 64 * 1024];
+                loop {
+                    if cancel.load(Ordering::Acquire) {
+                        return Err("Update canceled.".into());
+                    }
+                    if Instant::now() > total_deadline {
+                        return Err("Download timed out before completing.".into());
+                    }
+                    let mut avail: u32 = 0;
+                    if WinHttpQueryDataAvailable(req.0, &mut avail) == 0 {
+                        return Err(format!("Download interrupted while reading response (err {}).", GetLastError()));
+                    }
+                    if avail == 0 {
+                        break;
+                    }
+                    let to_read = (avail as usize).min(buf.len()) as u32;
+                    let mut read: u32 = 0;
+                    if WinHttpReadData(req.0, buf.as_mut_ptr().cast(), to_read, &mut read) == 0 {
+                        return Err(format!("Download interrupted while receiving data (err {}).", GetLastError()));
+                    }
+                    if read == 0 {
+                        break;
+                    }
+                    downloaded = downloaded.saturating_add(read as u64);
+                    if downloaded > max_bytes {
+                        return Err("Update file exceeded safe size limit.".into());
+                    }
+                    on_chunk(&buf[..read as usize], downloaded, total)?;
+                }
+                super::validate_download_length(downloaded, total)?;
+                return Ok(());
             }
-            super::validate_download_length(downloaded, total)?;
-            Ok(())
+            Err("Too many HTTP redirects while downloading update.".into())
         }
     }
 }
@@ -616,21 +796,17 @@ fn download_and_verify(
     shared: &Arc<Mutex<UpdateState>>,
     ctx: &egui::Context,
 ) -> Result<PathBuf, String> {
-    // 1. Fetch expected SHA-256 checksum if published on this release
-    let expected_sha = if let Some(ref sha_url) = info.sha256_url {
-        let bytes = fetch_bytes(sha_url, None, 4096, cancel)?;
-        let txt = String::from_utf8_lossy(&bytes);
-        let parsed = parse_sha256_file(&txt)
-            .ok_or_else(|| "Published MicFilter.exe.sha256 file has an invalid format.".to_string())?;
-        Some(parsed)
-    } else {
-        None
-    };
+    // 1. Always fetch and require expected SHA-256 checksum
+    let sha_bytes = fetch_bytes(&info.sha256_url, None, 4096, cancel)?;
+    let sha_txt = String::from_utf8_lossy(&sha_bytes);
+    let expected_sha = parse_sha256_file(&sha_txt)
+        .ok_or_else(|| "Published MicFilter.exe.sha256 file has an invalid format.".to_string())?;
 
-    // 2. Stream MicFilter.exe directly into `<current_exe>.new` (same directory, never %TEMP%)
+    // 2. Stream MicFilter.exe into `<current_exe>.part` (same directory, preserving any existing `.new`)
     let cur = std::env::current_exe().map_err(|e| format!("Could not locate current executable: {e}"))?;
+    let part = partial_exe_path(&cur);
     let staged = staged_exe_path(&cur);
-    let mut file = File::create(&staged).map_err(|e| format!("Could not create staged update file: {e}"))?;
+    let mut file = File::create(&part).map_err(|e| format!("Could not create partial update file: {e}"))?;
     let mut hasher = Sha256::new();
     let fallback_total = info.exe_size;
     let mut last_ui_push: Option<Instant> = None;
@@ -655,30 +831,42 @@ fn download_and_verify(
         }
         Ok(())
     });
-    let _ = file.flush();
+    let sync_res = if dl_res.is_ok() {
+        file.sync_all().map_err(|e| format!("Disk sync error: {e}"))
+    } else {
+        Ok(())
+    };
     drop(file);
 
-    if let Err(e) = dl_res {
-        let _ = fs::remove_file(&staged);
+    if let Err(e) = dl_res.and(sync_res) {
+        let _ = fs::remove_file(&part);
         return Err(e);
     }
 
     if let Err(e) = validate_download_length(actual_bytes, info.exe_size) {
-        let _ = fs::remove_file(&staged);
+        let _ = fs::remove_file(&part);
         return Err(e);
     }
 
-    // 3. Verify PE header & SHA-256 integrity before marking ready
-    if let Err(e) = verify_pe_header(&staged) {
-        let _ = fs::remove_file(&staged);
+    // 3. Verify PE/COFF header & SHA-256 integrity BEFORE promoting `.part` -> `.new`
+    if let Err(e) = verify_pe_header(&part) {
+        let _ = fs::remove_file(&part);
         return Err(e);
     }
-    if let Some(expected) = expected_sha {
-        let actual = hasher.finalize_hex();
-        if actual != expected {
+    let actual_sha = hasher.finalize_hex();
+    if actual_sha != expected_sha {
+        let _ = fs::remove_file(&part);
+        return Err("Update checksum mismatch (SHA-256 verification failed).".into());
+    }
+
+    if let Err(e) = retry_fs_op(|| {
+        if staged.exists() {
             let _ = fs::remove_file(&staged);
-            return Err("Update checksum mismatch (SHA-256 verification failed).".into());
         }
+        fs::rename(&part, &staged)
+    }) {
+        let _ = fs::remove_file(&part);
+        return Err(format!("Could not finalize staged update file: {e}"));
     }
 
     Ok(staged)
@@ -687,12 +875,30 @@ fn download_and_verify(
 // ---------------------------------------------------------------------------
 // Background Update Manager (non-blocking for UI & audio)
 // ---------------------------------------------------------------------------
+struct BusyGuard {
+    busy: Arc<AtomicBool>,
+    ctx: egui::Context,
+}
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.busy.store(false, Ordering::Release);
+        self.ctx.request_repaint();
+    }
+}
+
 pub struct UpdateManager {
     ctx: egui::Context,
     state: Arc<Mutex<UpdateState>>,
     cancel: Arc<AtomicBool>,
     busy: Arc<AtomicBool>,
     last_check: Option<Instant>,
+}
+
+impl Drop for UpdateManager {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
 }
 
 impl UpdateManager {
@@ -707,7 +913,17 @@ impl UpdateManager {
     }
 
     pub fn snapshot(&self) -> UpdateState {
-        self.state.lock().map(|g| g.clone()).unwrap_or(UpdateState::Idle)
+        let Ok(mut g) = self.state.lock() else {
+            return UpdateState::Idle;
+        };
+        if let UpdateState::Ready { ref info, ref staged_path } = *g {
+            if !staged_path.exists() {
+                let downgraded = UpdateState::Available(info.clone());
+                *g = downgraded.clone();
+                return downgraded;
+            }
+        }
+        g.clone()
     }
 
     pub fn is_busy(&self) -> bool {
@@ -736,6 +952,7 @@ impl UpdateManager {
         self.last_check = Some(Instant::now());
         self.cancel.store(false, Ordering::Release);
         let existing_ready = self.staged_ready();
+        let existing_for_err = existing_ready.clone();
         if let Ok(mut g) = self.state.lock() {
             *g = UpdateState::Checking;
         }
@@ -746,37 +963,20 @@ impl UpdateManager {
         let skip = skip_version.to_string();
 
         let spawn_res = std::thread::Builder::new().name("mic-filter-upd".into()).spawn(move || {
+            let _busy_guard = BusyGuard { busy, ctx: ctx.clone() };
             let final_state = match fetch_latest_release(&cancel) {
                 Ok(info) => {
+                    let already_staged = existing_ready.as_ref().and_then(|(ri, rp)| {
+                        (ri.version == info.version
+                            && ri.exe_size == info.exe_size
+                            && ri.exe_url == info.exe_url
+                            && rp.exists())
+                        .then(|| rp.clone())
+                    });
                     if !is_newer_version(&info.version, CURRENT_VERSION) {
                         UpdateState::UpToDate { checked_at: Instant::now() }
-                    } else if let Some((ref ready_info, ref ready_path)) = existing_ready {
-                        if ready_info.version == info.version && ready_path.exists() {
-                            UpdateState::Ready { info, staged_path: ready_path.clone() }
-                        } else if silent && !skip.is_empty() && skip == info.version {
-                            UpdateState::Idle
-                        } else if auto_download {
-                            if let Ok(mut g) = state.lock() {
-                                *g = UpdateState::Downloading {
-                                    info: info.clone(),
-                                    downloaded: 0,
-                                    total: info.exe_size,
-                                };
-                            }
-                            ctx.request_repaint();
-                            match download_and_verify(&info, &cancel, &state, &ctx) {
-                                Ok(staged_path) => UpdateState::Ready { info, staged_path },
-                                Err(e) => {
-                                    if silent {
-                                        UpdateState::Available(info)
-                                    } else {
-                                        UpdateState::Error(e)
-                                    }
-                                }
-                            }
-                        } else {
-                            UpdateState::Available(info)
-                        }
+                    } else if let Some(ready_path) = already_staged {
+                        UpdateState::Ready { info, staged_path: ready_path }
                     } else if silent && !skip.is_empty() && skip == info.version {
                         UpdateState::Idle
                     } else if auto_download {
@@ -791,8 +991,7 @@ impl UpdateManager {
                         match download_and_verify(&info, &cancel, &state, &ctx) {
                             Ok(staged_path) => UpdateState::Ready { info, staged_path },
                             Err(e) => {
-                                if silent {
-                                    // Keep the update available for manual download if background fetch fails
+                                if cancel.load(Ordering::Acquire) || silent {
                                     UpdateState::Available(info)
                                 } else {
                                     UpdateState::Error(e)
@@ -804,7 +1003,9 @@ impl UpdateManager {
                     }
                 }
                 Err(e) => {
-                    if silent {
+                    if let Some((ri, rp)) = existing_ready.filter(|(_, p)| p.exists()) {
+                        UpdateState::Ready { info: ri, staged_path: rp }
+                    } else if silent || cancel.load(Ordering::Acquire) {
                         UpdateState::Idle
                     } else {
                         UpdateState::Error(e)
@@ -814,12 +1015,12 @@ impl UpdateManager {
             if let Ok(mut g) = state.lock() {
                 *g = final_state;
             }
-            busy.store(false, Ordering::Release);
-            ctx.request_repaint();
         });
         if let Err(e) = spawn_res {
             if let Ok(mut g) = self.state.lock() {
-                *g = if silent {
+                *g = if let Some((ri, rp)) = existing_for_err.filter(|(_, p)| p.exists()) {
+                    UpdateState::Ready { info: ri, staged_path: rp }
+                } else if silent {
                     UpdateState::Idle
                 } else {
                     UpdateState::Error(format!("Could not start update check thread: {e}"))
@@ -848,6 +1049,7 @@ impl UpdateManager {
         let ctx = self.ctx.clone();
 
         let spawn_res = std::thread::Builder::new().name("mic-filter-upd-dl".into()).spawn(move || {
+            let _busy_guard = BusyGuard { busy, ctx: ctx.clone() };
             let next = match download_and_verify(&info, &cancel, &state, &ctx) {
                 Ok(staged_path) => UpdateState::Ready { info, staged_path },
                 Err(e) => {
@@ -861,8 +1063,6 @@ impl UpdateManager {
             if let Ok(mut g) = state.lock() {
                 *g = next;
             }
-            busy.store(false, Ordering::Release);
-            ctx.request_repaint();
         });
         if let Err(e) = spawn_res {
             if let Ok(mut g) = self.state.lock() {
@@ -888,6 +1088,8 @@ mod tests {
         assert!(is_newer_version("v1.1.0", "1.0.0"));
         assert!(is_newer_version("1.0.1", "1.0.0"));
         assert!(is_newer_version("2.0.0", "1.9.9"));
+        assert!(is_newer_version("1.5.0", "1.5.0-rc1"));
+        assert!(!is_newer_version("1.5.0-rc1", "1.5.0"));
         assert!(!is_newer_version("v1.0.0", "1.0.0"));
         assert!(!is_newer_version("v1.0.0", "1.1.0"));
     }
@@ -957,9 +1159,21 @@ mod tests {
         let rel = parse_release_json(sample).unwrap();
         assert_eq!(rel.version, "1.2.0");
         assert_eq!(rel.tag, "v1.2.0");
-        assert!(rel.sha256_url.is_some());
+        assert!(rel.sha256_url.ends_with("MicFilter.exe.sha256"));
         assert!(parse_https_url("http://github.com/foo").is_err());
         assert!(parse_https_url("https://evil.example.com/MicFilter.exe").is_err());
+        assert!(parse_https_url("https://github.com/a\r\nb").is_err());
+        assert!(parse_https_url("https://github.com/a\0b").is_err());
+        assert!(parse_https_url("https://github-releases.githubusercontent.com/1/MicFilter.exe").is_ok());
+
+        // Missing .sha256 asset, prerelease suffix tag, and incomplete upload state must be rejected.
+        let no_sha = br#"{"tag_name":"v1.2.0","assets":[{"name":"MicFilter.exe","browser_download_url":"https://github.com/PicarUn/mic-filter/releases/download/v1.2.0/MicFilter.exe","size":10700000,"state":"uploaded"}]}"#;
+        assert!(parse_release_json(no_sha).is_err());
+        let starter_asset = br#"{"tag_name":"v1.2.0","assets":[{"name":"MicFilter.exe","browser_download_url":"https://github.com/PicarUn/mic-filter/releases/download/v1.2.0/MicFilter.exe","size":10700000,"state":"starter"},{"name":"MicFilter.exe.sha256","browser_download_url":"https://github.com/PicarUn/mic-filter/releases/download/v1.2.0/MicFilter.exe.sha256","size":79,"state":"uploaded"}]}"#;
+        assert!(parse_release_json(starter_asset).is_err());
+        let prerelease_tag = br#"{"tag_name":"v1.2.0-rc1","prerelease":false,"assets":[{"name":"MicFilter.exe","browser_download_url":"https://github.com/PicarUn/mic-filter/releases/download/v1.2.0-rc1/MicFilter.exe","size":10700000},{"name":"MicFilter.exe.sha256","browser_download_url":"https://github.com/PicarUn/mic-filter/releases/download/v1.2.0-rc1/MicFilter.exe.sha256","size":79}]}"#;
+        assert!(parse_release_json(prerelease_tag).is_err());
+
         assert_eq!(
             staged_exe_path(Path::new("C:\\Apps\\MicFilter.exe")),
             PathBuf::from("C:\\Apps\\MicFilter.exe.new")
@@ -977,12 +1191,10 @@ mod tests {
         let rel = fetch_latest_release(&cancel).expect("fetch latest GitHub release");
         println!("Fetched release: {} ({}) size={}", rel.tag, rel.version, rel.exe_size);
         assert!(parse_semver(&rel.version).is_some());
-        if let Some(ref sha_url) = rel.sha256_url {
-            let bytes = fetch_bytes(sha_url, None, 4096, &cancel).expect("fetch sha256 asset across redirect");
-            let txt = String::from_utf8_lossy(&bytes);
-            let parsed = parse_sha256_file(&txt).expect("valid 64-hex sha256");
-            println!("Fetched SHA-256 via redirect: {parsed}");
-            assert_eq!(parsed.len(), 64);
-        }
+        let bytes = fetch_bytes(&rel.sha256_url, None, 4096, &cancel).expect("fetch sha256 asset across redirect");
+        let txt = String::from_utf8_lossy(&bytes);
+        let parsed = parse_sha256_file(&txt).expect("valid 64-hex sha256");
+        println!("Fetched SHA-256 via redirect: {parsed}");
+        assert_eq!(parsed.len(), 64);
     }
 }

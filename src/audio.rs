@@ -69,22 +69,31 @@ impl AtomicF32 {
     }
 }
 
-/// Lock-free single-producer / single-consumer ring buffer of f32 samples.
+/// Lock-free single-producer / single-consumer ring buffer of f32 samples (power-of-two capacity).
 struct Ring {
     buf: Box<[AtomicU32]>,
+    mask: usize,
     write: AtomicUsize,
     read: AtomicUsize,
 }
 impl Ring {
-    fn new(cap: usize) -> Self {
+    fn new(min_cap: usize) -> Self {
+        let cap = min_cap.max(2).next_power_of_two();
         Self {
             buf: (0..cap).map(|_| AtomicU32::new(0)).collect(),
+            mask: cap - 1,
             write: AtomicUsize::new(0),
             read: AtomicUsize::new(0),
         }
     }
+    fn cap(&self) -> usize {
+        self.buf.len()
+    }
     fn len(&self) -> usize {
-        self.write.load(Ordering::Acquire).wrapping_sub(self.read.load(Ordering::Acquire))
+        // Load `read` before `write` so concurrent consumer advances can never underflow `w - r`.
+        let r = self.read.load(Ordering::Acquire);
+        let w = self.write.load(Ordering::Acquire);
+        w.wrapping_sub(r)
     }
     fn clear(&self) {
         let w = self.write.load(Ordering::Acquire);
@@ -94,21 +103,22 @@ impl Ring {
         let cap = self.buf.len();
         let w = self.write.load(Ordering::Relaxed);
         let r = self.read.load(Ordering::Acquire);
-        let free = cap - w.wrapping_sub(r);
+        let free = cap.saturating_sub(w.wrapping_sub(r));
         let n = data.len().min(free);
+        let mask = self.mask;
         for (i, v) in data[..n].iter().enumerate() {
-            self.buf[w.wrapping_add(i) % cap].store(v.to_bits(), Ordering::Relaxed);
+            self.buf[w.wrapping_add(i) & mask].store(v.to_bits(), Ordering::Relaxed);
         }
         self.write.store(w.wrapping_add(n), Ordering::Release);
         n
     }
     fn pop(&self, out: &mut [f32]) -> usize {
-        let cap = self.buf.len();
         let r = self.read.load(Ordering::Relaxed);
         let w = self.write.load(Ordering::Acquire);
         let n = out.len().min(w.wrapping_sub(r));
+        let mask = self.mask;
         for (i, o) in out[..n].iter_mut().enumerate() {
-            *o = f32::from_bits(self.buf[r.wrapping_add(i) % cap].load(Ordering::Relaxed));
+            *o = f32::from_bits(self.buf[r.wrapping_add(i) & mask].load(Ordering::Relaxed));
         }
         self.read.store(r.wrapping_add(n), Ordering::Release);
         n
@@ -174,12 +184,16 @@ impl ClipDetector {
     pub fn feed(&mut self, samples: &[f32]) -> usize {
         let mut max_run = 0usize;
         let mut total_rail = 0usize;
+        let mut crossed_three = false;
         let mut triggered_hard = false;
         for &v in samples {
             let a = v.abs();
             if a >= Self::RAIL_CONSEC {
                 self.consec += 1;
                 total_rail += 1;
+                if self.consec == 3 {
+                    crossed_three = true;
+                }
                 if self.consec > max_run {
                     max_run = self.consec;
                 }
@@ -200,7 +214,11 @@ impl ClipDetector {
             }
         }
         if max_run >= 3 {
-            total_rail.max(max_run)
+            if triggered_hard {
+                self.recent_hard = 0;
+                self.window_samples = 0;
+            }
+            if crossed_three { total_rail.max(3) } else { total_rail }
         } else if triggered_hard {
             self.recent_hard = 0;
             self.window_samples = 0;
@@ -543,7 +561,10 @@ impl Shared {
         if !self.np_ready.swap(false, Ordering::AcqRel) {
             return None;
         }
-        let raw = self.np_buf.lock().ok()?.clone();
+        let raw = {
+            let mut b = self.np_buf.lock().ok()?;
+            std::mem::take(&mut *b)
+        };
         if raw.len() < 1024 {
             return Some(Err("Room noise capture was too short.".into()));
         }
@@ -587,7 +608,7 @@ impl Shared {
         self.calib_voice_thresh_lin.store(speech_thresh_lin.clamp(1e-5, 0.25));
         if let Ok(mut b) = self.calib_voice_buf.lock() {
             b.clear();
-            b.reserve(CALIB_VOICE_TARGET_ACTIVE + INTERNAL_RATE as usize * 3);
+            b.reserve(CALIB_VOICE_MAX_SAMPLES);
         }
         self.calib_mode.store(CalibCapMode::Voice as u8, Ordering::Release);
     }
@@ -625,12 +646,7 @@ impl Shared {
         if !self.calib_quiet_ready.swap(false, Ordering::AcqRel) {
             return None;
         }
-        self.calib_quiet_buf.lock().ok().map(|mut b| {
-            let out = b.clone();
-            b.clear();
-            b.shrink_to_fit();
-            out
-        })
+        self.calib_quiet_buf.lock().ok().map(|mut b| std::mem::take(&mut *b))
     }
 
     pub fn take_calib_voice_if_ready(&self, force: bool) -> Option<(Vec<f32>, usize)> {
@@ -640,12 +656,7 @@ impl Shared {
         self.calib_mode.store(CalibCapMode::Idle as u8, Ordering::Release);
         self.calib_voice_ready.store(false, Ordering::Release);
         let clipped = self.calib_clipped_samples.load(Ordering::Relaxed);
-        self.calib_voice_buf.lock().ok().map(|mut b| {
-            let out = b.clone();
-            b.clear();
-            b.shrink_to_fit();
-            (out, clipped)
-        })
+        self.calib_voice_buf.lock().ok().map(|mut b| (std::mem::take(&mut *b), clipped))
     }
 
     pub fn rec_mode(&self) -> RecMode {
@@ -721,7 +732,7 @@ impl Shared {
                 } else {
                     0
                 })
-                + (if chain_settings.limiter.enabled { 72 } else { 0 });
+                + (if chain_settings.limiter.enabled { dsp::LIMITER_LOOKAHEAD } else { 0 });
             let mut chain = Chain::new(chain_settings);
             if let Some((ref p, g)) = prof {
                 chain.set_noise_profile(Some(p.as_slice()), g);
@@ -853,11 +864,7 @@ impl Engine {
     /// the main output stream.
     pub fn sync_monitor(&mut self, enabled: bool, device_id: Option<&str>) -> Result<(), String> {
         if !enabled {
-            self.shared.monitor_active.store(false, Ordering::Release);
-            self.monitor = None;
-            self.monitor_dev_id = None;
-            self.active_monitor_id = None;
-            self.monitor_info = None;
+            self.stop_monitor();
             return Ok(());
         }
         let wanted = device_id.map(|s| s.to_string());
@@ -865,13 +872,8 @@ impl Engine {
             return Ok(());
         }
         // Close existing monitor stream first
-        self.shared.monitor_active.store(false, Ordering::Release);
-        self.monitor = None;
-        self.active_monitor_id = None;
-        self.monitor_info = None;
+        self.stop_monitor();
         self.shared.monitor_ring.clear();
-        self.shared.monitor_failed.store(false, Ordering::Release);
-        *self.shared.monitor_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
 
         let host = cpal::default_host();
         let dev = find_device(&host, device_id, false)?;
@@ -922,6 +924,8 @@ impl Engine {
         self.monitor_dev_id = None;
         self.active_monitor_id = None;
         self.monitor_info = None;
+        self.shared.monitor_failed.store(false, Ordering::Release);
+        *self.shared.monitor_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// Force-reopen the monitor stream (used when System default playback device changes).
@@ -964,7 +968,7 @@ impl Processor {
         if frames > 0 {
             self.shared.in_callback_ms.store(frames as f32 * 1000.0 / self.in_rate);
         }
-        for frame in data.chunks(ch) {
+        for frame in data.chunks_exact(ch) {
             let v = match self.pick_channel {
                 Some(c) if c < frame.len() => frame[c].to_sample::<f32>(),
                 _ => frame.iter().map(|s| s.to_sample::<f32>()).sum::<f32>() / frame.len() as f32,
@@ -1007,11 +1011,17 @@ impl Processor {
                     self.shared.rec_len.store(buf.len(), Ordering::Relaxed);
                     if buf.len() >= MAX_RECORD_SAMPLES {
                         self.shared.rec_pos.store(0, Ordering::Relaxed);
-                        self.shared.rec_mode.store(RecMode::Looping as u8, Ordering::Release);
+                        let _ = self.shared.rec_mode.compare_exchange(
+                            RecMode::Recording as u8,
+                            RecMode::Looping as u8,
+                            Ordering::AcqRel,
+                            Ordering::Relaxed,
+                        );
                     }
                 }
             }
             RecMode::Looping => {
+                let mut filled = false;
                 if let Ok(buf) = self.shared.rec_buf.try_lock() {
                     if !buf.is_empty() {
                         let mut pos = self.shared.rec_pos.load(Ordering::Relaxed) % buf.len();
@@ -1023,7 +1033,12 @@ impl Processor {
                             }
                         }
                         self.shared.rec_pos.store(pos, Ordering::Relaxed);
+                        filled = true;
                     }
+                }
+                if !filled {
+                    // Never leak live microphone audio during WAV export lock contention or empty buffer.
+                    block.fill(0.0);
                 }
             }
             RecMode::Idle => {}
@@ -1038,8 +1053,9 @@ impl Processor {
                 let take = rem.min(BLOCK);
                 buf.extend_from_slice(&block[..take]);
                 sh.np_len.store(buf.len(), Ordering::Relaxed);
-                if buf.len() >= NOISE_LEARN_SAMPLES {
-                    sh.np_learning.store(false, Ordering::Release);
+                if buf.len() >= NOISE_LEARN_SAMPLES
+                    && sh.np_learning.compare_exchange(true, false, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+                {
                     sh.np_ready.store(true, Ordering::Release);
                 }
             }
@@ -1063,8 +1079,17 @@ impl Processor {
                     let take = rem.min(BLOCK);
                     buf.extend_from_slice(&block[..take]);
                     sh.calib_quiet_len.store(buf.len(), Ordering::Relaxed);
-                    if buf.len() >= CALIB_QUIET_SAMPLES {
-                        sh.calib_mode.store(CalibCapMode::Idle as u8, Ordering::Release);
+                    if buf.len() >= CALIB_QUIET_SAMPLES
+                        && sh
+                            .calib_mode
+                            .compare_exchange(
+                                CalibCapMode::Quiet as u8,
+                                CalibCapMode::Idle as u8,
+                                Ordering::AcqRel,
+                                Ordering::Relaxed,
+                            )
+                            .is_ok()
+                    {
                         sh.calib_quiet_ready.store(true, Ordering::Release);
                     }
                 }
@@ -1096,8 +1121,17 @@ impl Processor {
                                 sh.calib_voice_active.load(Ordering::Relaxed)
                             }
                         };
-                        if active_now >= CALIB_VOICE_TARGET_ACTIVE || buf.len() >= CALIB_VOICE_MAX_SAMPLES {
-                            sh.calib_mode.store(CalibCapMode::Idle as u8, Ordering::Release);
+                        if (active_now >= CALIB_VOICE_TARGET_ACTIVE || buf.len() >= CALIB_VOICE_MAX_SAMPLES)
+                            && sh
+                                .calib_mode
+                                .compare_exchange(
+                                    CalibCapMode::Voice as u8,
+                                    CalibCapMode::Idle as u8,
+                                    Ordering::AcqRel,
+                                    Ordering::Relaxed,
+                                )
+                                .is_ok()
+                        {
                             sh.calib_voice_ready.store(true, Ordering::Release);
                         }
                     }
@@ -1198,7 +1232,9 @@ impl Player {
 
         let avail = self.ring.len();
         // Emergency cap only for catastrophic OS stalls (>350 ms backup); normal drift is handled smoothly below.
-        let emergency_cap = (target_48k + need_48k + (INTERNAL_RATE as usize / 3)).max(target_48k * 4);
+        let emergency_cap = (target_48k + need_48k + (INTERNAL_RATE as usize / 3))
+            .max(target_48k * 4)
+            .min(self.ring.cap().saturating_sub(BLOCK * 4));
         if avail > emergency_cap {
             self.ring.skip(avail - target_48k - need_48k);
             self.err_smooth = 0.0;
@@ -1277,7 +1313,9 @@ impl MonitorPlayer {
         let need_48k = ((frames as f64 * INTERNAL_RATE as f64 / self.out_rate as f64).ceil() as usize) + 16;
 
         let avail = self.ring.len();
-        let emergency_cap = (target_48k + need_48k + (INTERNAL_RATE as usize / 3)).max(target_48k * 4);
+        let emergency_cap = (target_48k + need_48k + (INTERNAL_RATE as usize / 3))
+            .max(target_48k * 4)
+            .min(self.ring.cap().saturating_sub(BLOCK * 4));
         if avail > emergency_cap {
             self.ring.skip(avail - target_48k - need_48k);
             self.err_smooth = 0.0;
@@ -1524,12 +1562,24 @@ pub fn is_virtual_cable_output(name: &str) -> bool {
 }
 
 /// Returns `true` if `input_name` and `output_name` form a VB-Audio Virtual Cable
-/// self-feedback loop (routing CABLE Output back into VB-Audio Virtual Cable input).
+/// self-feedback loop (routing CABLE / CABLE-A..D Output back into the matching VB-Audio input).
 pub fn is_feedback_loop_pair(input_name: &str, output_name: &str) -> bool {
     let inp = input_name.to_ascii_lowercase();
-    let is_cable_in =
-        inp.contains("cable output") || (inp.contains("vb-audio") && inp.contains("virtual cable"));
-    is_cable_in && is_virtual_cable_output(output_name)
+    let out = output_name.to_ascii_lowercase();
+    let is_cable_in = (inp.contains("cable") && inp.contains("output"))
+        || (inp.contains("vb-audio") && inp.contains("cable"));
+    if !is_cable_in || !is_virtual_cable_output(&out) {
+        return false;
+    }
+    let cable_tag = |s: &str| -> Option<char> {
+        for ch in ['a', 'b', 'c', 'd'] {
+            if s.contains(&format!("cable-{ch}")) || s.contains(&format!("cable {ch}")) {
+                return Some(ch);
+            }
+        }
+        None
+    };
+    cable_tag(&inp) == cable_tag(&out)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1577,6 +1627,7 @@ fn build_chime_stream<T>(
     samples: Vec<f32>,
     channels: usize,
     gen_id: u64,
+    done: Arc<AtomicBool>,
 ) -> Result<cpal::Stream, cpal::Error>
 where
     T: SizedSample + FromSample<f32>,
@@ -1596,6 +1647,9 @@ where
                     0.0
                 };
                 frame.fill(T::from_sample(v));
+            }
+            if superseded || pos >= samples.len() {
+                done.store(true, Ordering::Release);
             }
         },
         |_err| {},
@@ -1632,22 +1686,23 @@ pub fn play_chime(kind: ChimeKind, preferred_device_id: Option<&str>) {
         let ch = cfg.channels() as usize;
         let samples = render_chime_samples(kind, rate);
         let oc = cfg.config();
+        let done = Arc::new(AtomicBool::new(false));
         let stream = match cfg.sample_format() {
-            SampleFormat::F32 => build_chime_stream::<f32>(&dev, oc, samples, ch, gen_id),
-            SampleFormat::I16 => build_chime_stream::<i16>(&dev, oc, samples, ch, gen_id),
-            SampleFormat::I32 => build_chime_stream::<i32>(&dev, oc, samples, ch, gen_id),
-            SampleFormat::U16 => build_chime_stream::<u16>(&dev, oc, samples, ch, gen_id),
-            SampleFormat::U8 => build_chime_stream::<u8>(&dev, oc, samples, ch, gen_id),
-            SampleFormat::F64 => build_chime_stream::<f64>(&dev, oc, samples, ch, gen_id),
+            SampleFormat::F32 => build_chime_stream::<f32>(&dev, oc, samples, ch, gen_id, done.clone()),
+            SampleFormat::I16 => build_chime_stream::<i16>(&dev, oc, samples, ch, gen_id, done.clone()),
+            SampleFormat::I32 => build_chime_stream::<i32>(&dev, oc, samples, ch, gen_id, done.clone()),
+            SampleFormat::U16 => build_chime_stream::<u16>(&dev, oc, samples, ch, gen_id, done.clone()),
+            SampleFormat::U8 => build_chime_stream::<u8>(&dev, oc, samples, ch, gen_id, done.clone()),
+            SampleFormat::F64 => build_chime_stream::<f64>(&dev, oc, samples, ch, gen_id, done.clone()),
             _ => return,
         };
         if let Ok(stream) = stream {
             if stream.play().is_ok() {
-                for _ in 0..11 {
-                    if CHIME_GEN.load(Ordering::Acquire) != gen_id {
+                for _ in 0..15 {
+                    if done.load(Ordering::Acquire) || CHIME_GEN.load(Ordering::Acquire) != gen_id {
                         break;
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    std::thread::sleep(std::time::Duration::from_millis(16));
                 }
             }
         }
@@ -1707,6 +1762,14 @@ mod tests {
         assert!(!is_feedback_loop_pair(
             "Microphone (Razer Seiren V2 X)",
             "Speakers (VB-Audio Virtual Cable)"
+        ));
+        assert!(is_feedback_loop_pair(
+            "CABLE-A Output (VB-Audio Cable A)",
+            "CABLE-A Input (VB-Audio Cable A)"
+        ));
+        assert!(!is_feedback_loop_pair(
+            "CABLE-A Output (VB-Audio Cable A)",
+            "CABLE-B Input (VB-Audio Cable B)"
         ));
         assert!(!is_feedback_loop_pair(
             "CABLE Output (VB-Audio Virtual Cable)",
@@ -1778,6 +1841,15 @@ mod tests {
             dense[k * 100] = 0.999;
         }
         assert!(det.feed(&dense) >= 6, "dense repeated hard rail hits must trigger");
+
+        // After a consecutive 6-sample clip burst, a subsequent isolated 1-sample spike must NOT false re-trigger!
+        det.reset();
+        let mut burst = vec![0.1f32; 480];
+        burst[100..106].fill(1.0);
+        assert_eq!(det.feed(&burst), 6);
+        let mut single = vec![0.1f32; 480];
+        single[50] = 0.999;
+        assert_eq!(det.feed(&single), 0, "isolated spike after a prior clip burst must not false re-trigger");
     }
 
     #[test]

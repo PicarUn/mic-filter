@@ -507,7 +507,7 @@ impl ChainSettings {
         self.compressor.leveler_target_lufs = clean_f32(self.compressor.leveler_target_lufs, d.compressor.leveler_target_lufs, -24.0, -10.0);
         self.compressor.leveler_max_boost_db = clean_f32(self.compressor.leveler_max_boost_db, d.compressor.leveler_max_boost_db, 0.0, 24.0);
         self.compressor.leveler_max_cut_db = clean_f32(self.compressor.leveler_max_cut_db, d.compressor.leveler_max_cut_db, 0.0, 18.0);
-        self.compressor.leveler_speed = clean_f32(self.compressor.leveler_speed, d.compressor.leveler_speed, 0.1, 1.0);
+        self.compressor.leveler_speed = clean_f32(self.compressor.leveler_speed, d.compressor.leveler_speed, 0.0, 1.0);
 
         self.limiter.ceiling_db = clean_f32(self.limiter.ceiling_db, d.limiter.ceiling_db, -12.0, 0.0);
         self.limiter.release_ms = clean_f32(self.limiter.release_ms, d.limiter.release_ms, 10.0, 500.0);
@@ -692,6 +692,29 @@ pub enum HotkeyChoice {
     Custom { mods: u8, vk: u16 },
 }
 
+/// Whether a Windows virtual-key code is a safe, bindable keyboard key (excludes mouse buttons,
+/// Escape, modifier-only keys, and unassigned VKs).
+pub fn is_bindable_vk(vk: u16) -> bool {
+    matches!(
+        vk,
+        0x08          // Backspace
+        | 0x09        // Tab
+        | 0x0D        // Enter
+        | 0x13        // Pause
+        | 0x14        // Caps Lock
+        | 0x20..=0x28 // Space, PageUp/Down, End, Home, Arrows
+        | 0x2D..=0x2E // Insert, Delete
+        | 0x30..=0x39 // 0-9
+        | 0x41..=0x5A // A-Z
+        | 0x60..=0x6B // Numpad 0-9, *, +
+        | 0x6D..=0x6F // Numpad -, ., /
+        | 0x70..=0x87 // F1-F24
+        | 0x90..=0x91 // Num Lock, Scroll Lock
+        | 0xBA..=0xC0 // ; = , - . / `
+        | 0xDB..=0xDE // [ \ ] '
+    )
+}
+
 /// Human readable name for a Windows virtual-key code.
 pub fn vk_name(vk: u16) -> String {
     match vk {
@@ -719,6 +742,7 @@ pub fn vk_name(vk: u16) -> String {
         0x6D => "Num -".into(),
         0x6E => "Num .".into(),
         0x6F => "Num /".into(),
+        0x90 => "Num Lock".into(),
         0x91 => "Scroll Lock".into(),
         0xBA => ";".into(),
         0xBB => "=".into(),
@@ -777,7 +801,7 @@ impl HotkeyChoice {
             HotkeyChoice::F12 => Some((0, 0x7B)),
             HotkeyChoice::Pause => Some((0, 0x13)),
             HotkeyChoice::ScrollLock => Some((0, 0x91)),
-            HotkeyChoice::Custom { mods, vk } => Some((mods, vk)),
+            HotkeyChoice::Custom { mods, vk } => Some((mods & 0x0F, vk)),
         }
     }
 
@@ -1106,20 +1130,29 @@ impl Default for AppConfig {
     }
 }
 
-/// Directory containing the running executable.
+static EXE_DIR_CACHE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+static PORTABLE_MODE_CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Directory containing the running executable (cached once at startup).
 pub fn exe_dir() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|p| p.to_path_buf()))
-        .unwrap_or_else(|| PathBuf::from("."))
+    EXE_DIR_CACHE
+        .get_or_init(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|p| p.to_path_buf()))
+                .unwrap_or_else(|| PathBuf::from("."))
+        })
+        .clone()
 }
 
 /// Portable mode is active whenever `mic_filter_config.json` or `portable.txt`
-/// sits next to the executable. Otherwise app data lives cleanly in `%LOCALAPPDATA%\Mic Filter`
+/// sits next to the executable at startup. Otherwise app data lives cleanly in `%LOCALAPPDATA%\Mic Filter`
 /// so users can run `MicFilter.exe` directly from Desktop or Downloads without extra files beside it.
 pub fn is_portable_mode() -> bool {
-    let dir = exe_dir();
-    dir.join("mic_filter_config.json").exists() || dir.join("portable.txt").exists()
+    *PORTABLE_MODE_CACHE.get_or_init(|| {
+        let dir = exe_dir();
+        dir.join("mic_filter_config.json").exists() || dir.join("portable.txt").exists()
+    })
 }
 
 /// Active directory for config, presets, backups, and exported mic-check recordings.
@@ -1172,20 +1205,30 @@ fn atomic_write(path: &std::path::Path, contents: &str) -> Result<(), String> {
     let mut tmp = path.as_os_str().to_os_string();
     tmp.push(".tmp");
     let tmp_path = PathBuf::from(tmp);
-    {
+    let write_res: std::io::Result<()> = (|| {
         use std::io::Write;
-        let mut f = std::fs::File::create(&tmp_path).map_err(|e| e.to_string())?;
-        f.write_all(contents.as_bytes()).map_err(|e| e.to_string())?;
-        let _ = f.sync_all();
-    }
-    if std::fs::rename(&tmp_path, path).is_err() {
-        std::fs::copy(&tmp_path, path).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp_path);
-            e.to_string()
-        })?;
+        let mut f = std::fs::File::create(&tmp_path)?;
+        f.write_all(contents.as_bytes())?;
+        f.sync_all()
+    })();
+    if let Err(e) = write_res {
         let _ = std::fs::remove_file(&tmp_path);
+        return Err(e.to_string());
     }
-    Ok(())
+    let mut last_err = None;
+    for attempt in 0..5 {
+        match std::fs::rename(&tmp_path, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 4 {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&tmp_path);
+    Err(last_err.map_or_else(|| "Could not replace settings file".into(), |e| e.to_string()))
 }
 
 /// Write the full app configuration (devices, hotkeys, chain, appearance) to `backups\`.
@@ -1204,7 +1247,7 @@ pub fn list_settings_backups() -> Vec<String> {
             rd.filter_map(|e| e.ok())
                 .filter_map(|e| {
                     let p = e.path();
-                    if p.extension()? != "json" {
+                    if !p.is_file() || !p.extension()?.eq_ignore_ascii_case("json") {
                         return None;
                     }
                     Some(p.file_name()?.to_string_lossy().into_owned())
@@ -1212,14 +1255,28 @@ pub fn list_settings_backups() -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default();
-    v.sort();
-    v.reverse(); // newest (highest number) first
+    v.sort_by(|a, b| {
+        let num = |s: &str| {
+            s.strip_suffix(".json")
+                .or_else(|| s.strip_suffix(".JSON"))
+                .and_then(|stem| stem.rsplit('_').next())
+                .and_then(|n| n.parse::<u64>().ok())
+        };
+        match (num(a), num(b)) {
+            (Some(na), Some(nb)) => nb.cmp(&na).then_with(|| b.cmp(a)),
+            _ => b.cmp(a),
+        }
+    });
     v
 }
 
 pub fn load_settings_backup(file_name: &str) -> Result<AppConfig, String> {
-    // Only allow plain file names inside backups\ (no path traversal)
-    if file_name.contains(['/', '\\', ':']) || file_name.contains("..") {
+    // Only allow a single plain file name inside backups\ (no path traversal or empty/dot names).
+    let mut comps = std::path::Path::new(file_name).components();
+    let valid = matches!(comps.next(), Some(std::path::Component::Normal(_)))
+        && comps.next().is_none()
+        && !file_name.contains(['/', '\\', ':']);
+    if !valid {
         return Err("Invalid backup name".into());
     }
     let s = std::fs::read_to_string(backups_dir().join(file_name)).map_err(|e| e.to_string())?;
@@ -1273,7 +1330,7 @@ impl AppConfig {
         }
         for pos_slot in [&mut self.window_pos, &mut self.mini_pos] {
             if let Some([x, y]) = *pos_slot {
-                if !x.is_finite() || !y.is_finite() || x <= -4000.0 || x >= 8000.0 || y <= -200.0 || y >= 4000.0 {
+                if !x.is_finite() || !y.is_finite() || x <= -4000.0 || x >= 8000.0 || y <= -4000.0 || y >= 4000.0 {
                     *pos_slot = None;
                 }
             }
@@ -1287,7 +1344,7 @@ impl AppConfig {
             &mut self.preset_prev_hotkey,
         ] {
             if let HotkeyChoice::Custom { mods, vk } = *hk {
-                if vk == 0 || vk > 0xFE {
+                if !is_bindable_vk(vk) {
                     *hk = HotkeyChoice::None;
                 } else {
                     *hk = HotkeyChoice::Custom { mods: mods & 0x0F, vk };
@@ -1301,18 +1358,44 @@ impl AppConfig {
         }
     }
     pub fn load() -> Self {
-        let mut c: AppConfig = std::fs::read_to_string(config_path())
-            .ok()
-            .and_then(|s| serde_json::from_str(strip_bom(&s)).ok())
-            .unwrap_or_default();
+        let path = config_path();
+        let mut bak = path.as_os_str().to_os_string();
+        bak.push(".bak");
+        let bak_path = PathBuf::from(bak);
+
+        let mut c: AppConfig = match std::fs::read_to_string(&path) {
+            Ok(s) => match serde_json::from_str::<AppConfig>(strip_bom(&s)) {
+                Ok(parsed) => parsed,
+                Err(_) => {
+                    // Preserve the corrupt file before falling back to `.bak` or defaults so user data isn't silently lost.
+                    let mut corrupt = path.as_os_str().to_os_string();
+                    corrupt.push(".corrupt");
+                    let _ = std::fs::copy(&path, PathBuf::from(corrupt));
+                    std::fs::read_to_string(&bak_path)
+                        .ok()
+                        .and_then(|bs| serde_json::from_str(strip_bom(&bs)).ok())
+                        .unwrap_or_default()
+                }
+            },
+            Err(_) => std::fs::read_to_string(&bak_path)
+                .ok()
+                .and_then(|bs| serde_json::from_str(strip_bom(&bs)).ok())
+                .unwrap_or_default(),
+        };
         c.sanitize();
         c
     }
     pub fn save(&self) -> Result<(), String> {
         let dir = data_dir();
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let path = dir.join("mic_filter_config.json");
+        if path.is_file() {
+            let mut bak = path.as_os_str().to_os_string();
+            bak.push(".bak");
+            let _ = std::fs::copy(&path, PathBuf::from(bak));
+        }
         let s = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        atomic_write(&dir.join("mic_filter_config.json"), &s)
+        atomic_write(&path, &s)
     }
 }
 
@@ -1322,7 +1405,7 @@ pub fn list_presets() -> Vec<String> {
             rd.filter_map(|e| e.ok())
                 .filter_map(|e| {
                     let p = e.path();
-                    if p.extension()? != "json" {
+                    if !p.is_file() || !p.extension()?.eq_ignore_ascii_case("json") {
                         return None;
                     }
                     Some(p.file_stem()?.to_string_lossy().into_owned())
@@ -1334,52 +1417,153 @@ pub fn list_presets() -> Vec<String> {
     v
 }
 
+fn is_windows_reserved_name(name: &str) -> bool {
+    let upper = name.trim_end_matches(['.', ' ']).to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 fn safe_name(name: &str) -> String {
-    name.chars()
+    let cleaned: String = name
+        .chars()
         .map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' || c == '_' { c } else { '_' })
+        .take(64)
         .collect::<String>()
         .trim()
-        .to_string()
+        .to_string();
+    if !cleaned.chars().any(|c| c.is_alphanumeric()) || is_windows_reserved_name(&cleaned) {
+        return String::new();
+    }
+    cleaned
+}
+
+fn resolve_preset_path(name: &str) -> Result<PathBuf, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.contains(['/', '\\', ':']) || trimmed.contains("..") {
+        return Err("Invalid preset name".into());
+    }
+    let dir = presets_dir();
+    let direct = dir.join(format!("{trimmed}.json"));
+    if direct.is_file() {
+        return Ok(direct);
+    }
+    let safe = safe_name(trimmed);
+    if safe.is_empty() {
+        return Err("Invalid preset name".into());
+    }
+    Ok(dir.join(format!("{safe}.json")))
 }
 
 pub fn save_preset(name: &str, chain: &ChainSettings) -> Result<String, String> {
     let name = safe_name(name);
     if name.is_empty() {
-        return Err("Preset name is empty".into());
+        return Err("Preset name is empty or reserved on Windows".into());
     }
+    if built_in_presets().iter().any(|(b, _)| b.eq_ignore_ascii_case(&name)) {
+        return Err(format!("'{name}' is a built-in preset name — please choose a different name"));
+    }
+    let mut clean = *chain;
+    clean.sanitize();
+    clean.bypass = false;
     std::fs::create_dir_all(presets_dir()).map_err(|e| e.to_string())?;
-    let s = serde_json::to_string_pretty(chain).map_err(|e| e.to_string())?;
+    let s = serde_json::to_string_pretty(&clean).map_err(|e| e.to_string())?;
     atomic_write(&presets_dir().join(format!("{name}.json")), &s)?;
     Ok(name)
 }
 
 pub fn load_preset(name: &str) -> Result<ChainSettings, String> {
-    let s = std::fs::read_to_string(presets_dir().join(format!("{}.json", safe_name(name))))
-        .map_err(|e| e.to_string())?;
+    let path = resolve_preset_path(name)?;
+    let s = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
     let mut c: ChainSettings = serde_json::from_str(strip_bom(&s)).map_err(|e| e.to_string())?;
     c.sanitize();
+    c.bypass = false;
     Ok(c)
 }
 
 pub fn delete_preset(name: &str) -> Result<(), String> {
-    std::fs::remove_file(presets_dir().join(format!("{}.json", safe_name(name)))).map_err(|e| e.to_string())
+    let path = resolve_preset_path(name)?;
+    std::fs::remove_file(path).map_err(|e| e.to_string())
 }
 
 const CLIPBOARD_PREFIX: &str = "MICFILTER1:";
+const MAX_SHARE_CODE_BYTES: usize = 64 * 1024;
 
 /// Encode a filter chain as a compact single-line string suitable for pasting in Discord chat.
 pub fn encode_shareable_preset(chain: &ChainSettings) -> Result<String, String> {
-    let json = serde_json::to_string(chain).map_err(|e| e.to_string())?;
+    let mut clean = *chain;
+    clean.sanitize();
+    clean.bypass = false;
+    let json = serde_json::to_string(&clean).map_err(|e| e.to_string())?;
     Ok(format!("{CLIPBOARD_PREFIX}{json}"))
 }
 
-/// Decode a preset string from clipboard (supports `MICFILTER1:<json>` or raw JSON).
+/// Decode a preset string from clipboard (supports `MICFILTER1:<json>`, Discord backticks, or valid chain JSON).
 pub fn decode_shareable_preset(text: &str) -> Result<ChainSettings, String> {
-    let trimmed = strip_bom(text).trim();
-    let raw = trimmed.strip_prefix(CLIPBOARD_PREFIX).unwrap_or(trimmed);
-    let mut c: ChainSettings = serde_json::from_str(raw).map_err(|_| "Clipboard does not contain a valid Mic Filter preset".to_string())?;
+    if text.len() > MAX_SHARE_CODE_BYTES {
+        return Err("Clipboard text is too large to be a Mic Filter preset".into());
+    }
+    let mut trimmed = strip_bom(text).trim();
+    // Strip optional Discord inline backticks or triple-backtick code fences
+    if let Some(inner) = trimmed.strip_prefix("```").and_then(|s| s.strip_suffix("```")) {
+        trimmed = inner.trim();
+        if let Some((first_line, rest)) = trimmed.split_once('\n') {
+            if !first_line.starts_with(CLIPBOARD_PREFIX) && !first_line.starts_with('{') {
+                trimmed = rest.trim();
+            }
+        }
+    } else if let Some(inner) = trimmed.strip_prefix('`').and_then(|s| s.strip_suffix('`')) {
+        trimmed = inner.trim();
+    }
+    let raw = trimmed.strip_prefix(CLIPBOARD_PREFIX).unwrap_or(trimmed).trim();
+    let val: serde_json::Value =
+        serde_json::from_str(raw).map_err(|_| "Clipboard does not contain a valid Mic Filter preset".to_string())?;
+    let Some(obj) = val.as_object() else {
+        return Err("Clipboard does not contain a valid Mic Filter preset".into());
+    };
+    const CHAIN_KEYS: &[&str] = &[
+        "order",
+        "noise",
+        "highpass",
+        "expander",
+        "deesser",
+        "eq",
+        "compressor",
+        "limiter",
+        "input_gain_db",
+        "output_gain_db",
+    ];
+    let has_chain_key = CHAIN_KEYS.iter().any(|k| obj.contains_key(*k));
+    if !has_chain_key {
+        return Err("Clipboard JSON is not a Mic Filter preset share code".into());
+    }
+    let mut c: ChainSettings = serde_json::from_value(val)
+        .map_err(|_| "Clipboard does not contain a valid Mic Filter preset".to_string())?;
     c.sanitize();
     c.muted = false;
+    c.bypass = false;
     c.deesser.audition = false;
     c.eq.solo = None;
     Ok(c)
@@ -1444,9 +1628,9 @@ mod tests {
         assert_eq!(presets.len(), 5);
         for (name, mut c) in presets {
             assert!(!name.is_empty());
-            let before = c.order;
+            let orig = c;
             c.sanitize();
-            assert_eq!(c.order, before);
+            assert_eq!(c, orig, "built-in preset '{name}' had out-of-range parameters");
         }
     }
 
@@ -1455,9 +1639,24 @@ mod tests {
         let mut c = ChainSettings::default();
         c.eq.bands[0].gain_db = 4.5;
         c.compressor.ratio = 5.0;
+        c.bypass = true;
         let encoded = encode_shareable_preset(&c).unwrap();
         assert!(encoded.starts_with(CLIPBOARD_PREFIX));
-        let decoded = decode_shareable_preset(&encoded).unwrap();
+        let decoded = decode_shareable_preset(&format!("`{encoded}`")).unwrap();
+        assert!(!decoded.bypass, "share code must clear bypass");
+        c.bypass = false;
+        assert!((decoded.eq.bands[0].gain_db - 4.5).abs() < 1e-4);
+        assert!((decoded.compressor.ratio - 5.0).abs() < 1e-4);
+
+        // Arbitrary unrelated JSON objects and Windows reserved names must be rejected.
+        assert!(decode_shareable_preset("{}").is_err());
+        assert!(decode_shareable_preset("{\"foo\":\"bar\"}").is_err());
+        assert!(safe_name("NUL").is_empty());
+        assert!(safe_name("con").is_empty());
+        assert!(safe_name("...").is_empty());
+        assert_eq!(vk_name(0x90), "Num Lock");
+        assert!(!is_bindable_vk(0x01)); // VK_LBUTTON must not be bindable
+        assert!(!is_bindable_vk(0x1B)); // VK_ESCAPE must not be bindable
         assert_eq!(c, decoded);
         assert!(decode_shareable_preset("not a preset").is_err());
 

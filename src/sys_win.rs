@@ -2,7 +2,7 @@
 //! single-instance guard, DWM frosted Aero glass, Aero orb icon generator, and clipboard I/O.
 //! Uses `windows-sys` directly so no extra dependencies or external `.ico` files are needed.
 
-use crate::settings::{HotkeyChoice, MuteMode, HK_MOD_ALT, HK_MOD_CTRL, HK_MOD_SHIFT, HK_MOD_WIN};
+use crate::settings::{is_bindable_vk, HotkeyChoice, MuteMode, HK_MOD_ALT, HK_MOD_CTRL, HK_MOD_SHIFT, HK_MOD_WIN};
 use eframe::egui;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Mutex;
@@ -143,8 +143,9 @@ pub fn generate_aero_orb_rgba(size: u32, rgb: [u8; 3]) -> Vec<u8> {
 #[cfg(windows)]
 mod imp {
     use super::*;
+    use std::os::windows::ffi::OsStrExt;
     use std::ptr::{null, null_mut};
-    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
     use windows_sys::core::GUID;
@@ -169,10 +170,10 @@ mod imp {
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
     };
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
-        HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+        HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ,
     };
     use windows_sys::Win32::System::Threading::{
         CreateMutexW, GetCurrentProcessId, OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
@@ -189,10 +190,10 @@ mod imp {
         AllowSetForegroundWindow, AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
         DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows, FindWindowW, GetCursorPos, GetMessageW,
         GetWindowTextW, GetWindowThreadProcessId, IsWindow, IsWindowVisible, KillTimer, PostMessageW, PostQuitMessage,
-        RegisterClassW, SetForegroundWindow, SetTimer, TrackPopupMenu, TranslateMessage, HICON, ICONINFO, MF_CHECKED,
-        MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-        TPM_RETURNCMD, WM_APP, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER,
-        WNDCLASSW,
+        RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer, TrackPopupMenu, TranslateMessage, HICON,
+        ICONINFO, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SW_SHOWNORMAL, TPM_BOTTOMALIGN,
+        TPM_LEFTALIGN, TPM_RETURNCMD, WM_APP, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP,
+        WM_TIMER, WNDCLASSW,
     };
 
     const TRAY_CLASS_NAME: &str = "MicFilterTrayWndClass";
@@ -204,6 +205,7 @@ mod imp {
     const WM_WAKE: u32 = WM_APP + 4;
     const WM_BALLOON: u32 = WM_APP + 5;
     const WM_DEVICECHANGE: u32 = 0x0219;
+    static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
     const HK_MUTE: i32 = 1;
     const HK_BYPASS: i32 = 2;
@@ -359,7 +361,7 @@ mod imp {
             let mut len = 0u32;
             let status = RegQueryValueExW(key, val.as_ptr(), null(), &mut ty, null_mut(), &mut len);
             RegCloseKey(key);
-            status == 0 && len > 2
+            status == 0 && (ty == REG_SZ || ty == REG_EXPAND_SZ) && len > 2
         }
     }
 
@@ -371,8 +373,16 @@ mod imp {
             let mut key: HKEY = null_mut();
             if enable {
                 let exe = std::env::current_exe().map_err(|e| format!("Could not locate executable: {e}"))?;
-                let cmd = format!("\"{}\"", exe.display());
-                let data = wide(&cmd);
+                let mut wide_path: Vec<u16> = exe.as_os_str().encode_wide().collect();
+                // Strip verbatim prefix `\\?\` if present so Run key stays clean.
+                if wide_path.starts_with(&[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16]) {
+                    wide_path.drain(..4);
+                }
+                let mut data: Vec<u16> = Vec::with_capacity(wide_path.len() + 3);
+                data.push(b'"' as u16);
+                data.extend_from_slice(&wide_path);
+                data.push(b'"' as u16);
+                data.push(0);
                 let byte_len = (data.len() * std::mem::size_of::<u16>()) as u32;
                 let st = RegCreateKeyExW(
                     HKEY_CURRENT_USER,
@@ -433,7 +443,10 @@ mod imp {
                 }
                 return None;
             }
-            INSTANCE_MUTEX.store(h as isize, Ordering::Release);
+            let prev = INSTANCE_MUTEX.swap(h as isize, Ordering::AcqRel) as HANDLE;
+            if !prev.is_null() && prev != h {
+                CloseHandle(prev);
+            }
             Some(SingleInstanceGuard)
         }
     }
@@ -443,25 +456,30 @@ mod imp {
     // -----------------------------------------------------------------------
     pub fn clipboard_set_text(text: &str) -> Result<(), String> {
         unsafe {
-            if OpenClipboard(null_mut()) == 0 {
-                return Err("Could not open Windows clipboard.".into());
-            }
-            EmptyClipboard();
             let w = wide(text);
             let bytes = w.len() * std::mem::size_of::<u16>();
             let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
             if hmem.is_null() {
-                CloseClipboard();
                 return Err("Could not allocate clipboard buffer.".into());
             }
             let ptr = GlobalLock(hmem) as *mut u16;
             if ptr.is_null() {
                 GlobalFree(hmem);
-                CloseClipboard();
                 return Err("Could not lock clipboard buffer.".into());
             }
             std::ptr::copy_nonoverlapping(w.as_ptr(), ptr, w.len());
             GlobalUnlock(hmem);
+
+            let owner = find_main_hwnd();
+            if OpenClipboard(owner) == 0 {
+                GlobalFree(hmem);
+                return Err("Could not open Windows clipboard.".into());
+            }
+            if EmptyClipboard() == 0 {
+                GlobalFree(hmem);
+                CloseClipboard();
+                return Err("Could not clear Windows clipboard.".into());
+            }
             if SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
                 GlobalFree(hmem);
                 CloseClipboard();
@@ -483,14 +501,19 @@ mod imp {
                 CloseClipboard();
                 return None;
             }
+            let max_units = (GlobalSize(hmem) / std::mem::size_of::<u16>()).min(65_536);
+            if max_units == 0 {
+                CloseClipboard();
+                return None;
+            }
             let ptr = GlobalLock(hmem) as *const u16;
             if ptr.is_null() {
                 CloseClipboard();
                 return None;
             }
-            // Scan up to a safe maximum length (64 KiB of UTF-16 code units)
+            // Scan up to the actual HGLOBAL allocation size (capped at 64K UTF-16 code units).
             let mut len = 0usize;
-            while len < 65_536 && *ptr.add(len) != 0 {
+            while len < max_units && *ptr.add(len) != 0 {
                 len += 1;
             }
             let slice = std::slice::from_raw_parts(ptr, len);
@@ -507,10 +530,12 @@ mod imp {
     struct SharedTray {
         state: Mutex<TrayState>,
         pending_balloon: Mutex<Option<(String, String, bool)>>,
+        stop_requested: AtomicBool,
         tx: Sender<SysEvent>,
         ctx: egui::Context,
     }
 
+    #[derive(Clone, Copy)]
     struct Icons {
         active: HICON,
         muted: HICON,
@@ -550,6 +575,7 @@ mod imp {
             let shared = Arc::new(SharedTray {
                 state: Mutex::new(initial.clone()),
                 pending_balloon: Mutex::new(None),
+                stop_requested: AtomicBool::new(false),
                 tx,
                 ctx,
             });
@@ -603,7 +629,8 @@ mod imp {
         }
         /// Cleanly unregister global hotkeys, remove the tray icon, and join the tray thread.
         pub fn shutdown(&mut self) {
-            let h = self.hwnd.swap(0, Ordering::AcqRel);
+            self.shared.stop_requested.store(true, Ordering::SeqCst);
+            let h = self.hwnd.swap(0, Ordering::SeqCst);
             if h != 0 {
                 unsafe {
                     PostMessageW(h as HWND, WM_STOP, 0, 0);
@@ -668,27 +695,6 @@ mod imp {
             return false;
         }
         true
-    }
-
-    fn is_bindable_vk(vk: u16) -> bool {
-        matches!(
-            vk,
-            0x08          // Backspace
-            | 0x09        // Tab
-            | 0x0D        // Enter
-            | 0x13        // Pause
-            | 0x14        // Caps Lock
-            | 0x20..=0x28 // Space, PageUp/Down, End, Home, Arrows
-            | 0x2D..=0x2E // Insert, Delete
-            | 0x30..=0x39 // 0-9
-            | 0x41..=0x5A // A-Z
-            | 0x60..=0x6B // Numpad 0-9, *, +
-            | 0x6D..=0x6F // Numpad -, ., /
-            | 0x70..=0x87 // F1-F24
-            | 0x90..=0x91 // Num Lock, Scroll Lock
-            | 0xBA..=0xC0 // ; = , - . / `
-            | 0xDB..=0xDE // [ \ ] '
-        )
     }
 
     /// Poll for a newly pressed non-modifier key combo while the UI is recording a custom hotkey.
@@ -797,11 +803,20 @@ mod imp {
                 }
             }
         }
-        let hbm_mask: HBITMAP = CreateBitmap(S, S, 1, 1, null());
-        let info = ICONINFO { fIcon: 1, xHotspot: 0, yHotspot: 0, hbmMask: hbm_mask, hbmColor: hbm_color };
-        let hicon = CreateIconIndirect(&info);
-        DeleteObject(hbm_color);
-        DeleteObject(hbm_mask);
+        let mask_bits = [0u8; (S * S / 8) as usize];
+        let hbm_mask: HBITMAP = CreateBitmap(S, S, 1, 1, mask_bits.as_ptr().cast());
+        let hicon = if !hbm_color.is_null() && !hbm_mask.is_null() {
+            let info = ICONINFO { fIcon: 1, xHotspot: 0, yHotspot: 0, hbmMask: hbm_mask, hbmColor: hbm_color };
+            CreateIconIndirect(&info)
+        } else {
+            null_mut()
+        };
+        if !hbm_color.is_null() {
+            DeleteObject(hbm_color);
+        }
+        if !hbm_mask.is_null() {
+            DeleteObject(hbm_mask);
+        }
         hicon
     }
 
@@ -837,8 +852,8 @@ mod imp {
     }
 
     unsafe fn sync_hotkeys(hwnd: HWND, tctx: &mut ThreadCtx, st: &TrayState) {
-        if tctx.cur_mute_hk != st.mute_hotkey
-            || tctx.cur_mute_mode != st.mute_mode
+        let mute_changed = tctx.cur_mute_hk != st.mute_hotkey || tctx.cur_mute_mode != st.mute_mode;
+        if mute_changed
             || tctx.cur_bypass_hk != st.bypass_hotkey
             || tctx.cur_next_hk != st.preset_next_hotkey
             || tctx.cur_prev_hk != st.preset_prev_hotkey
@@ -849,8 +864,15 @@ mod imp {
             UnregisterHotKey(hwnd, HK_PRESET_NEXT);
             UnregisterHotKey(hwnd, HK_PRESET_PREV);
             KillTimer(hwnd, TIMER_PTT);
-            tctx.ptt_last_held = None;
-            tctx.ptt_last_sent_muted = None;
+            if mute_changed {
+                tctx.ptt_last_held = None;
+                // In Push-to-Mute, seed `Some(false)` when not actively held so a manually muted
+                // mic is never unexpectedly live-unmuted by an unrelated hotkey change or unpause.
+                tctx.ptt_last_sent_muted = match st.mute_mode {
+                    MuteMode::PushToMute => Some(false),
+                    _ => None,
+                };
+            }
 
             if !st.hotkeys_paused {
                 match st.mute_mode {
@@ -957,13 +979,20 @@ mod imp {
             let s = CreatePopupMenu();
             if !s.is_null() {
                 for (i, name) in st.presets.iter().take(64).enumerate() {
-                    let w = wide(name);
+                    let escaped = name.replace('&', "&&");
+                    let w = wide(&escaped);
                     let flags = MF_STRING | if st.active_preset == *name { MF_CHECKED } else { MF_UNCHECKED };
                     AppendMenuW(s, flags, (CMD_PRESET_BASE + i as u32) as usize, w.as_ptr());
                 }
-                AppendMenuW(menu, MF_POPUP, s as usize, presets_lbl.as_ptr());
+                if AppendMenuW(menu, MF_POPUP, s as usize, presets_lbl.as_ptr()) == 0 {
+                    DestroyMenu(s);
+                    null_mut()
+                } else {
+                    s
+                }
+            } else {
+                null_mut()
             }
-            s
         } else {
             null_mut()
         };
@@ -998,11 +1027,26 @@ mod imp {
     }
 
     unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        let tb_msg = WM_TASKBAR_CREATED.load(Ordering::Relaxed);
+        if tb_msg != 0 && msg == tb_msg {
+            let snap = CTX.with(|c| {
+                c.try_borrow().ok().and_then(|g| {
+                    g.as_ref().map(|t| {
+                        let st = t.shared.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        (t.icons, st)
+                    })
+                })
+            });
+            if let Some((icons, st)) = snap {
+                apply_tray_visual(hwnd, NIM_ADD, &icons, &st);
+            }
+            return 0;
+        }
         match msg {
             WM_TRAY => {
                 let mouse_msg = (lparam as u32) & 0xFFFF;
                 // Clone Arc & drop RefCell borrow BEFORE TrackPopupMenu (nested modal loop).
-                let shared = CTX.with(|c| c.borrow().as_ref().map(|t| t.shared.clone()));
+                let shared = CTX.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().map(|t| t.shared.clone())));
                 if let Some(shared) = shared {
                     match mouse_msg {
                         WM_LBUTTONUP | WM_LBUTTONDBLCLK => emit(&shared, SysEvent::Show),
@@ -1013,7 +1057,7 @@ mod imp {
                 0
             }
             WM_WAKE => {
-                let shared = CTX.with(|c| c.borrow().as_ref().map(|t| t.shared.clone()));
+                let shared = CTX.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().map(|t| t.shared.clone())));
                 if let Some(shared) = shared {
                     emit(&shared, SysEvent::Show);
                 }
@@ -1021,9 +1065,9 @@ mod imp {
             }
             WM_BALLOON => {
                 let pending = CTX.with(|c| {
-                    c.borrow()
-                        .as_ref()
-                        .and_then(|t| t.shared.pending_balloon.lock().ok().and_then(|mut g| g.take()))
+                    c.try_borrow()
+                        .ok()
+                        .and_then(|g| g.as_ref().and_then(|t| t.shared.pending_balloon.lock().ok().and_then(|mut b| b.take())))
                 });
                 if let Some((title, body, warn)) = pending {
                     show_balloon(hwnd, &title, &body, warn);
@@ -1033,7 +1077,7 @@ mod imp {
             WM_DEVICECHANGE => {
                 // DBT_DEVNODES_CHANGED (0x0007), DBT_DEVICEARRIVAL (0x8000), DBT_DEVICEREMOVECOMPLETE (0x8004)
                 if matches!(wparam, 0x0007 | 0x8000 | 0x8004) {
-                    let shared = CTX.with(|c| c.borrow().as_ref().map(|t| t.shared.clone()));
+                    let shared = CTX.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().map(|t| t.shared.clone())));
                     if let Some(shared) = shared {
                         emit(&shared, SysEvent::DevicesChanged);
                     }
@@ -1041,7 +1085,7 @@ mod imp {
                 1
             }
             WM_HOTKEY => {
-                let shared = CTX.with(|c| c.borrow().as_ref().map(|t| t.shared.clone()));
+                let shared = CTX.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().map(|t| t.shared.clone())));
                 if let Some(shared) = shared {
                     match wparam as i32 {
                         HK_MUTE => emit(&shared, SysEvent::ToggleMute),
@@ -1055,49 +1099,63 @@ mod imp {
             }
             WM_TIMER => {
                 if wparam == TIMER_PTT {
-                    CTX.with(|c| {
-                        if let Some(tctx) = c.borrow_mut().as_mut() {
-                            let (mute_mode, mute_hk, ptt_ms, muted) = {
-                                let g = tctx.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                                (g.mute_mode, g.mute_hotkey, g.ptt_release_ms, g.muted)
-                            };
-                            if mute_mode != MuteMode::Toggle && mute_hk != HotkeyChoice::None {
-                                let held = is_hotkey_held(mute_hk);
-                                let now = Instant::now();
-                                let desired_muted = match mute_mode {
-                                    MuteMode::PushToMute => held,
-                                    MuteMode::PushToTalk => {
-                                        if held {
-                                            tctx.ptt_last_held = Some(now);
-                                            false
-                                        } else if let Some(t) = tctx.ptt_last_held {
-                                            now.duration_since(t) >= Duration::from_millis(ptt_ms as u64)
-                                        } else {
-                                            true
-                                        }
-                                    }
-                                    MuteMode::Toggle => return,
-                                };
-                                if tctx.ptt_last_sent_muted != Some(desired_muted) {
-                                    tctx.ptt_last_sent_muted = Some(desired_muted);
-                                    if desired_muted != muted {
-                                        emit(&tctx.shared, SysEvent::SetMuted(desired_muted));
-                                    }
+                    let pending_emit: Option<(Arc<SharedTray>, bool)> = CTX.with(|c| {
+                        let Ok(mut guard) = c.try_borrow_mut() else {
+                            return None;
+                        };
+                        let tctx = guard.as_mut()?;
+                        let (mute_mode, mute_hk, ptt_ms, muted, paused) = {
+                            let g = tctx.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                            (g.mute_mode, g.mute_hotkey, g.ptt_release_ms, g.muted, g.hotkeys_paused)
+                        };
+                        if paused || mute_mode == MuteMode::Toggle || mute_hk == HotkeyChoice::None {
+                            return None;
+                        }
+                        let held = is_hotkey_held(mute_hk);
+                        let now = Instant::now();
+                        let desired_muted = match mute_mode {
+                            MuteMode::PushToMute => held,
+                            MuteMode::PushToTalk => {
+                                if held {
+                                    tctx.ptt_last_held = Some(now);
+                                    false
+                                } else if let Some(t) = tctx.ptt_last_held {
+                                    now.duration_since(t) >= Duration::from_millis(ptt_ms as u64)
+                                } else {
+                                    true
                                 }
                             }
+                            MuteMode::Toggle => return None,
+                        };
+                        if tctx.ptt_last_sent_muted != Some(desired_muted) {
+                            tctx.ptt_last_sent_muted = Some(desired_muted);
+                            if desired_muted != muted {
+                                return Some((tctx.shared.clone(), desired_muted));
+                            }
                         }
+                        None
                     });
+                    if let Some((shared, desired_muted)) = pending_emit {
+                        emit(&shared, SysEvent::SetMuted(desired_muted));
+                    }
                 }
                 0
             }
             WM_SYNC => {
-                CTX.with(|c| {
-                    if let Some(tctx) = c.borrow_mut().as_mut() {
-                        let st = tctx.shared.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                        apply_tray_visual(hwnd, NIM_MODIFY, &tctx.icons, &st);
-                        sync_hotkeys(hwnd, tctx, &st);
-                    }
+                // Drop CTX RefCell borrow BEFORE calling Shell_NotifyIconW (apply_tray_visual),
+                // because Shell_NotifyIconW pumps sent messages like WM_DEVICECHANGE re-entrantly.
+                let visual = CTX.with(|c| {
+                    let Ok(mut guard) = c.try_borrow_mut() else {
+                        return None;
+                    };
+                    let tctx = guard.as_mut()?;
+                    let st = tctx.shared.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    sync_hotkeys(hwnd, tctx, &st);
+                    Some((tctx.icons, st))
                 });
+                if let Some((icons, st)) = visual {
+                    apply_tray_visual(hwnd, NIM_MODIFY, &icons, &st);
+                }
                 0
             }
             WM_STOP => {
@@ -1123,6 +1181,13 @@ mod imp {
     }
 
     unsafe fn run_thread(shared: Arc<SharedTray>, hwnd_cell: Arc<AtomicIsize>) {
+        if shared.stop_requested.load(Ordering::SeqCst) {
+            return;
+        }
+        let tb = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
+        if tb != 0 {
+            WM_TASKBAR_CREATED.store(tb, Ordering::Relaxed);
+        }
         let hinst = GetModuleHandleW(null());
         let cls_name = wide(TRAY_CLASS_NAME);
         let wc = WNDCLASSW {
@@ -1150,7 +1215,6 @@ mod imp {
         if hwnd.is_null() {
             return;
         }
-        hwnd_cell.store(hwnd as isize, Ordering::Release);
 
         let icons = Icons {
             active: make_circle_icon(34, 152, 232, true),
@@ -1176,21 +1240,34 @@ mod imp {
         sync_hotkeys(hwnd, &mut tctx, &latest);
         CTX.with(|c| *c.borrow_mut() = Some(tctx));
 
-        let mut msg: MSG = std::mem::zeroed();
-        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+        // Publish hwnd only after CTX + tray icon are ready, then check for racing shutdown.
+        hwnd_cell.store(hwnd as isize, Ordering::SeqCst);
+        if shared.stop_requested.load(Ordering::SeqCst) {
+            hwnd_cell.store(0, Ordering::SeqCst);
+            DestroyWindow(hwnd);
+        } else {
+            // Drain any notification queued before the tray thread finished initializing.
+            let early_balloon = shared.pending_balloon.lock().ok().and_then(|mut b| b.take());
+            if let Some((title, body, warn)) = early_balloon {
+                show_balloon(hwnd, &title, &body, warn);
+            }
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
         }
 
         CTX.with(|c| {
             if let Some(tctx) = c.borrow_mut().take() {
-                DestroyIcon(tctx.icons.active);
-                DestroyIcon(tctx.icons.muted);
-                DestroyIcon(tctx.icons.bypass);
-                DestroyIcon(tctx.icons.stopped);
+                for icon in [tctx.icons.active, tctx.icons.muted, tctx.icons.bypass, tctx.icons.stopped] {
+                    if !icon.is_null() {
+                        DestroyIcon(icon);
+                    }
+                }
             }
         });
-        hwnd_cell.store(0, Ordering::Release);
+        hwnd_cell.store(0, Ordering::SeqCst);
     }
 
     // -----------------------------------------------------------------------
@@ -1330,14 +1407,14 @@ mod imp {
                 // Re-assert winit's empty-region DwmEnableBlurBehindWindow so per-pixel OpenGL
                 // alpha stays transparent after toggling frosted blur off.
                 let region = CreateRectRgn(0, 0, -1, -1);
-                let bb = DWM_BLURBEHIND {
-                    dwFlags: DWM_BB_ENABLE | DWM_BB_BLURREGION,
-                    fEnable: 1,
-                    hRgnBlur: region,
-                    fTransitionOnMaximized: 0,
-                };
-                let _ = DwmEnableBlurBehindWindow(hwnd, &bb);
                 if !region.is_null() {
+                    let bb = DWM_BLURBEHIND {
+                        dwFlags: DWM_BB_ENABLE | DWM_BB_BLURREGION,
+                        fEnable: 1,
+                        hRgnBlur: region,
+                        fTransitionOnMaximized: 0,
+                    };
+                    let _ = DwmEnableBlurBehindWindow(hwnd, &bb);
                     DeleteObject(region);
                 }
             }
@@ -1438,6 +1515,14 @@ mod imp {
         }
         let device = ComPtr(dev_raw);
         let dev_vtbl = *(device.0 as *const *const usize);
+
+        // Verify the endpoint is actually DEVICE_STATE_ACTIVE (1), not unplugged or disabled.
+        type GetStateFn = unsafe extern "system" fn(*mut std::ffi::c_void, *mut u32) -> i32;
+        let get_state: GetStateFn = std::mem::transmute(*dev_vtbl.add(6));
+        let mut dev_state = 0u32;
+        if get_state(device.0, &mut dev_state) < 0 || dev_state != 1 {
+            return None;
+        }
 
         let mut vol_raw: *mut std::ffi::c_void = null_mut();
         type ActivateFn = unsafe extern "system" fn(
@@ -1554,6 +1639,7 @@ mod imp {
         apply_now_silent: bool,
         reset_blocks: bool,
         stop: bool,
+        gen: u64,
     }
 
     struct VolShared {
@@ -1576,9 +1662,10 @@ mod imp {
                 lock_enabled,
                 target_pct,
                 poll_live,
-                apply_now_silent: false,
+                apply_now_silent: lock_enabled,
                 reset_blocks: false,
                 stop: false,
+                gen: 1,
             };
             let shared = Arc::new(VolShared {
                 task: Mutex::new(init.clone()),
@@ -1610,6 +1697,9 @@ mod imp {
             self.last_sent.lock_enabled = lock_enabled;
             self.last_sent.target_pct = target_pct;
             self.last_sent.poll_live = poll_live;
+            if dev_changed {
+                self.shared.live_pct.store((-1.0f32).to_bits(), Ordering::Relaxed);
+            }
             if let Ok(mut g) = self.shared.task.lock() {
                 g.device_id = dev;
                 g.lock_enabled = lock_enabled;
@@ -1621,6 +1711,7 @@ mod imp {
                 if dev_changed || !lock_enabled {
                     g.reset_blocks = true;
                 }
+                g.gen = g.gen.wrapping_add(1);
             }
             self.shared.cv.notify_one();
         }
@@ -1637,9 +1728,12 @@ mod imp {
         /// Immediately update the cached live percentage after an explicit 1-click OS volume change
         /// so the UI reflects the new Windows mic level without waiting for the next poll cycle.
         pub fn set_live_pct_hint(&self, pct: f32) {
-            self.shared
-                .live_pct
-                .store(pct.clamp(0.0, 100.0).round().to_bits(), Ordering::Relaxed);
+            if let Ok(mut g) = self.shared.task.lock() {
+                self.shared
+                    .live_pct
+                    .store(pct.clamp(0.0, 100.0).round().to_bits(), Ordering::Relaxed);
+                g.gen = g.gen.wrapping_add(1);
+            }
             self.shared.cv.notify_one();
         }
 
@@ -1652,6 +1746,7 @@ mod imp {
         fn drop(&mut self) {
             if let Ok(mut g) = self.shared.task.lock() {
                 g.stop = true;
+                g.gen = g.gen.wrapping_add(1);
             }
             self.shared.cv.notify_one();
             if let Some(t) = self.thread.take() {
@@ -1661,6 +1756,11 @@ mod imp {
     }
 
     fn run_vol_worker(shared: Arc<VolShared>) {
+        // Keep COM initialized once for the worker thread's lifetime to avoid repeated teardown every 500 ms.
+        let _thread_com = unsafe {
+            let hr = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+            ComInit(hr >= 0)
+        };
         loop {
             let snap = {
                 let mut g = match shared.task.lock() {
@@ -1678,19 +1778,13 @@ mod imp {
             if snap.reset_blocks {
                 shared.blocks.store(0, Ordering::Relaxed);
             }
-            if snap.lock_enabled {
-                if let Some((pct, corrected)) = enforce_mic_volume_lock(snap.device_id.as_deref(), snap.target_pct) {
-                    shared.live_pct.store(pct.to_bits(), Ordering::Relaxed);
-                    if corrected && !snap.apply_now_silent {
-                        shared.blocks.fetch_add(1, Ordering::Relaxed);
-                    }
-                } else {
-                    shared.live_pct.store((-1.0f32).to_bits(), Ordering::Relaxed);
-                }
+            let result = if snap.lock_enabled {
+                Some(enforce_mic_volume_lock(snap.device_id.as_deref(), snap.target_pct))
             } else if snap.poll_live {
-                let v = get_mic_volume_pct(snap.device_id.as_deref()).unwrap_or(-1.0);
-                shared.live_pct.store(v.to_bits(), Ordering::Relaxed);
-            }
+                Some(get_mic_volume_pct(snap.device_id.as_deref()).map(|v| (v, false)))
+            } else {
+                None
+            };
 
             let wait = if snap.lock_enabled {
                 Duration::from_millis(500)
@@ -1703,7 +1797,26 @@ mod imp {
                 Ok(g) => g,
                 Err(_) => return,
             };
-            if g.stop || g.apply_now_silent || g.reset_blocks {
+            if g.stop {
+                return;
+            }
+            // Only apply COM results if no newer sync/hint superseded this generation.
+            if g.gen == snap.gen {
+                if let Some(res) = result {
+                    match res {
+                        Some((pct, corrected)) => {
+                            shared.live_pct.store(pct.to_bits(), Ordering::Relaxed);
+                            if corrected && !snap.apply_now_silent {
+                                shared.blocks.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        None => {
+                            shared.live_pct.store((-1.0f32).to_bits(), Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+            if g.stop || g.gen != snap.gen || g.apply_now_silent || g.reset_blocks {
                 continue;
             }
             let _ = shared.cv.wait_timeout(g, wait);

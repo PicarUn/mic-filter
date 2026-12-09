@@ -36,13 +36,13 @@ fn main() -> eframe::Result {
     if let Some(pid) = wait_pid {
         sys_win::wait_for_pid_exit(pid, 4000);
     }
-    updater::cleanup_old_binary_on_startup();
 
     // Prevent duplicate instances: if Mic Filter is already running (even in the tray),
-    // wake and focus the existing window and exit cleanly.
+    // wake and focus the existing window and exit cleanly BEFORE touching staged update files.
     let Some(_instance_guard) = sys_win::acquire_single_instance() else {
         return Ok(());
     };
+    updater::cleanup_old_binary_on_startup();
 
     let cfg = settings::AppConfig::load();
     let start_visible = force_show || !cfg.start_minimized;
@@ -66,7 +66,7 @@ fn main() -> eframe::Result {
         vp = vp.with_inner_size([1200.0, 800.0]);
     }
     if let Some([x, y]) = cfg.window_pos {
-        if x.is_finite() && y.is_finite() && x > -3200.0 && x < 7000.0 && y > -100.0 && y < 3000.0 {
+        if x.is_finite() && y.is_finite() && x > -4000.0 && x < 7000.0 && y > -4000.0 && y < 4000.0 {
             vp = vp.with_position([x, y]);
         }
     }
