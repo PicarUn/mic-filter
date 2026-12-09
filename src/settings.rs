@@ -181,13 +181,22 @@ pub struct DeEsserSettings {
     pub freq: f32,
     pub threshold_db: f32,
     pub max_reduction_db: f32,
+    /// Compares sibilance energy against low-mid vocal body so normal voiced speech is never cut.
+    pub smart_detect: bool,
     /// Temporary audition mode: outputs only the detected sibilance band. Never saved to disk.
     #[serde(skip)]
     pub audition: bool,
 }
 impl Default for DeEsserSettings {
     fn default() -> Self {
-        Self { enabled: true, freq: 6500.0, threshold_db: -30.0, max_reduction_db: 8.0, audition: false }
+        Self {
+            enabled: true,
+            freq: 6500.0,
+            threshold_db: -30.0,
+            max_reduction_db: 8.0,
+            smart_detect: true,
+            audition: false,
+        }
     }
 }
 
@@ -638,7 +647,7 @@ pub fn built_in_presets() -> Vec<(&'static str, ChainSettings)> {
         noise: NoiseSettings { enabled: true, strength: 1.0, max_reduction_db: 36.0, vad_gate: false, vad_threshold: 0.45, ..Default::default() },
         highpass: HighPassSettings { enabled: true, freq: 85.0, steep: true, ..Default::default() },
         expander: ExpanderSettings { enabled: true, threshold_db: -52.0, ratio: 2.0, attack_ms: 2.0, release_ms: 150.0, range_db: 18.0, hold_ms: 80.0, ..Default::default() },
-        deesser: DeEsserSettings { enabled: true, freq: 6500.0, threshold_db: -28.0, max_reduction_db: 7.0, audition: false },
+        deesser: DeEsserSettings { enabled: true, freq: 6500.0, threshold_db: -28.0, max_reduction_db: 7.0, smart_detect: true, audition: false },
         eq: EqSettings {
             enabled: true,
             warmth_enabled: false,
@@ -661,7 +670,7 @@ pub fn built_in_presets() -> Vec<(&'static str, ChainSettings)> {
         noise: NoiseSettings { enabled: true, strength: 1.0, max_reduction_db: 24.0, vad_gate: false, vad_threshold: 0.4, ..Default::default() },
         highpass: HighPassSettings { enabled: true, freq: 70.0, steep: true, ..Default::default() },
         expander: ExpanderSettings { enabled: true, threshold_db: -54.0, ratio: 2.2, attack_ms: 2.0, release_ms: 180.0, range_db: 16.0, hold_ms: 100.0, ..Default::default() },
-        deesser: DeEsserSettings { enabled: true, freq: 6200.0, threshold_db: -26.0, max_reduction_db: 9.0, audition: false },
+        deesser: DeEsserSettings { enabled: true, freq: 6200.0, threshold_db: -26.0, max_reduction_db: 9.0, smart_detect: true, audition: false },
         eq: EqSettings {
             enabled: true,
             warmth_enabled: true,
@@ -684,7 +693,7 @@ pub fn built_in_presets() -> Vec<(&'static str, ChainSettings)> {
         noise: NoiseSettings { enabled: true, strength: 1.0, max_reduction_db: 60.0, vad_gate: true, vad_threshold: 0.45, dereverb_enabled: true, dereverb_amount: 0.40, ..Default::default() },
         highpass: HighPassSettings { enabled: true, freq: 105.0, steep: true, ..Default::default() },
         expander: ExpanderSettings { enabled: true, threshold_db: -44.0, ratio: 3.2, attack_ms: 1.5, release_ms: 140.0, range_db: 30.0, hold_ms: 60.0, ..Default::default() },
-        deesser: DeEsserSettings { enabled: true, freq: 6800.0, threshold_db: -28.0, max_reduction_db: 8.0, audition: false },
+        deesser: DeEsserSettings { enabled: true, freq: 6800.0, threshold_db: -28.0, max_reduction_db: 8.0, smart_detect: true, audition: false },
         eq: EqSettings {
             enabled: true,
             warmth_enabled: false,
@@ -726,8 +735,73 @@ pub fn built_in_presets() -> Vec<(&'static str, ChainSettings)> {
         ..ChainSettings::default()
     };
 
+    let relaxed_distance = ChainSettings {
+        noise: NoiseSettings {
+            enabled: true,
+            strength: 1.0,
+            max_reduction_db: 28.0,
+            vad_gate: false,
+            vad_threshold: 0.35,
+            dereverb_enabled: true,
+            dereverb_amount: 0.35,
+            dereverb_decay_ms: 280.0,
+            ..Default::default()
+        },
+        highpass: HighPassSettings { enabled: true, freq: 85.0, steep: true, ..Default::default() },
+        expander: ExpanderSettings {
+            enabled: true,
+            threshold_db: -54.0,
+            hysteresis_db: 5.0,
+            ratio: 2.0,
+            attack_ms: 1.5,
+            release_ms: 180.0,
+            range_db: 18.0,
+            hold_ms: 140.0,
+            lookahead_ms: 4.0,
+        },
+        deesser: DeEsserSettings {
+            enabled: true,
+            freq: 6800.0,
+            threshold_db: -28.0,
+            max_reduction_db: 7.0,
+            smart_detect: true,
+            audition: false,
+        },
+        eq: EqSettings {
+            enabled: true,
+            warmth_enabled: false,
+            warmth: 0.25,
+            solo: None,
+            bands: [
+                band(BandKind::LowShelf, 120.0, 1.5, 0.707),
+                band(BandKind::Peak, 340.0, -2.0, 1.1),
+                band(BandKind::Peak, 1000.0, 0.0, 1.0),
+                band(BandKind::Peak, 3500.0, 2.0, 1.0),
+                band(BandKind::HighShelf, 10500.0, 0.5, 0.707),
+            ],
+        },
+        compressor: CompressorSettings {
+            enabled: true,
+            threshold_db: -24.0,
+            ratio: 2.6,
+            attack_ms: 6.0,
+            release_ms: 140.0,
+            knee_db: 8.0,
+            makeup_db: 6.0,
+            sc_hpf_hz: 100.0,
+            leveler_enabled: true,
+            leveler_target_lufs: -16.0,
+            leveler_max_boost_db: 14.0,
+            leveler_max_cut_db: 12.0,
+            leveler_speed: 0.48,
+        },
+        limiter: LimiterSettings { enabled: true, ceiling_db: -1.0, release_ms: 80.0 },
+        ..ChainSettings::default()
+    };
+
     vec![
         ("Discord Clean", discord_clean),
+        ("Desk / Relaxed Distance", relaxed_distance),
         ("Broadcast Warm", broadcast_warm),
         ("Noisy Room", noisy_room),
         ("Studio Raw (Safety Only)", studio_raw),
@@ -1103,7 +1177,7 @@ mod tests {
     #[test]
     fn built_in_presets_are_valid() {
         let presets = built_in_presets();
-        assert_eq!(presets.len(), 4);
+        assert_eq!(presets.len(), 5);
         for (name, mut c) in presets {
             assert!(!name.is_empty());
             let before = c.order;

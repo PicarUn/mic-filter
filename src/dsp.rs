@@ -76,6 +76,12 @@ impl Biquad {
         let alpha = s / (2.0 * q.max(0.05));
         self.set((1.0 + c) / 2.0, -(1.0 + c), (1.0 + c) / 2.0, 1.0 + alpha, -2.0 * c, 1.0 - alpha);
     }
+    pub fn lowpass(&mut self, freq: f32, q: f32) {
+        let (c, s) = Self::w0(freq);
+        let alpha = s / (2.0 * q.max(0.05));
+        let omc = 1.0 - c;
+        self.set(omc * 0.5, omc, omc * 0.5, 1.0 + alpha, -2.0 * c, 1.0 - alpha);
+    }
     pub fn bandpass(&mut self, freq: f32, q: f32) {
         let (c, s) = Self::w0(freq);
         let alpha = s / (2.0 * q.max(0.05));
@@ -173,6 +179,7 @@ pub struct NoiseSuppressor {
     /// Dry signal delayed by one frame so it lines up with the denoised output.
     dry_delay: [f32; BLOCK],
     gate_gain: f32,
+    vad_hold_blocks: usize,
     pub vad: f32,
 }
 
@@ -184,6 +191,7 @@ impl NoiseSuppressor {
             scratch_out: [0.0; BLOCK],
             dry_delay: [0.0; BLOCK],
             gate_gain: 1.0,
+            vad_hold_blocks: 0,
             vad: 0.0,
         }
     }
@@ -191,6 +199,7 @@ impl NoiseSuppressor {
     pub fn reset_buffers(&mut self) {
         self.dry_delay.fill(0.0);
         self.gate_gain = 1.0;
+        self.vad_hold_blocks = 0;
     }
 
     pub fn process(&mut self, block: &mut [f32; BLOCK], s: &NoiseSettings) {
@@ -205,11 +214,24 @@ impl NoiseSuppressor {
         let wet_amt = s.strength.clamp(0.0, 1.0) * (1.0 - floor);
         let dry_amt = 1.0 - wet_amt;
 
-        // Optional voice-activity gate: fade out when RNNoise thinks nobody is talking.
-        let target = if s.vad_gate && self.vad < s.vad_threshold { 0.0 } else { 1.0 };
+        // Optional voice-activity gate with 250 ms hold so brief VAD dips on softer/distant
+        // syllables never chop words.
+        const VAD_HOLD_BLOCKS: usize = 25; // 250 ms @ 10 ms/block
+        let target = if !s.vad_gate {
+            self.vad_hold_blocks = 0;
+            1.0
+        } else if self.vad >= s.vad_threshold {
+            self.vad_hold_blocks = VAD_HOLD_BLOCKS;
+            1.0
+        } else if self.vad_hold_blocks > 0 {
+            self.vad_hold_blocks -= 1;
+            1.0
+        } else {
+            0.0
+        };
         let start = self.gate_gain;
-        // fast open (one block), slower close
-        let end = if target > start { target } else { start + (target - start) * 0.25 };
+        // Fast open (one 10 ms block), smooth natural close after hold expires
+        let end = if target > start { target } else { start + (target - start) * 0.18 };
         self.gate_gain = end;
 
         for i in 0..BLOCK {
@@ -625,38 +647,76 @@ impl Expander {
 }
 
 // ---------------------------------------------------------------------------
-// De-esser (split-band: bandpass subtraction guarantees <= 0 dB everywhere)
+// De-esser (split-band + optional voice-aware relative sibilance detection)
 // ---------------------------------------------------------------------------
 #[derive(Default)]
 pub struct DeEsser {
     detector: Biquad,
+    voice_ref: Biquad,
     split: Biquad,
     env: f32,
+    body_env: f32,
     gain_db: f32,
     pub reduction_db: f32,
 }
 impl DeEsser {
     pub fn configure(&mut self, s: &DeEsserSettings) {
-        self.detector.bandpass(s.freq, 1.5);
-        // Constant-0dB-peak RBJ bandpass has H(w) on the [0, 1] diameter circle,
-        // so `1 - (1 - g) * H(w)` stays strictly inside the unit circle (no boost).
-        self.split.bandpass(s.freq, 0.9);
+        self.detector.bandpass(s.freq, 2.0);
+        // Tracks low-mid vocal body (< 2.2 kHz) so smart mode distinguishes true 's'/'sh'
+        // sibilance from normal loud voiced vowels at any mic distance.
+        self.voice_ref.lowpass((s.freq * 0.42).clamp(600.0, 2200.0), std::f32::consts::FRAC_1_SQRT_2);
+        // Surgical constant-0dB-peak RBJ bandpass (Q = 1.6): `1 - (1 - g) * H(w)` stays strictly
+        // passive (<= 0 dB) while leaving 1-4 kHz vocal clarity intact.
+        self.split.bandpass(s.freq, 1.6);
+    }
+    pub fn reset_state(&mut self) {
+        self.detector.reset_state();
+        self.voice_ref.reset_state();
+        self.split.reset_state();
+        self.env = 0.0;
+        self.body_env = 0.0;
+        self.gain_db = 0.0;
+        self.reduction_db = 0.0;
     }
     pub fn process(&mut self, block: &mut [f32; BLOCK], s: &DeEsserSettings) {
         let det_att = coef(0.5);
-        let det_rel = coef(30.0);
-        let att = coef(1.0);
-        let rel = coef(60.0);
+        let det_rel = coef(25.0);
+        let body_att = coef(2.0);
+        let body_rel = coef(35.0);
+        let att = coef(0.8);
+        let rel = coef(35.0);
         let det_thresh_lin = db_to_lin(s.threshold_db);
+        let max_red_cap = -s.max_reduction_db.abs();
         let mut max_red = 0f32;
         for x in block.iter_mut() {
             let side_sig = self.detector.process(*x);
             let side = side_sig.abs();
             let c = if side > self.env { det_att } else { det_rel };
             self.env = side + (self.env - side) * c;
+
+            let body = self.voice_ref.process(*x).abs();
+            let cb = if body > self.body_env { body_att } else { body_rel };
+            self.body_env = body + (self.body_env - body) * cb;
+
             let target = if self.env > det_thresh_lin {
-                let over = lin_to_db(self.env) - s.threshold_db;
-                (-over * 0.75).max(-s.max_reduction_db.abs())
+                let sib_db = lin_to_db(self.env);
+                let over = sib_db - s.threshold_db;
+                // Gentle 4 dB soft knee so mild sibilance isn't abruptly clamped
+                let knee = 4.0;
+                let eff_over = if over < knee {
+                    (over * over) / (2.0 * knee)
+                } else {
+                    over - knee * 0.5
+                };
+                let weight = if s.smart_detect {
+                    // Normal spoken vowels have body_db >> sib_db (ratio_db <= -12 dB -> weight 0);
+                    // true 's'/'sh' sibilance pushes sib_db near or above body_db (ratio_db >= -4 dB -> weight 1).
+                    let ratio_db = sib_db - lin_to_db(self.body_env);
+                    ((ratio_db + 12.0) / 8.0).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                (-eff_over * 0.85 * weight).max(max_red_cap)
             } else {
                 0.0
             };
@@ -1162,6 +1222,7 @@ impl Chain {
             self.spectral.reset_state();
             self.hp.reset_state();
             self.exp.reset_state();
+            self.de.reset_state();
             self.eq.reset_solo_state();
             self.comp.reset_state();
             self.lim.reset_state();
@@ -1788,7 +1849,14 @@ mod tests {
     #[test]
     fn deesser_reduces_sibilance_only() {
         let mut de = DeEsser::default();
-        let s = DeEsserSettings { enabled: true, freq: 6500.0, threshold_db: -30.0, max_reduction_db: 12.0, audition: false };
+        let s = DeEsserSettings {
+            enabled: true,
+            freq: 6500.0,
+            threshold_db: -30.0,
+            max_reduction_db: 12.0,
+            smart_detect: true,
+            audition: false,
+        };
         de.configure(&s);
         let mut b = [0f32; BLOCK];
         for n in 0..10 {
@@ -1799,6 +1867,74 @@ mod tests {
             de.process(&mut b, &s);
         }
         assert!(de.reduction_db < -3.0, "expected de-esser reduction, got {}", de.reduction_db);
+    }
+
+    #[test]
+    fn deesser_smart_mode_protects_voiced_speech() {
+        let mut de = DeEsser::default();
+        let s = DeEsserSettings {
+            enabled: true,
+            freq: 6500.0,
+            threshold_db: -35.0,
+            max_reduction_db: 12.0,
+            smart_detect: true,
+            audition: false,
+        };
+        de.configure(&s);
+        let mut b = [0f32; BLOCK];
+        // Loud voiced vowel (300 Hz fundamental = 0.45) with natural mild 6.5 kHz overtone (0.04, ~-21 dB below body)
+        for n in 0..12 {
+            for (i, x) in b.iter_mut().enumerate() {
+                let t = (n * BLOCK + i) as f32 / SAMPLE_RATE;
+                *x = (std::f32::consts::TAU * 300.0 * t).sin() * 0.45
+                    + (std::f32::consts::TAU * 6500.0 * t).sin() * 0.04;
+            }
+            de.process(&mut b, &s);
+        }
+        assert!(
+            de.reduction_db > -0.5,
+            "smart mode must protect normal voiced speech, got {}",
+            de.reduction_db
+        );
+
+        // Now feed a pure sibilant burst at the exact same 6.5 kHz level (no vowel body) -> must duck!
+        for n in 12..24 {
+            for (i, x) in b.iter_mut().enumerate() {
+                let t = (n * BLOCK + i) as f32 / SAMPLE_RATE;
+                *x = (std::f32::consts::TAU * 6500.0 * t).sin() * 0.12;
+            }
+            de.process(&mut b, &s);
+        }
+        assert!(
+            de.reduction_db < -3.0,
+            "smart mode must still tame true sibilance, got {}",
+            de.reduction_db
+        );
+    }
+
+    #[test]
+    fn noise_vad_gate_holds_through_brief_dips() {
+        let mut ns = NoiseSuppressor::new();
+        // Force gate open by setting threshold 0.0 for one block, then raise threshold to 0.99 on silence.
+        let open_s = NoiseSettings { enabled: true, strength: 0.0, max_reduction_db: 60.0, vad_gate: true, vad_threshold: 0.0, ..Default::default() };
+        let mut b = [0.05f32; BLOCK];
+        ns.process(&mut b, &open_s);
+        assert!(ns.gate_gain > 0.95);
+
+        // During the 250 ms (25-block) VAD hold window, gate must remain open even if VAD < threshold
+        let high_s = NoiseSettings { enabled: true, strength: 0.0, max_reduction_db: 60.0, vad_gate: true, vad_threshold: 0.99, ..Default::default() };
+        for _ in 0..10 {
+            b.fill(0.05);
+            ns.process(&mut b, &high_s);
+        }
+        assert!(ns.gate_gain > 0.95, "VAD hold should keep gate open during brief dip, got {}", ns.gate_gain);
+
+        // After hold expires (>25 blocks), gate should smoothly close
+        for _ in 0..45 {
+            b.fill(0.0);
+            ns.process(&mut b, &high_s);
+        }
+        assert!(ns.gate_gain < 0.05, "VAD gate should close after hold expires, got {}", ns.gate_gain);
     }
 
     #[test]

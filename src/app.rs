@@ -1305,7 +1305,9 @@ impl MicFilterApp {
                         let rec_gain = (rec_gain * 2.0).round() / 2.0;
                         let adj_noise = (*noise_db + rec_gain).clamp(-80.0, -25.0);
                         let adj_voice = (voice_db + rec_gain).clamp(-40.0, -6.0);
-                        let exp_thresh = ((adj_noise + 7.0).min(adj_voice - 12.0)).clamp(-70.0, -32.0).round();
+                        // Leave generous 18 dB headroom below calibrated speech (capped <= -40 dB)
+                        // so leaning back a few inches from the mic never drops into the Expander gate.
+                        let exp_thresh = ((adj_noise + 5.0).min(adj_voice - 18.0)).clamp(-70.0, -40.0).round();
                         let comp_thresh = (adj_voice - 4.0).clamp(-36.0, -12.0).round();
 
                         let prev = *prev_chain;
@@ -2163,7 +2165,7 @@ impl MicFilterApp {
                 let elapsed = started.elapsed().as_secs_f32();
                 let rem = (3.0 - elapsed).max(0.0);
                 info_banner(ui, th.banner_ok_bg, th.banner_ok_border, glass_rgb, glass_op, |ui| {
-                    ui.label(RichText::new(format!("Step 2/2 — Speak normally into your mic ({rem:.1}s left)…")).color(th.ok_text).strong());
+                    ui.label(RichText::new(format!("Step 2/2 — Speak normally at your comfortable desk distance ({rem:.1}s left)…")).color(th.ok_text).strong());
                     win7_mini_progress(ui, (elapsed / 3.0).clamp(0.0, 1.0), BtnTone::Green, 140.0);
                     if aero_button(ui, "Cancel", BtnIcon::None, BtnTone::Neutral, false, 64.0).clicked() {
                         cancel = true;
@@ -3823,9 +3825,13 @@ impl MicFilterApp {
                         win7_card(ui, |ui| {
                             ui.set_width(ui.available_width());
                             params(ui, "de", |ui| {
-                                slider_def(ui, "Center frequency", &mut c.deesser.freq, 2000.0..=12000.0, " Hz", true, defs.deesser.freq, "Target sibilance frequency (typically 5.5–8 kHz for harsh 's'/'sh' sounds). You can also drag the line on the graph below.");
+                                slider_def(ui, "Center frequency", &mut c.deesser.freq, 2000.0..=12000.0, " Hz", true, defs.deesser.freq, "Target sibilance frequency (typically 5.5–8.5 kHz for harsh 's'/'sh' sounds). You can also drag the line on the graph below.");
                                 slider_def(ui, "Threshold", &mut c.deesser.threshold_db, -60.0..=0.0, " dB", false, defs.deesser.threshold_db, "Level of sibilant energy before the de-esser starts ducking highs.");
                                 slider_def(ui, "Max reduction", &mut c.deesser.max_reduction_db, 0.0..=24.0, " dB", false, defs.deesser.max_reduction_db, "Caps how much high-frequency cut can be applied so speech never sounds lispy.");
+                                row(ui, "Voice-aware mode", |ui| {
+                                    ui.checkbox(&mut c.deesser.smart_detect, "Smart sibilance detection (recommended)")
+                                        .on_hover_text("Compares high-frequency sibilance against low-mid vocal body so normal spoken words are never muffled or cut, at any mic distance.");
+                                });
                                 row(ui, "Audition", |ui| {
                                     let aud = c.deesser.audition;
                                     if aero_button(
@@ -3846,6 +3852,14 @@ impl MicFilterApp {
                                     }
                                 });
                             });
+                            if c.deesser.freq < 4500.0 {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new("Tip: 2–4.5 kHz is core speech clarity — setting Center frequency below 4.5 kHz can dull normal talking. Most 's'/'sh' sibilance sits at 5.5–8.5 kHz.")
+                                        .color(th.warn_text)
+                                        .size(11.0),
+                                );
+                            }
                             ui.add_space(8.0);
                             win7_gr_bar(ui, m.deesser, c.deesser.max_reduction_db.max(1.0));
                         });
@@ -5919,9 +5933,9 @@ fn deesser_spectrum_plot(ui: &mut Ui, de: &mut DeEsserSettings, pre_spec: &Spect
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
     }
 
-    // Highlight active sibilance detection band (~freq/1.4 to freq*1.4)
-    let bx0 = x_of((de.freq / 1.38).max(fmin));
-    let bx1 = x_of((de.freq * 1.38).min(fmax));
+    // Highlight active surgical sibilance reduction band (~freq/1.28 to freq*1.28)
+    let bx0 = x_of((de.freq / 1.28).max(fmin));
+    let bx1 = x_of((de.freq * 1.28).min(fmax));
     p.rect_filled(Rect::from_min_max(pos2(bx0, rect.top()), pos2(bx1, rect.bottom())), CornerRadius::ZERO, Color32::from_rgba_unmultiplied(248, 178, 44, 34));
 
     // Grid

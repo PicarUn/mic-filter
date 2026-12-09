@@ -14,7 +14,7 @@ There is no installer and no extra runtime required (the Visual C++ runtime is s
 - Reorderable 7-stage filter chain (drag rows to reorder, press 1 through 7 to jump between modules):
   - High-Pass Filter: 12 or 24 dB/oct Butterworth slope plus 50 Hz / 60 Hz power-hum notch filters (up to 3 harmonics).
   - Downward Expander: 0 to 10 ms look-ahead, open/close hysteresis, hold time, live transfer curve, and gain reduction history.
-  - De-Esser: split-band sibilance reduction with an audition button to listen to just the sibilance band, plus an interactive frequency graph.
+  - De-Esser: split-band sibilance reduction with voice-aware smart detection (protects normal speech at any mic distance), an audition button to listen to just the sibilance band, and an interactive frequency graph.
   - Parametric EQ: 5 bands with draggable nodes, band solo, live pre/post FFT spectrum, scrolling spectrogram view, and optional tape/tube vocal warmth.
   - Compressor: soft-knee compression, sidechain high-pass filter (0 to 250 Hz), and an optional VAD-gated auto-leveler that freezes during silence.
   - Safety Limiter: 1.5 ms look-ahead brick-wall limiter with a live peak/ceiling scope.
@@ -22,7 +22,7 @@ There is no installer and no extra runtime required (the Visual C++ runtime is s
 - Tuning tools: 5-second auto-calibrate (measures room silence then normal speech), 15-second raw mic-check recorder/looper with raw vs. filtered toggle and 48 kHz WAV export, A/B chain slots, undo/redo (`Ctrl+Z` / `Ctrl+Y`), and live LUFS, latency, clipping, and DSP load readouts.
 - System tray and hotkeys: single-instance launch, start minimized to tray, minimize to tray, disconnect notifications, always-on-top mini mode, global hotkeys (toggle mute, push-to-talk with release tail, push-to-mute, bypass, next/previous preset), and optional local chime cues on headphones.
 - Windows 7 Aero UI: light and dark glass themes with color tints, a see-through slider, optional frosted blur, and UI zoom (80% to 150%).
-- Presets and sharing: 4 built-in presets (*Discord Clean*, *Broadcast Warm*, *Noisy Room*, *Studio Raw*), local saved presets, full settings backup/import, and clipboard share codes (`MICFILTER1:...`).
+- Presets and sharing: 5 built-in presets (*Discord Clean*, *Desk / Relaxed Distance*, *Broadcast Warm*, *Noisy Room*, *Studio Raw*), local saved presets, full settings backup/import, and clipboard share codes (`MICFILTER1:...`).
 - Built-in auto-updater: checks GitHub Releases in the background, verifies downloads against the published SHA-256 checksum, and lets you install with a 1-click **Update & Restart** button (or apply automatically when quitting) without interrupting a live mic session.
 
 ## Setup with Discord, OBS, or games
