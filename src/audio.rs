@@ -170,8 +170,8 @@ pub struct Shared {
     rec_len: AtomicUsize,
     rec_pos: AtomicUsize,
 
-    // learned 257-bin room noise fingerprint & live 2-second capture
-    noise_profile: Mutex<Option<Vec<f32>>>,
+    // learned 257-bin room noise fingerprint (+ reference gain_db) & live 2-second capture
+    noise_profile: Mutex<Option<(Vec<f32>, Option<f32>)>>,
     noise_profile_ver: AtomicU64,
     np_learning: AtomicBool,
     np_ready: AtomicBool,
@@ -226,7 +226,7 @@ impl Shared {
             rec_buf: Mutex::new(Vec::with_capacity(MAX_RECORD_SAMPLES)),
             rec_len: AtomicUsize::new(0),
             rec_pos: AtomicUsize::new(0),
-            noise_profile: Mutex::new(cfg.noise_profile.clone()),
+            noise_profile: Mutex::new(cfg.noise_profile.clone().map(|p| (p, cfg.noise_profile_gain_db))),
             noise_profile_ver: AtomicU64::new(if cfg.noise_profile.is_some() { 1 } else { 0 }),
             np_learning: AtomicBool::new(false),
             np_ready: AtomicBool::new(false),
@@ -270,8 +270,8 @@ impl Shared {
         self.version.fetch_add(1, Ordering::Release);
     }
 
-    pub fn publish_noise_profile(&self, prof: Option<Vec<f32>>) {
-        *self.noise_profile.lock().unwrap() = prof;
+    pub fn publish_noise_profile(&self, prof: Option<Vec<f32>>, profile_gain_db: Option<f32>) {
+        *self.noise_profile.lock().unwrap() = prof.map(|p| (p, profile_gain_db));
         self.noise_profile_ver.fetch_add(1, Ordering::Release);
     }
 
@@ -317,7 +317,7 @@ impl Shared {
                     .into(),
             ));
         }
-        self.publish_noise_profile(Some(prof.clone()));
+        self.publish_noise_profile(Some(prof.clone()), Some(0.0));
         Some(Ok(prof))
     }
 
@@ -378,7 +378,7 @@ impl Shared {
             let orig_len = samples.len();
             let prof = self.noise_profile.lock().ok().and_then(|g| g.clone());
             let use_spectral = chain_settings.noise.enabled
-                && dsp::spectral_is_active(&chain_settings.noise, prof.as_deref());
+                && dsp::spectral_is_active(&chain_settings.noise, prof.as_ref().map(|(p, _)| p.as_slice()));
             // Compensate for pipeline lookahead latency so Raw and Filtered exports stay aligned.
             let skip = (if chain_settings.noise.enabled { BLOCK } else { 0 })
                 + (if use_spectral { STFT_N } else { 0 })
@@ -389,7 +389,9 @@ impl Shared {
                 })
                 + (if chain_settings.limiter.enabled { 72 } else { 0 });
             let mut chain = Chain::new(chain_settings);
-            chain.set_noise_profile(prof.as_deref());
+            if let Some((ref p, g)) = prof {
+                chain.set_noise_profile(Some(p.as_slice()), g);
+            }
             let mut full = Vec::with_capacity(orig_len + skip + BLOCK);
             for chunk in samples.chunks(BLOCK) {
                 let mut block = [0.0f32; BLOCK];
@@ -688,13 +690,13 @@ impl Processor {
         }
 
         let sh = &self.shared;
-        // Capture room noise (scaled by input_gain_db to match SpectralProcessor's input level)
+        // Capture raw pre-gain room noise (profile_gain_db = 0.0) so SpectralProcessor
+        // automatically tracks any future Input Gain changes or Auto-Calibrate adjustments.
         if sh.np_learning.load(Ordering::Acquire) {
             if let Ok(mut buf) = sh.np_buf.try_lock() {
                 let rem = NOISE_LEARN_SAMPLES.saturating_sub(buf.len());
                 let take = rem.min(BLOCK);
-                let g = db_to_lin(self.last_settings.input_gain_db);
-                buf.extend(block[..take].iter().map(|&x| x * g));
+                buf.extend_from_slice(&block[..take]);
                 sh.np_len.store(buf.len(), Ordering::Relaxed);
                 if buf.len() >= NOISE_LEARN_SAMPLES {
                     sh.np_learning.store(false, Ordering::Release);
@@ -712,7 +714,10 @@ impl Processor {
         let pv = sh.noise_profile_ver.load(Ordering::Acquire);
         if pv != self.seen_prof_ver {
             if let Ok(p) = sh.noise_profile.try_lock() {
-                self.chain.set_noise_profile(p.as_deref());
+                match p.as_ref() {
+                    Some((prof, ref_gain)) => self.chain.set_noise_profile(Some(prof.as_slice()), *ref_gain),
+                    None => self.chain.set_noise_profile(None, None),
+                }
                 self.seen_prof_ver = pv;
             }
         }
@@ -1017,7 +1022,9 @@ pub fn start(shared: Arc<Shared>, cfg: &AppConfig) -> Result<Engine, String> {
     let mut chain = Chain::new(chain_settings);
     let prof_ver = shared.noise_profile_ver.load(Ordering::Acquire);
     if let Ok(p) = shared.noise_profile.lock() {
-        chain.set_noise_profile(p.as_deref());
+        if let Some((ref prof, ref_gain)) = *p {
+            chain.set_noise_profile(Some(prof.as_slice()), ref_gain);
+        }
     }
 
     let processor = Processor {

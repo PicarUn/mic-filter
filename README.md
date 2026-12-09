@@ -10,13 +10,13 @@ There is no installer and no extra runtime required (the Visual C++ runtime is s
 
 ## Features
 
-- Noise suppression via RNNoise (`nnnoiseless`) with a max reduction cap, wet/dry blend, optional VAD gate, a 2-second room noise-print capture for steady fan/AC hum, and optional room de-reverb.
+- Noise suppression via RNNoise (`nnnoiseless`) with automatic level adaptation for distant/quiet mics, a max reduction cap, wet/dry blend, optional VAD gate, a gain-invariant 2-second room noise-print capture for steady fan/AC hum, and frequency-weighted room de-reverb.
 - Reorderable 7-stage filter chain (drag rows to reorder, press 1 through 7 to jump between modules):
   - High-Pass Filter: 12 or 24 dB/oct Butterworth slope plus 50 Hz / 60 Hz power-hum notch filters (up to 3 harmonics).
-  - Downward Expander: 0 to 10 ms look-ahead, open/close hysteresis, hold time, live transfer curve, and gain reduction history.
+  - Downward Expander: 0 to 10 ms look-ahead, open/close hysteresis, sidechain high-pass filter (0 to 250 Hz), hold time, live transfer curve, and gain reduction history.
   - De-Esser: split-band sibilance reduction with voice-aware smart detection (protects normal speech at any mic distance), an audition button to listen to just the sibilance band, and an interactive frequency graph.
-  - Parametric EQ: 5 bands with draggable nodes, band solo, live pre/post FFT spectrum, scrolling spectrogram view, and optional tape/tube vocal warmth.
-  - Compressor: soft-knee compression, sidechain high-pass filter (0 to 250 Hz), and an optional VAD-gated auto-leveler that freezes during silence.
+  - Parametric EQ: 5 bands with draggable nodes, band solo, live pre/post FFT spectrum, scrolling spectrogram view, optional vocal clarity (room de-mud and consonant presence), and optional tape/tube vocal warmth.
+  - Compressor: soft-knee compression, sidechain high-pass filter (0 to 250 Hz), and an optional VAD-gated auto-leveler (up to +24 dB boost for distant mics) that freezes during silence.
   - Safety Limiter: 1.5 ms look-ahead brick-wall limiter with a live peak/ceiling scope.
 - Device routing and safeguards: pick any input (plus single-channel selection on multi-channel interfaces), follow Windows default device changes automatically, route to a virtual cable or speakers, listen through a separate headphone monitor stream, block VB-Cable feedback loops, and lock your Windows mic volume so apps like Discord, Chrome, or Steam cannot change it behind your back.
 - Tuning tools: 5-second auto-calibrate (measures room silence then normal speech), 15-second raw mic-check recorder/looper with raw vs. filtered toggle and 48 kHz WAV export, A/B chain slots, undo/redo (`Ctrl+Z` / `Ctrl+Y`), and live LUFS, latency, clipping, and DSP load readouts.

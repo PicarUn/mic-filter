@@ -620,14 +620,15 @@ fn download_and_verify(
     let mut file = File::create(&staged).map_err(|e| format!("Could not create staged update file: {e}"))?;
     let mut hasher = Sha256::new();
     let fallback_total = info.exe_size;
-    let mut last_ui_push = Instant::now() - Duration::from_secs(1);
+    let mut last_ui_push: Option<Instant> = None;
 
     let dl_res = http::get_stream(&info.exe_url, None, MAX_EXE_BYTES, cancel, |chunk, downloaded, total| {
         file.write_all(chunk).map_err(|e| format!("Disk write error: {e}"))?;
         hasher.update(chunk);
         let eff_total = if total > 0 { total } else { fallback_total };
-        if last_ui_push.elapsed() >= Duration::from_millis(80) || (eff_total > 0 && downloaded >= eff_total) {
-            last_ui_push = Instant::now();
+        let due = last_ui_push.is_none_or(|t| t.elapsed() >= Duration::from_millis(80));
+        if due || (eff_total > 0 && downloaded >= eff_total) {
+            last_ui_push = Some(Instant::now());
             if let Ok(mut g) = shared.lock() {
                 *g = UpdateState::Downloading {
                     info: info.clone(),
@@ -714,6 +715,7 @@ impl UpdateManager {
         }
         self.last_check = Some(Instant::now());
         self.cancel.store(false, Ordering::Release);
+        let existing_ready = self.staged_ready();
         if let Ok(mut g) = self.state.lock() {
             *g = UpdateState::Checking;
         }
@@ -728,6 +730,33 @@ impl UpdateManager {
                 Ok(info) => {
                     if !is_newer_version(&info.version, CURRENT_VERSION) {
                         UpdateState::UpToDate { checked_at: Instant::now() }
+                    } else if let Some((ref ready_info, ref ready_path)) = existing_ready {
+                        if ready_info.version == info.version && ready_path.exists() {
+                            UpdateState::Ready { info, staged_path: ready_path.clone() }
+                        } else if silent && !skip.is_empty() && skip == info.version {
+                            UpdateState::Idle
+                        } else if auto_download {
+                            if let Ok(mut g) = state.lock() {
+                                *g = UpdateState::Downloading {
+                                    info: info.clone(),
+                                    downloaded: 0,
+                                    total: info.exe_size,
+                                };
+                            }
+                            ctx.request_repaint();
+                            match download_and_verify(&info, &cancel, &state, &ctx) {
+                                Ok(staged_path) => UpdateState::Ready { info, staged_path },
+                                Err(e) => {
+                                    if silent {
+                                        UpdateState::Available(info)
+                                    } else {
+                                        UpdateState::Error(e)
+                                    }
+                                }
+                            }
+                        } else {
+                            UpdateState::Available(info)
+                        }
                     } else if silent && !skip.is_empty() && skip == info.version {
                         UpdateState::Idle
                     } else if auto_download {

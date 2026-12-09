@@ -54,12 +54,12 @@ impl ModuleKind {
     pub fn description(self) -> &'static str {
         match self {
             ModuleKind::NoiseSuppression => {
-                "RNNoise neural denoising, ReaFIR-style Spectral Noise-Print subtraction, and Room De-Reverb."
+                "RNNoise neural denoising with automatic distant-mic level adaptation, Spectral Noise-Print subtraction, and frequency-weighted Room De-Reverb."
             }
             ModuleKind::HighPass => "Removes low rumble, desk bumps, plosives, and 50/60 Hz power-line ground-loop hum.",
-            ModuleKind::Expander => "Look-ahead downward expander with open/close hysteresis to remove room noise without clipping word starts.",
+            ModuleKind::Expander => "Look-ahead downward expander with open/close hysteresis and sidechain high-pass to reject rumble while preserving distant speech.",
             ModuleKind::DeEsser => "Tames harsh 's', 'sh' and 't' sounds by ducking only the sibilant band.",
-            ModuleKind::Eq => "5-band parametric EQ with per-band Solo and optional broadcast Vocal Warmth saturation.",
+            ModuleKind::Eq => "5-band parametric EQ with per-band Solo, Vocal Clarity (de-mud + presence), and broadcast Vocal Warmth saturation.",
             ModuleKind::Compressor => "VAD-gated Auto-Leveler (vocal rider) and soft-knee compressor with sidechain high-pass.",
             ModuleKind::Limiter => "Brick-wall safety limiter so the output never clips.",
         }
@@ -157,6 +157,9 @@ pub struct ExpanderSettings {
     pub hold_ms: f32,
     /// Look-ahead delay (0..=10 ms) so the gate opens before consonants hit (prevents word clipping).
     pub lookahead_ms: f32,
+    /// Optional sidechain detector high-pass (0 = Off, 20..=250 Hz) so desk rumble/fan thrum
+    /// never holds the gate open, letting you use lower thresholds for distant speech.
+    pub sc_hpf_hz: f32,
 }
 impl Default for ExpanderSettings {
     fn default() -> Self {
@@ -170,6 +173,7 @@ impl Default for ExpanderSettings {
             range_db: 20.0,
             hold_ms: 80.0,
             lookahead_ms: 3.0,
+            sc_hpf_hz: 100.0,
         }
     }
 }
@@ -239,6 +243,10 @@ pub struct EqSettings {
     /// Subtle broadcast tube/tape harmonic saturation
     pub warmth_enabled: bool,
     pub warmth: f32,
+    /// Broadcast Vocal Clarity: removes boxy room mud (~320 Hz) and lifts consonant articulation (~3.2 kHz + gentle air)
+    /// so speech stays crisp and intelligible even 10 inches away from the microphone.
+    pub clarity_enabled: bool,
+    pub clarity: f32,
     /// Temporary "listen to this band only" mode. Never saved to disk.
     #[serde(skip)]
     pub solo: Option<u8>,
@@ -250,6 +258,8 @@ impl Default for EqSettings {
             enabled: true,
             warmth_enabled: false,
             warmth: 0.30,
+            clarity_enabled: false,
+            clarity: 0.35,
             solo: None,
             bands: [
                 b(BandKind::LowShelf, 120.0, 0.0, 0.707),
@@ -422,7 +432,9 @@ impl ChainSettings {
         self.expander.range_db = clean_f32(self.expander.range_db, d.expander.range_db, 0.0, 80.0);
         self.expander.hold_ms = clean_f32(self.expander.hold_ms, d.expander.hold_ms, 0.0, 500.0);
         self.expander.lookahead_ms = clean_f32(self.expander.lookahead_ms, d.expander.lookahead_ms, 0.0, 10.0);
+        self.expander.sc_hpf_hz = clean_f32(self.expander.sc_hpf_hz, d.expander.sc_hpf_hz, 0.0, 250.0);
         self.eq.warmth = clean_f32(self.eq.warmth, d.eq.warmth, 0.0, 1.0);
+        self.eq.clarity = clean_f32(self.eq.clarity, d.eq.clarity, 0.0, 1.0);
         if self.eq.solo.is_some_and(|s| s as usize >= EQ_BANDS) {
             self.eq.solo = None;
         }
@@ -445,7 +457,7 @@ impl ChainSettings {
         self.compressor.makeup_db = clean_f32(self.compressor.makeup_db, d.compressor.makeup_db, 0.0, 24.0);
         self.compressor.sc_hpf_hz = clean_f32(self.compressor.sc_hpf_hz, d.compressor.sc_hpf_hz, 0.0, 250.0);
         self.compressor.leveler_target_lufs = clean_f32(self.compressor.leveler_target_lufs, d.compressor.leveler_target_lufs, -24.0, -10.0);
-        self.compressor.leveler_max_boost_db = clean_f32(self.compressor.leveler_max_boost_db, d.compressor.leveler_max_boost_db, 0.0, 18.0);
+        self.compressor.leveler_max_boost_db = clean_f32(self.compressor.leveler_max_boost_db, d.compressor.leveler_max_boost_db, 0.0, 24.0);
         self.compressor.leveler_max_cut_db = clean_f32(self.compressor.leveler_max_cut_db, d.compressor.leveler_max_cut_db, 0.0, 18.0);
         self.compressor.leveler_speed = clean_f32(self.compressor.leveler_speed, d.compressor.leveler_speed, 0.1, 1.0);
 
@@ -652,6 +664,8 @@ pub fn built_in_presets() -> Vec<(&'static str, ChainSettings)> {
             enabled: true,
             warmth_enabled: false,
             warmth: 0.25,
+            clarity_enabled: false,
+            clarity: 0.30,
             solo: None,
             bands: [
                 band(BandKind::LowShelf, 120.0, 0.5, 0.707),
@@ -675,6 +689,8 @@ pub fn built_in_presets() -> Vec<(&'static str, ChainSettings)> {
             enabled: true,
             warmth_enabled: true,
             warmth: 0.35,
+            clarity_enabled: false,
+            clarity: 0.25,
             solo: None,
             bands: [
                 band(BandKind::LowShelf, 115.0, 3.0, 0.707),
@@ -698,6 +714,8 @@ pub fn built_in_presets() -> Vec<(&'static str, ChainSettings)> {
             enabled: true,
             warmth_enabled: false,
             warmth: 0.20,
+            clarity_enabled: true,
+            clarity: 0.30,
             solo: None,
             bands: [
                 band(BandKind::LowShelf, 130.0, -1.0, 0.707),
@@ -721,6 +739,8 @@ pub fn built_in_presets() -> Vec<(&'static str, ChainSettings)> {
             enabled: false,
             warmth_enabled: false,
             warmth: 0.0,
+            clarity_enabled: false,
+            clarity: 0.0,
             solo: None,
             bands: [
                 band(BandKind::LowShelf, 120.0, 0.0, 0.707),
@@ -739,25 +759,26 @@ pub fn built_in_presets() -> Vec<(&'static str, ChainSettings)> {
         noise: NoiseSettings {
             enabled: true,
             strength: 1.0,
-            max_reduction_db: 28.0,
+            max_reduction_db: 32.0,
             vad_gate: false,
-            vad_threshold: 0.35,
+            vad_threshold: 0.30,
             dereverb_enabled: true,
-            dereverb_amount: 0.35,
+            dereverb_amount: 0.45,
             dereverb_decay_ms: 280.0,
             ..Default::default()
         },
         highpass: HighPassSettings { enabled: true, freq: 85.0, steep: true, ..Default::default() },
         expander: ExpanderSettings {
             enabled: true,
-            threshold_db: -54.0,
+            threshold_db: -56.0,
             hysteresis_db: 5.0,
             ratio: 2.0,
             attack_ms: 1.5,
             release_ms: 180.0,
             range_db: 18.0,
-            hold_ms: 140.0,
+            hold_ms: 160.0,
             lookahead_ms: 4.0,
+            sc_hpf_hz: 120.0,
         },
         deesser: DeEsserSettings {
             enabled: true,
@@ -771,12 +792,14 @@ pub fn built_in_presets() -> Vec<(&'static str, ChainSettings)> {
             enabled: true,
             warmth_enabled: false,
             warmth: 0.25,
+            clarity_enabled: true,
+            clarity: 0.45,
             solo: None,
             bands: [
-                band(BandKind::LowShelf, 120.0, 1.5, 0.707),
-                band(BandKind::Peak, 340.0, -2.0, 1.1),
+                band(BandKind::LowShelf, 130.0, 2.0, 0.707),
+                band(BandKind::Peak, 340.0, -1.5, 1.1),
                 band(BandKind::Peak, 1000.0, 0.0, 1.0),
-                band(BandKind::Peak, 3500.0, 2.0, 1.0),
+                band(BandKind::Peak, 3200.0, 1.5, 1.0),
                 band(BandKind::HighShelf, 10500.0, 0.5, 0.707),
             ],
         },
@@ -788,12 +811,12 @@ pub fn built_in_presets() -> Vec<(&'static str, ChainSettings)> {
             release_ms: 140.0,
             knee_db: 8.0,
             makeup_db: 6.0,
-            sc_hpf_hz: 100.0,
+            sc_hpf_hz: 110.0,
             leveler_enabled: true,
             leveler_target_lufs: -16.0,
-            leveler_max_boost_db: 14.0,
+            leveler_max_boost_db: 20.0,
             leveler_max_cut_db: 12.0,
-            leveler_speed: 0.48,
+            leveler_speed: 0.52,
         },
         limiter: LimiterSettings { enabled: true, ceiling_db: -1.0, release_ms: 80.0 },
         ..ChainSettings::default()
@@ -844,6 +867,12 @@ pub struct AppConfig {
     /// Learned 257-bin room noise fingerprint for Spectral Noise-Print subtraction
     #[serde(skip_serializing_if = "Option::is_none")]
     pub noise_profile: Option<Vec<f32>>,
+    /// Input gain (dB) that was baked into `noise_profile` when learned.
+    /// Newly learned profiles are captured pre-gain (`Some(0.0)`) so changing Input Gain later
+    /// automatically scales the noise profile to match. Legacy configs without this field (`None`)
+    /// keep 1:1 scaling for backward compatibility.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub noise_profile_gain_db: Option<f32>,
     pub aero_tint: AeroTint,
     pub aero_opacity: f32,
     pub aero_blur: bool,
@@ -887,6 +916,7 @@ impl Default for AppConfig {
             mic_vol_lock_enabled: false,
             mic_vol_lock_pct: 85.0,
             noise_profile: None,
+            noise_profile_gain_db: None,
             aero_tint: AeroTint::Sky,
             aero_opacity: 0.42,
             aero_blur: false,
@@ -1011,11 +1041,17 @@ impl AppConfig {
         if let Some(ref mut prof) = self.noise_profile {
             if prof.len() != NOISE_PRINT_BINS {
                 self.noise_profile = None;
+                self.noise_profile_gain_db = None;
             } else {
                 for v in prof.iter_mut() {
                     *v = clean_f32(*v, 0.0, 0.0, 100.0);
                 }
             }
+        } else {
+            self.noise_profile_gain_db = None;
+        }
+        if let Some(ref mut g) = self.noise_profile_gain_db {
+            *g = clean_f32(*g, 0.0, -24.0, 24.0);
         }
         // Sanitize window geometry & custom hotkeys
         if let Some([w, h]) = self.window_size {

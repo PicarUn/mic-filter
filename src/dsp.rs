@@ -178,6 +178,10 @@ pub struct NoiseSuppressor {
     scratch_out: [f32; BLOCK],
     /// Dry signal delayed by one frame so it lines up with the denoised output.
     dry_delay: [f32; BLOCK],
+    /// Smooth internal pre-RNNoise gain normalizer (1.0..=4.0, unity net gain) so quiet
+    /// 10-inch distant speech enters RNNoise in its neural sweet spot without warbling.
+    norm_gain: f32,
+    prev_norm_gain: f32,
     gate_gain: f32,
     vad_hold_blocks: usize,
     pub vad: f32,
@@ -190,6 +194,8 @@ impl NoiseSuppressor {
             scratch_in: [0.0; BLOCK],
             scratch_out: [0.0; BLOCK],
             dry_delay: [0.0; BLOCK],
+            norm_gain: 1.0,
+            prev_norm_gain: 1.0,
             gate_gain: 1.0,
             vad_hold_blocks: 0,
             vad: 0.0,
@@ -198,14 +204,38 @@ impl NoiseSuppressor {
 
     pub fn reset_buffers(&mut self) {
         self.dry_delay.fill(0.0);
+        self.norm_gain = 1.0;
+        self.prev_norm_gain = 1.0;
         self.gate_gain = 1.0;
         self.vad_hold_blocks = 0;
     }
 
     pub fn process(&mut self, block: &mut [f32; BLOCK], s: &NoiseSettings) {
+        // Pre-RNNoise adaptive gain normalization (unity net gain):
+        // Quiet distant voices (-44 to -28 dBFS) get lifted up to +12 dB into RNNoise's
+        // training sweet spot and scaled right back down after denoising. Close/loud voices
+        // (peak >= 0.24) stay at 1.0x unchanged, and sudden peaks never clip RNNoise.
+        let block_peak = block.iter().fold(0.0f32, |a, &x| a.max(x.abs()));
+        if block_peak < 1e-4 {
+            // Pure digital silence: relax back to 1.0x without amplifying quantization floor
+            self.norm_gain = 1.0 + (self.norm_gain - 1.0) * 0.96;
+        } else {
+            let safe_cap = (0.85 / block_peak).clamp(1.0, 4.0);
+            let desired = (0.24 / block_peak).clamp(1.0, 4.0);
+            if desired < self.norm_gain {
+                self.norm_gain = (self.norm_gain * 0.60 + desired * 0.40).min(safe_cap);
+            } else {
+                self.norm_gain = (self.norm_gain * 0.90 + desired * 0.10).min(safe_cap);
+            }
+        }
+        let g_prev = self.prev_norm_gain;
+        let g_curr = self.norm_gain;
+        self.prev_norm_gain = g_curr;
+
         // nnnoiseless expects 16-bit sample scale.
+        let scale_in = g_curr * 32768.0;
         for (d, x) in self.scratch_in.iter_mut().zip(block.iter()) {
-            *d = *x * 32768.0;
+            *d = *x * scale_in;
         }
         self.vad = self.state.process_frame(&mut self.scratch_out, &self.scratch_in);
         // Max attenuation cap in dB: mixing `floor * dry + (1 - floor) * wet` guarantees
@@ -234,11 +264,15 @@ impl NoiseSuppressor {
         let end = if target > start { target } else { start + (target - start) * 0.18 };
         self.gate_gain = end;
 
+        let inv_blk = 1.0 / BLOCK as f32;
         for i in 0..BLOCK {
-            let wet = self.scratch_out[i] / 32768.0;
+            let t = i as f32 * inv_blk;
+            // Match RNNoise's 50%-overlap synthesis window when scaling back down to unity gain
+            let g_unscale = g_prev + (g_curr - g_prev) * t;
+            let wet = self.scratch_out[i] / (32768.0 * g_unscale);
             let dry = self.dry_delay[i];
             self.dry_delay[i] = block[i];
-            let g = start + (end - start) * (i as f32 / BLOCK as f32);
+            let g = start + (end - start) * t;
             block[i] = (wet * wet_amt + dry * dry_amt) * g;
         }
     }
@@ -247,8 +281,8 @@ impl NoiseSuppressor {
 // ---------------------------------------------------------------------------
 // Unified 512-pt 50%-overlap STFT processor:
 //   • Spectral Noise-Print Subtraction (ReaFIR-style static noise fingerprint)
-//   • Room De-Reverb (late-reflection energy decay suppressor)
-// Exact COLA sine analysis/synthesis window → 5.33 ms latency when active, 0 ms when off.
+//   • Room De-Reverb (frequency-weighted leaky late-reflection suppressor)
+// Exact COLA sine analysis/synthesis window → 10.67 ms (STFT_N) latency when active, 0 ms when off.
 // ---------------------------------------------------------------------------
 pub const STFT_N: usize = 512;
 pub const STFT_HOP: usize = STFT_N / 2; // 256 samples (5.33 ms @ 48 kHz)
@@ -310,8 +344,10 @@ pub struct SpectralProcessor {
     re: [f32; STFT_N],
     im: [f32; STFT_N],
     profile: [f32; NOISE_PRINT_BINS],
+    profile_gain_db: Option<f32>,
     has_profile: bool,
     gain_smooth: [f32; NOISE_PRINT_BINS],
+    derev_weights: [f32; NOISE_PRINT_BINS],
     rev_delay: [[f32; NOISE_PRINT_BINS]; DEREV_DELAY_HOPS],
     rev_pos: usize,
     rev_late: [f32; NOISE_PRINT_BINS],
@@ -323,6 +359,19 @@ impl Default for SpectralProcessor {
         let win = std::array::from_fn(|n| (std::f32::consts::PI * n as f32 / STFT_N as f32).sin());
         let mut out_q = Vec::with_capacity(STFT_N * 3);
         out_q.resize(STFT_HOP, 0.0);
+        // Frequency-weighted Room De-Reverb table:
+        // Full strength on hollow/boxy room reflections (150 Hz - 3.5 kHz), gently tapered above
+        // 3.5 kHz so crisp consonant diction ('t', 'k', 'f', 's') stays clear at 10+ inches.
+        let derev_weights = std::array::from_fn(|k| {
+            let hz = k as f32 * SAMPLE_RATE / STFT_N as f32;
+            if hz < 150.0 {
+                0.65 + 0.35 * (hz / 150.0)
+            } else if hz <= 3500.0 {
+                1.0
+            } else {
+                1.0 - 0.55 * ((hz - 3500.0) / 4500.0).clamp(0.0, 1.0)
+            }
+        });
         Self {
             win,
             prev_in: [0.0; STFT_HOP],
@@ -332,8 +381,10 @@ impl Default for SpectralProcessor {
             re: [0.0; STFT_N],
             im: [0.0; STFT_N],
             profile: [0.0; NOISE_PRINT_BINS],
+            profile_gain_db: None,
             has_profile: false,
             gain_smooth: [1.0; NOISE_PRINT_BINS],
+            derev_weights,
             rev_delay: [[0.0; NOISE_PRINT_BINS]; DEREV_DELAY_HOPS],
             rev_pos: 0,
             rev_late: [0.0; NOISE_PRINT_BINS],
@@ -343,15 +394,17 @@ impl Default for SpectralProcessor {
 }
 
 impl SpectralProcessor {
-    pub fn set_profile(&mut self, prof: Option<&[f32]>) {
+    pub fn set_profile(&mut self, prof: Option<&[f32]>, profile_gain_db: Option<f32>) {
         if let Some(p) = prof {
             if p.len() == NOISE_PRINT_BINS {
                 self.profile.copy_from_slice(p);
+                self.profile_gain_db = profile_gain_db;
                 self.has_profile = p.iter().any(|&v| v > 1e-7);
                 return;
             }
         }
         self.profile.fill(0.0);
+        self.profile_gain_db = None;
         self.has_profile = false;
     }
 
@@ -375,7 +428,7 @@ impl SpectralProcessor {
         self.was_active = false;
     }
 
-    pub fn process(&mut self, block: &mut [f32; BLOCK], s: &NoiseSettings) {
+    pub fn process(&mut self, block: &mut [f32; BLOCK], s: &NoiseSettings, input_gain_db: f32) {
         let active = self.is_active(s);
         if !active {
             if self.was_active {
@@ -392,12 +445,18 @@ impl SpectralProcessor {
         let np_amt = s.noise_print_amount.clamp(0.0, 1.0);
         let np_alpha = 0.65 + np_amt * 1.9;
         let np_floor = db_to_lin(-(8.0 + np_amt * 28.0));
+        // Scale learned noise-print magnitude to track any post-learning changes to Input Gain
+        let np_gain_lin = self
+            .profile_gain_db
+            .map_or(1.0, |ref_db| db_to_lin(input_gain_db - ref_db));
+        let np_power_scale = np_gain_lin * np_gain_lin * np_alpha;
 
         let use_rev = s.dereverb_enabled && s.dereverb_amount > 0.005;
         let rev_amt = s.dereverb_amount.clamp(0.0, 1.0);
         let hop_ms = STFT_HOP as f32 * 1000.0 / SAMPLE_RATE;
         let rev_decay = (-hop_ms / s.dereverb_decay_ms.clamp(100.0, 800.0)).exp();
-        let rev_scale = 0.25 + rev_amt * 1.15;
+        let rev_inject = (1.0 - rev_decay) * 1.45;
+        let rev_scale = 0.25 + rev_amt * 1.25;
         let rev_floor = db_to_lin(-(rev_amt * 15.0));
 
         while self.in_q.len() >= STFT_HOP {
@@ -417,16 +476,19 @@ impl SpectralProcessor {
                 let p_sig = self.re[k] * self.re[k] + self.im[k] * self.im[k];
                 let mut g = 1.0f32;
                 if use_np {
-                    let p_noise = self.profile[k] * self.profile[k] * np_alpha;
+                    let p_noise = self.profile[k] * self.profile[k] * np_power_scale;
                     let g_np = ((p_sig - p_noise).max(0.0) / (p_sig + 1e-12)).sqrt().clamp(np_floor, 1.0);
                     g *= g_np;
                 }
                 if use_rev {
                     let p_del = self.rev_delay[self.rev_pos][k];
                     self.rev_delay[self.rev_pos][k] = p_sig;
-                    self.rev_late[k] = (self.rev_late[k] * rev_decay).max(p_del * 0.72);
-                    let p_sub = self.rev_late[k] * rev_scale;
-                    let g_rev = ((p_sig - p_sub).max(0.0) / (p_sig + 1e-12)).sqrt().clamp(rev_floor, 1.0);
+                    // Smooth leaky late-reverb estimator avoids trapping single consonant spikes
+                    self.rev_late[k] = self.rev_late[k] * rev_decay + p_del * rev_inject;
+                    let w_rev = self.derev_weights[k];
+                    let p_sub = self.rev_late[k] * rev_scale * w_rev;
+                    let bin_floor = 1.0 - (1.0 - rev_floor) * w_rev;
+                    let g_rev = ((p_sig - p_sub).max(0.0) / (p_sig + 1e-12)).sqrt().clamp(bin_floor, 1.0);
                     g *= g_rev;
                 }
                 *rg = g;
@@ -557,6 +619,8 @@ pub struct Expander {
     gain_db: f32,
     hold_left: usize,
     is_open: bool,
+    sc_hp: Biquad,
+    sc_hpf_active: bool,
     delay: [f32; EXP_MAX_LOOKAHEAD],
     dpos: usize,
     pub reduction_db: f32,
@@ -569,6 +633,8 @@ impl Default for Expander {
             gain_db: 0.0,
             hold_left: 0,
             is_open: false,
+            sc_hp: Biquad::default(),
+            sc_hpf_active: false,
             delay: [0.0; EXP_MAX_LOOKAHEAD],
             dpos: 0,
             reduction_db: 0.0,
@@ -577,9 +643,20 @@ impl Default for Expander {
     }
 }
 impl Expander {
+    pub fn configure(&mut self, s: &ExpanderSettings) {
+        if s.sc_hpf_hz >= 20.0 {
+            self.sc_hp.highpass(s.sc_hpf_hz.clamp(20.0, 250.0), std::f32::consts::FRAC_1_SQRT_2);
+            self.sc_hpf_active = true;
+        } else {
+            self.sc_hpf_active = false;
+            self.sc_hp.reset_state();
+        }
+    }
     pub fn reset_state(&mut self) {
         self.delay.fill(0.0);
         self.dpos = 0;
+        self.sc_hp.reset_state();
+        self.env = 0.0;
         self.hold_left = 0;
         self.is_open = false;
         self.gain_db = 0.0;
@@ -597,8 +674,10 @@ impl Expander {
         let mut max_red = 0f32;
         let mut max_env = 0.0f32;
         for x in block.iter_mut() {
-            // Detect on the UNDELAYED sample so the expander opens before consonants arrive
-            let a = x.abs();
+            // Detect on the UNDELAYED (optionally sidechain-HPF'd) sample so the expander opens
+            // before consonants arrive and never chatters on low-frequency desk/fan rumble.
+            let det = if self.sc_hpf_active { self.sc_hp.process(*x) } else { *x };
+            let a = det.abs();
             let c = if a > self.env { det_att } else { det_rel };
             self.env = a + (self.env - a) * c;
             max_env = max_env.max(self.env);
@@ -742,6 +821,8 @@ impl DeEsser {
 #[derive(Default)]
 pub struct Equalizer {
     bands: [Biquad; EQ_BANDS],
+    clarity_bq: [Biquad; 3],
+    clarity_active: bool,
     solo_bq: Biquad,
     last_solo: Option<u8>,
     was_solo: bool,
@@ -753,6 +834,20 @@ impl Equalizer {
         for (bq, b) in self.bands.iter_mut().zip(s.bands.iter()) {
             configure_eq_band(bq, b);
         }
+        if s.clarity_enabled && s.clarity > 0.005 {
+            let c = s.clarity.clamp(0.0, 1.0);
+            // Broadcast distant-mic clarity voicing (0 ms latency):
+            // 1) Scoop hollow desk/room mud around 320 Hz
+            // 2) Lift consonant articulation & speech intelligibility around 3.2 kHz
+            // 3) Add gentle open air sheen at 10.5 kHz (above harsh 6-8 kHz sibilance)
+            self.clarity_bq[0].peak(320.0, 1.1, -2.5 * c);
+            self.clarity_bq[1].peak(3200.0, 0.9, 3.8 * c);
+            self.clarity_bq[2].high_shelf(10500.0, std::f32::consts::FRAC_1_SQRT_2, 2.0 * c);
+            self.clarity_active = true;
+        } else {
+            self.clarity_bq = [Biquad::default(); 3];
+            self.clarity_active = false;
+        }
         if s.solo != self.last_solo {
             self.solo_bq.reset_state();
             self.last_solo = s.solo;
@@ -763,19 +858,32 @@ impl Equalizer {
             }
         }
     }
-    pub fn reset_solo_state(&mut self) {
+    pub fn reset_state(&mut self) {
+        for bq in &mut self.bands {
+            bq.reset_state();
+        }
+        for bq in &mut self.clarity_bq {
+            bq.reset_state();
+        }
         self.solo_bq.reset_state();
         self.was_solo = false;
         self.dc_x1 = 0.0;
         self.dc_y1 = 0.0;
     }
     pub fn response_db(&self, s: &EqSettings, f: f32) -> f32 {
-        self.bands
+        let mut db: f32 = self
+            .bands
             .iter()
             .zip(s.bands.iter())
             .filter(|(_, b)| b.enabled)
             .map(|(bq, _)| bq.response_db(f))
-            .sum()
+            .sum();
+        if self.clarity_active {
+            for bq in &self.clarity_bq {
+                db += bq.response_db(f);
+            }
+        }
+        db
     }
     pub fn process(&mut self, block: &mut [f32; BLOCK], s: &EqSettings) {
         let solo_now = s.solo.is_some_and(|i| (i as usize) < EQ_BANDS);
@@ -786,6 +894,14 @@ impl Equalizer {
             }
             for x in block.iter_mut() {
                 *x = bq.process(*x);
+            }
+        }
+        // Broadcast Vocal Clarity (de-mud + consonant presence + gentle air)
+        if !solo_now && self.clarity_active {
+            for x in block.iter_mut() {
+                let mut y = self.clarity_bq[0].process(*x);
+                y = self.clarity_bq[1].process(y);
+                *x = self.clarity_bq[2].process(y);
             }
         }
         // Subtle broadcast Vocal Warmth / tube-tape even+odd harmonic saturation (unity small-signal gain)
@@ -902,6 +1018,10 @@ pub struct Compressor {
     sc_hp: Biquad,
     sc_hpf_active: bool,
     leveler_gain_db: f32,
+    lev_rms_sq: f32,
+    lev_speech_frames: u8,
+    lev_hold_frames: u8,
+    lev_floor_db: f32,
     pub leveler_db: f32,
     pub reduction_db: f32,
     pub input_db: f32,
@@ -914,6 +1034,10 @@ impl Default for Compressor {
             sc_hp: Biquad::default(),
             sc_hpf_active: false,
             leveler_gain_db: 0.0,
+            lev_rms_sq: 0.0,
+            lev_speech_frames: 0,
+            lev_hold_frames: 0,
+            lev_floor_db: -60.0,
             leveler_db: 0.0,
             reduction_db: 0.0,
             input_db: -90.0,
@@ -932,40 +1056,90 @@ impl Compressor {
     }
     pub fn reset_state(&mut self) {
         self.sc_hp.reset_state();
+        self.env = 0.0;
+        self.gain_db = 0.0;
         self.leveler_gain_db = 0.0;
+        self.lev_rms_sq = 0.0;
+        self.lev_speech_frames = 0;
+        self.lev_hold_frames = 0;
+        self.lev_floor_db = -60.0;
         self.leveler_db = 0.0;
+        self.reduction_db = 0.0;
     }
     pub fn process(&mut self, block: &mut [f32; BLOCK], s: &CompressorSettings, vad_opt: Option<f32>, muted: bool) {
-        // Stage 1: VAD-Gated Auto-Leveler (Vocal Rider) — gently rides gain during speech ONLY
+        // Stage 1: VAD-Gated Auto-Leveler (Vocal Rider) — smoothly rides gain during speech ONLY,
+        // tuned to lift quiet 10-inch distant voices without boosting room noise or clicks.
         let prev_lev = self.leveler_gain_db;
         if s.leveler_enabled {
-            let rms = (block.iter().map(|x| x * x).sum::<f32>() / BLOCK as f32).sqrt();
-            let rms_db = lin_to_db(rms);
-            let is_speech = !muted
-                && match vad_opt {
-                    Some(v) => v >= 0.55 && rms_db > -48.0,
-                    None => rms_db > -42.0,
-                };
-            if is_speech {
+            let block_ms = block.iter().map(|x| x * x).sum::<f32>() / BLOCK as f32;
+            let rms_db = lin_to_db(block_ms.sqrt());
+
+            let (direct_speech, hold_ok) = if muted {
+                (false, false)
+            } else {
+                match vad_opt {
+                    Some(v) => (v >= 0.32 && rms_db > -60.0, v >= 0.18 && rms_db > -60.0),
+                    None => {
+                        // Track slow room-noise floor when RNNoise is disabled so steady room hum
+                        // is never boosted even with a lower distant-voice threshold.
+                        if rms_db < self.lev_floor_db {
+                            self.lev_floor_db = self.lev_floor_db * 0.90 + rms_db * 0.10;
+                        } else if rms_db < self.lev_floor_db + 7.5 {
+                            self.lev_floor_db = self.lev_floor_db * 0.992 + rms_db * 0.008;
+                        }
+                        self.lev_floor_db = self.lev_floor_db.clamp(-80.0, -35.0);
+                        let active = rms_db > -52.0 && rms_db > self.lev_floor_db + 7.5;
+                        (active, rms_db > -54.0 && rms_db > self.lev_floor_db + 4.5)
+                    }
+                }
+            };
+
+            if direct_speech {
+                self.lev_speech_frames = self.lev_speech_frames.saturating_add(1);
+                self.lev_hold_frames = 15; // 150 ms hold across brief syllable dips
+            } else if self.lev_hold_frames > 0 && hold_ok {
+                self.lev_hold_frames -= 1;
+            } else {
+                self.lev_hold_frames = 0;
+                self.lev_speech_frames = 0;
+            }
+
+            if direct_speech || (self.lev_hold_frames > 0 && hold_ok) {
+                if self.lev_rms_sq <= 1e-10 {
+                    self.lev_rms_sq = block_ms;
+                } else {
+                    self.lev_rms_sq = self.lev_rms_sq * 0.84 + block_ms * 0.16;
+                }
+                let smooth_rms_db = lin_to_db(self.lev_rms_sq.sqrt());
                 // Predict post-compressor output level using the exact transfer curve so the
                 // vocal rider converges accurately onto `leveler_target_lufs` regardless of ratio/makeup.
-                let est_lufs = compressor_transfer_db(rms_db + self.leveler_gain_db, s);
+                let est_lufs = compressor_transfer_db(smooth_rms_db + self.leveler_gain_db, s);
                 let err = s.leveler_target_lufs - est_lufs;
-                if err.abs() > 1.0 {
+                if err < -1.0 {
+                    // Immediate smooth downward cut on loud speech/shouts
                     let speed = s.leveler_speed.clamp(0.1, 1.0);
-                    // Pull loud shouts down slightly faster than boosting quiet speech
-                    let max_step = if err < 0.0 { 0.08 + speed * 0.24 } else { 0.03 + speed * 0.14 };
-                    self.leveler_gain_db += err.clamp(-max_step, max_step);
+                    let max_step = 0.08 + speed * 0.24;
+                    self.leveler_gain_db += err.max(-max_step);
+                } else if err > 1.0 && self.lev_speech_frames >= 2 {
+                    // Require >=20 ms confirmed speech before boosting so 10 ms clicks never nudge gain up
+                    let speed = s.leveler_speed.clamp(0.1, 1.0);
+                    let max_step = 0.04 + speed * 0.18;
+                    self.leveler_gain_db += err.min(max_step);
                 }
             }
             self.leveler_gain_db = self
                 .leveler_gain_db
                 .clamp(-s.leveler_max_cut_db.abs(), s.leveler_max_boost_db.abs());
-        } else if self.leveler_gain_db.abs() > 0.01 {
-            // Smoothly return to 0 dB when toggled off
-            self.leveler_gain_db *= 0.85;
-            if self.leveler_gain_db.abs() < 0.02 {
-                self.leveler_gain_db = 0.0;
+        } else {
+            self.lev_speech_frames = 0;
+            self.lev_hold_frames = 0;
+            self.lev_rms_sq = 0.0;
+            if self.leveler_gain_db.abs() > 0.01 {
+                // Smoothly return to 0 dB when toggled off
+                self.leveler_gain_db *= 0.85;
+                if self.leveler_gain_db.abs() < 0.02 {
+                    self.leveler_gain_db = 0.0;
+                }
             }
         }
         self.leveler_db = self.leveler_gain_db;
@@ -995,8 +1169,10 @@ impl Compressor {
             self.env = a + (self.env - a) * ec;
             max_env = max_env.max(self.env);
 
-            let target = if a > knee_low_lin {
-                let xd = lin_to_db(a);
+            // Compute gain reduction from the smoothed envelope `self.env` (not raw zero-crossing
+            // samples `a`) so vocals stay clean without waveform ripple distortion.
+            let target = if self.env > knee_low_lin {
+                let xd = lin_to_db(self.env);
                 let yd_no_makeup = compressor_transfer_db(xd, s) - makeup;
                 yd_no_makeup - xd
             } else {
@@ -1151,8 +1327,8 @@ impl Chain {
         c
     }
 
-    pub fn set_noise_profile(&mut self, prof: Option<&[f32]>) {
-        self.spectral.set_profile(prof);
+    pub fn set_noise_profile(&mut self, prof: Option<&[f32]>, profile_gain_db: Option<f32>) {
+        self.spectral.set_profile(prof, profile_gain_db);
     }
 
     pub fn update(&mut self, s: ChainSettings) {
@@ -1161,6 +1337,7 @@ impl Chain {
         }
         self.settings = s;
         self.hp.configure(&s.highpass);
+        self.exp.configure(&s.expander);
         self.de.configure(&s.deesser);
         self.eq.configure(&s.eq);
         self.comp.configure(&s.compressor);
@@ -1171,7 +1348,7 @@ impl Chain {
             ModuleKind::NoiseSuppression => {
                 // Run static Spectral Noise-Print & De-Reverb before RNNoise so neural suppression
                 // receives a cleaner signal with fewer warbly artifacts.
-                self.spectral.process(block, &s.noise);
+                self.spectral.process(block, &s.noise, s.input_gain_db);
                 self.ns.process(block, &s.noise);
                 m.vad = self.ns.vad;
             }
@@ -1223,7 +1400,7 @@ impl Chain {
             self.hp.reset_state();
             self.exp.reset_state();
             self.de.reset_state();
-            self.eq.reset_solo_state();
+            self.eq.reset_state();
             self.comp.reset_state();
             self.lim.reset_state();
         }
@@ -1245,10 +1422,10 @@ impl Chain {
                         }
                         ModuleKind::HighPass => self.hp.reset_state(),
                         ModuleKind::Expander => self.exp.reset_state(),
-                        ModuleKind::Eq => self.eq.reset_solo_state(),
+                        ModuleKind::DeEsser => self.de.reset_state(),
+                        ModuleKind::Eq => self.eq.reset_state(),
                         ModuleKind::Compressor => self.comp.reset_state(),
                         ModuleKind::Limiter => self.lim.reset_state(),
-                        _ => {}
                     }
                     let before = *block;
                     self.run_module(kind, block, &s, &mut m);
@@ -1552,8 +1729,9 @@ mod tests {
 
     #[test]
     fn expander_hold_keeps_gate_open() {
-        let s = ExpanderSettings { enabled: true, threshold_db: -30.0, hysteresis_db: 0.0, ratio: 4.0, attack_ms: 1.0, release_ms: 5.0, range_db: 24.0, hold_ms: 200.0, lookahead_ms: 0.0 };
+        let s = ExpanderSettings { enabled: true, threshold_db: -30.0, hysteresis_db: 0.0, ratio: 4.0, attack_ms: 1.0, release_ms: 5.0, range_db: 24.0, hold_ms: 200.0, lookahead_ms: 0.0, sc_hpf_hz: 0.0 };
         let mut exp = Expander::default();
+        exp.configure(&s);
         let mut b = [0f32; BLOCK];
         for _ in 0..10 {
             b.fill(db_to_lin(-10.0));
@@ -1655,7 +1833,7 @@ mod tests {
             .collect();
         let prof = learn_noise_profile(&noise_clip);
         let mut sp = SpectralProcessor::default();
-        sp.set_profile(Some(&prof));
+        sp.set_profile(Some(&prof), Some(0.0));
         let s = NoiseSettings { noise_print_enabled: true, noise_print_amount: 0.9, ..Default::default() };
         let mut b = [0.0f32; BLOCK];
         let mut out_rms = 0.0f32;
@@ -1663,7 +1841,7 @@ mod tests {
             for (i, x) in b.iter_mut().enumerate() {
                 *x = (std::f32::consts::TAU * 1500.0 * (f * BLOCK + i) as f32 / SAMPLE_RATE).sin() * 0.2;
             }
-            sp.process(&mut b, &s);
+            sp.process(&mut b, &s, 0.0);
             out_rms = (b.iter().map(|x| x * x).sum::<f32>() / BLOCK as f32).sqrt();
         }
         let in_rms = 0.2 / std::f32::consts::SQRT_2;
@@ -1680,14 +1858,14 @@ mod tests {
             for (i, x) in b.iter_mut().enumerate() {
                 *x = (std::f32::consts::TAU * 800.0 * (f * BLOCK + i) as f32 / SAMPLE_RATE).sin() * 0.6;
             }
-            sp.process(&mut b, &s);
+            sp.process(&mut b, &s, 0.0);
         }
         let mut tail_rms = 0.0f32;
         for f in 3..11 {
             for (i, x) in b.iter_mut().enumerate() {
                 *x = (std::f32::consts::TAU * 800.0 * (f * BLOCK + i) as f32 / SAMPLE_RATE).sin() * 0.12;
             }
-            sp.process(&mut b, &s);
+            sp.process(&mut b, &s, 0.0);
             tail_rms = (b.iter().map(|x| x * x).sum::<f32>() / BLOCK as f32).sqrt();
         }
         let raw_tail_rms = 0.12 / std::f32::consts::SQRT_2;
@@ -1736,7 +1914,7 @@ mod tests {
     fn spectral_processor_latency_is_stft_n() {
         let mut sp = SpectralProcessor::default();
         // Tiny non-zero profile keeps spectral path active with unity gain on impulse
-        sp.set_profile(Some(&vec![1e-6f32; NOISE_PRINT_BINS]));
+        sp.set_profile(Some(&vec![1e-6f32; NOISE_PRINT_BINS]), Some(0.0));
         let s = NoiseSettings {
             enabled: true,
             noise_print_enabled: true,
@@ -1750,7 +1928,7 @@ mod tests {
             if blk_idx == 1 {
                 b[0] = 0.8; // impulse at sample index BLOCK = 480
             }
-            sp.process(&mut b, &s);
+            sp.process(&mut b, &s, 0.0);
             out.extend_from_slice(&b);
         }
         let peak_idx = out
@@ -1774,8 +1952,10 @@ mod tests {
             range_db: 24.0,
             hold_ms: 0.0,
             lookahead_ms: 3.0,
+            sc_hpf_hz: 0.0,
         };
         let mut exp = Expander::default();
+        exp.configure(&s);
         let mut b = [0f32; BLOCK];
         // While closed, noise at -33 dB (between -36 close and -30 open) MUST remain attenuated!
         for _ in 0..20 {
@@ -1940,13 +2120,245 @@ mod tests {
     #[test]
     fn expander_attenuates_quiet_signal() {
         let mut exp = Expander::default();
-        let s = ExpanderSettings { enabled: true, threshold_db: -30.0, hysteresis_db: 0.0, ratio: 4.0, attack_ms: 1.0, release_ms: 20.0, range_db: 24.0, hold_ms: 0.0, lookahead_ms: 0.0 };
+        let s = ExpanderSettings { enabled: true, threshold_db: -30.0, hysteresis_db: 0.0, ratio: 4.0, attack_ms: 1.0, release_ms: 20.0, range_db: 24.0, hold_ms: 0.0, lookahead_ms: 0.0, sc_hpf_hz: 0.0 };
+        exp.configure(&s);
         let mut b = [0f32; BLOCK];
         for _ in 0..30 {
             b.fill(db_to_lin(-50.0));
             exp.process(&mut b, &s);
         }
         assert!(exp.reduction_db < -10.0, "expected expander reduction, got {}", exp.reduction_db);
+    }
+
+    #[test]
+    fn compressor_uses_smoothed_envelope_without_zero_crossing_ripple() {
+        let mut comp = Compressor::default();
+        let s = CompressorSettings {
+            enabled: true,
+            threshold_db: -24.0,
+            ratio: 4.0,
+            attack_ms: 2.0,
+            release_ms: 80.0,
+            knee_db: 0.0,
+            makeup_db: 0.0,
+            sc_hpf_hz: 0.0,
+            leveler_enabled: false,
+            ..Default::default()
+        };
+        comp.configure(&s);
+        let amp = db_to_lin(-10.0);
+        let mut b = [0.0f32; BLOCK];
+        for f in 0..25 {
+            for (i, x) in b.iter_mut().enumerate() {
+                *x = (std::f32::consts::TAU * 250.0 * (f * BLOCK + i) as f32 / SAMPLE_RATE).sin() * amp;
+            }
+            comp.process(&mut b, &s, None, false);
+        }
+        // Envelope of a -10 dBFS peak sine settles near -12 dB -> (ratio 4:1 above -24 dB) => ~ -9 dB GR
+        let expected_gr = compressor_transfer_db(comp.input_db, &s) - comp.input_db;
+        assert!(
+            (comp.reduction_db - expected_gr).abs() < 1.5,
+            "reduction_db={} diverged from smoothed transfer curve expected_gr={}",
+            comp.reduction_db,
+            expected_gr
+        );
+    }
+
+    #[test]
+    fn deesser_resets_state_when_reenabled() {
+        let mut s = ChainSettings {
+            noise: NoiseSettings { enabled: false, ..Default::default() },
+            highpass: HighPassSettings { enabled: false, ..Default::default() },
+            expander: ExpanderSettings { enabled: false, ..Default::default() },
+            deesser: DeEsserSettings {
+                enabled: true,
+                freq: 6500.0,
+                threshold_db: -35.0,
+                max_reduction_db: 12.0,
+                smart_detect: false,
+                audition: false,
+            },
+            eq: EqSettings { enabled: false, ..Default::default() },
+            compressor: CompressorSettings { enabled: false, ..Default::default() },
+            limiter: LimiterSettings { enabled: false, ..Default::default() },
+            ..Default::default()
+        };
+        let mut chain = Chain::new(s);
+        let mut b = [0.0f32; BLOCK];
+        // Drive strong sibilance so DeEsser accumulates deep gain reduction
+        let mut m = ChainMeters::default();
+        for f in 0..10 {
+            for (i, x) in b.iter_mut().enumerate() {
+                *x = (std::f32::consts::TAU * 6500.0 * (f * BLOCK + i) as f32 / SAMPLE_RATE).sin() * 0.5;
+            }
+            m = chain.process(&mut b);
+        }
+        assert!(m.deesser_db < -6.0, "expected strong deesser GR before disable, got {}", m.deesser_db);
+
+        // Disable DeEsser for 2 blocks, then re-enable on silence: stale GR must be completely cleared
+        s.deesser.enabled = false;
+        chain.update(s);
+        for _ in 0..2 {
+            b.fill(0.0);
+            chain.process(&mut b);
+        }
+        s.deesser.enabled = true;
+        chain.update(s);
+        b.fill(0.0);
+        let m_after = chain.process(&mut b);
+        assert!(
+            m_after.deesser_db > -0.2,
+            "stale deesser gain reduction leaked on re-enable: {}",
+            m_after.deesser_db
+        );
+    }
+
+    #[test]
+    fn noise_print_tracks_input_gain_changes() {
+        // Learn a steady 1500 Hz noise tone at raw amplitude 0.05 (0 dB ref)
+        let noise_clip: Vec<f32> = (0..24_000)
+            .map(|i| (std::f32::consts::TAU * 1500.0 * i as f32 / SAMPLE_RATE).sin() * 0.05)
+            .collect();
+        let prof = learn_noise_profile(&noise_clip);
+        let mut sp = SpectralProcessor::default();
+        sp.set_profile(Some(&prof), Some(0.0));
+        let s = NoiseSettings { noise_print_enabled: true, noise_print_amount: 0.9, ..Default::default() };
+
+        // Simulate user raising Input Gain by +12 dB (amplitude 4x higher = 0.20)
+        let boosted_amp = 0.05 * db_to_lin(12.0);
+        let mut b = [0.0f32; BLOCK];
+        let mut out_rms = 0.0f32;
+        for f in 0..16 {
+            for (i, x) in b.iter_mut().enumerate() {
+                *x = (std::f32::consts::TAU * 1500.0 * (f * BLOCK + i) as f32 / SAMPLE_RATE).sin() * boosted_amp;
+            }
+            sp.process(&mut b, &s, 12.0);
+            out_rms = (b.iter().map(|x| x * x).sum::<f32>() / BLOCK as f32).sqrt();
+        }
+        let in_rms = boosted_amp / std::f32::consts::SQRT_2;
+        assert!(
+            out_rms < in_rms * 0.25,
+            "noise-print should track +12 dB input gain boost: out_rms={out_rms} vs in_rms={in_rms}"
+        );
+    }
+
+    #[test]
+    fn noise_suppressor_pre_norm_lifts_distant_input_at_unity_gain() {
+        let mut ns = NoiseSuppressor::new();
+        let s = NoiseSettings { enabled: true, strength: 1.0, max_reduction_db: 60.0, vad_gate: false, ..Default::default() };
+        let amp = db_to_lin(-34.0); // ~10-inch distant speech amplitude
+        let mut b = [0.0f32; BLOCK];
+        let mut last_peak = 0.0f32;
+        for f in 0..35 {
+            for (i, x) in b.iter_mut().enumerate() {
+                let t = (f * BLOCK + i) as f32 / SAMPLE_RATE;
+                // Harmonic vowel-like voice spectrum
+                *x = (0.55 * (std::f32::consts::TAU * 180.0 * t).sin()
+                    + 0.30 * (std::f32::consts::TAU * 360.0 * t).sin()
+                    + 0.15 * (std::f32::consts::TAU * 720.0 * t).sin())
+                    * amp;
+            }
+            ns.process(&mut b, &s);
+            assert!(b.iter().all(|v| v.is_finite()));
+            last_peak = b.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+        }
+        assert!(ns.norm_gain > 2.0, "expected pre-RNNoise gain lift for distant -34 dBFS voice, got {}", ns.norm_gain);
+        // Output must stay near unity gain (never inflated by norm_gain!)
+        assert!(last_peak <= amp * 1.4, "pre-norm output exceeded unity gain: last_peak={last_peak} vs amp={amp}");
+    }
+
+    #[test]
+    fn dereverb_weights_preserve_high_frequency_consonants() {
+        let sp = SpectralProcessor::default();
+        let bin_for = |hz: f32| ((hz * STFT_N as f32 / SAMPLE_RATE).round() as usize).min(NOISE_PRINT_BINS - 1);
+        let mid_w = sp.derev_weights[bin_for(800.0)];
+        let high_w = sp.derev_weights[bin_for(8000.0)];
+        assert!((mid_w - 1.0).abs() < 1e-4, "boxy mid room weight should be 1.0, got {mid_w}");
+        assert!(high_w < 0.55, "8 kHz consonant weight should taper below 0.55, got {high_w}");
+    }
+
+    #[test]
+    fn expander_sidechain_hpf_rejects_low_rumble() {
+        let s = ExpanderSettings {
+            enabled: true,
+            threshold_db: -30.0,
+            hysteresis_db: 4.0,
+            ratio: 4.0,
+            attack_ms: 1.0,
+            release_ms: 10.0,
+            range_db: 24.0,
+            hold_ms: 0.0,
+            lookahead_ms: 0.0,
+            sc_hpf_hz: 120.0,
+        };
+        let mut exp = Expander::default();
+        exp.configure(&s);
+        let amp = db_to_lin(-20.0);
+        let mut b = [0.0f32; BLOCK];
+        // 45 Hz desk/fan rumble at -20 dBFS must NOT falsely open the expander
+        for f in 0..25 {
+            for (i, x) in b.iter_mut().enumerate() {
+                *x = (std::f32::consts::TAU * 45.0 * (f * BLOCK + i) as f32 / SAMPLE_RATE).sin() * amp;
+            }
+            exp.process(&mut b, &s);
+        }
+        assert!(exp.reduction_db < -6.0, "45 Hz rumble should stay attenuated, got {}", exp.reduction_db);
+
+        // 400 Hz speech tone at the exact same -20 dBFS level MUST open the expander cleanly
+        for f in 25..45 {
+            for (i, x) in b.iter_mut().enumerate() {
+                *x = (std::f32::consts::TAU * 400.0 * (f * BLOCK + i) as f32 / SAMPLE_RATE).sin() * amp;
+            }
+            exp.process(&mut b, &s);
+        }
+        assert!(exp.reduction_db > -0.5, "400 Hz voice should open expander cleanly, got {}", exp.reduction_db);
+    }
+
+    #[test]
+    fn vocal_clarity_cuts_room_mud_and_lifts_presence() {
+        let mut eq = Equalizer::default();
+        let mut s = EqSettings::default();
+        for b in &mut s.bands {
+            b.gain_db = 0.0;
+        }
+        s.clarity_enabled = true;
+        s.clarity = 0.8;
+        eq.configure(&s);
+        assert!(eq.response_db(&s, 320.0) < -1.5, "expected 320 Hz de-mud cut, got {}", eq.response_db(&s, 320.0));
+        assert!(eq.response_db(&s, 3200.0) > 2.5, "expected 3.2 kHz presence lift, got {}", eq.response_db(&s, 3200.0));
+        assert!(eq.response_db(&s, 10500.0) > 0.8, "expected 10.5 kHz air sheen, got {}", eq.response_db(&s, 10500.0));
+    }
+
+    #[test]
+    fn auto_leveler_boosts_10_inch_distant_speech_and_ignores_single_click() {
+        let mut comp = Compressor::default();
+        let s = CompressorSettings {
+            enabled: true,
+            threshold_db: 0.0,
+            makeup_db: 0.0,
+            leveler_enabled: true,
+            leveler_target_lufs: -16.0,
+            leveler_max_boost_db: 20.0,
+            leveler_max_cut_db: 12.0,
+            leveler_speed: 0.8,
+            ..Default::default()
+        };
+        comp.configure(&s);
+        // Single 10 ms click frame with high VAD must NOT trigger upward boost
+        let mut b = [db_to_lin(-46.0); BLOCK];
+        comp.process(&mut b, &s, Some(0.85), false);
+        assert!(comp.leveler_db.abs() < 0.01, "single 10ms click should not boost leveler, got {}", comp.leveler_db);
+
+        // Sustained quiet 10-inch speech (-46 dBFS, moderate VAD = 0.40) must smoothly boost up
+        for _ in 0..120 {
+            b.fill(db_to_lin(-46.0));
+            comp.process(&mut b, &s, Some(0.40), false);
+        }
+        assert!(
+            comp.leveler_db > 12.0,
+            "expected >12 dB boost on 10-inch distant speech (-46 dB, VAD 0.40), got {}",
+            comp.leveler_db
+        );
     }
 
     #[test]

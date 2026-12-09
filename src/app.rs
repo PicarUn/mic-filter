@@ -723,7 +723,7 @@ impl MicFilterApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
     }
 
-    fn apply_update_and_restart(&mut self, staged_path: &std::path::Path) {
+    fn apply_update_and_restart(&mut self, ctx: &egui::Context, staged_path: &std::path::Path) {
         self.stop();
         self.save_config();
         self.sys.shutdown();
@@ -732,6 +732,25 @@ impl MicFilterApp {
             Ok(()) => std::process::exit(0),
             Err(e) => {
                 let _ = sys_win::acquire_single_instance();
+                // Restore system tray & global hotkeys if the swap failed so the app stays fully usable
+                let tray_init = TrayState {
+                    running: false,
+                    muted: self.config.chain.muted,
+                    bypass: self.config.chain.bypass,
+                    monitor: self.config.monitor_enabled,
+                    visible: self.visible,
+                    mute_hotkey: self.config.mute_hotkey,
+                    mute_mode: self.config.mute_mode,
+                    ptt_release_ms: self.config.ptt_release_ms.round().clamp(0.0, 2000.0) as u32,
+                    bypass_hotkey: self.config.bypass_hotkey,
+                    preset_next_hotkey: self.config.preset_next_hotkey,
+                    preset_prev_hotkey: self.config.preset_prev_hotkey,
+                    hotkeys_paused: self.recording_hotkey.is_some(),
+                    active_preset: self.preset_sel.clone(),
+                    presets: self.all_presets_cache.clone(),
+                };
+                self.sys = SystemBridge::new(ctx.clone(), tray_init);
+                self.last_tray_sig = None;
                 self.error = Some(format!("Update failed (original binary kept safely): {e}"));
             }
         }
@@ -1220,6 +1239,8 @@ impl MicFilterApp {
         self.shared.stop_loop();
         self.shared.cancel_noise_print_learn();
         self.shared.leveler_db.store(0.0);
+        self.shared.lufs_momentary.store(-70.0);
+        self.shared.lufs_short_term.store(-70.0);
         self.engine = None;
         self.status = "Ready — click Start to activate microphone filtering".into();
         self.pre_spec.reset();
@@ -1301,20 +1322,28 @@ impl MicFilterApp {
                     } else {
                         samples.sort_by(|a, b| a.total_cmp(b));
                         let voice_db = samples[(samples.len() * 75 / 100).min(samples.len() - 1)];
-                        let rec_gain = (-19.0 - voice_db).clamp(-12.0, 18.0);
+                        let rec_gain = (-19.0 - voice_db).clamp(-12.0, 22.0);
                         let rec_gain = (rec_gain * 2.0).round() / 2.0;
                         let adj_noise = (*noise_db + rec_gain).clamp(-80.0, -25.0);
                         let adj_voice = (voice_db + rec_gain).clamp(-40.0, -6.0);
-                        // Leave generous 18 dB headroom below calibrated speech (capped <= -40 dB)
-                        // so leaning back a few inches from the mic never drops into the Expander gate.
-                        let exp_thresh = ((adj_noise + 5.0).min(adj_voice - 18.0)).clamp(-70.0, -40.0).round();
+                        // Leave generous headroom below calibrated speech so speaking 10 inches away
+                        // never drops into the Expander gate (even more forgiving when RNNoise is active).
+                        let (headroom, max_exp) = if self.config.chain.noise.enabled {
+                            (22.0, -46.0)
+                        } else {
+                            (18.0, -40.0)
+                        };
+                        let exp_thresh = ((adj_noise + 5.0).min(adj_voice - headroom)).clamp(-70.0, max_exp).round();
                         let comp_thresh = (adj_voice - 4.0).clamp(-36.0, -12.0).round();
 
                         let prev = *prev_chain;
-                        let summary = format!(
+                        let mut summary = format!(
                             "Calibrated (Noise {:.0} dB · Voice {:.0} dB) → Input {:+.1} dB, Expander {:.0} dB, Compressor {:.0} dB",
                             *noise_db, voice_db, rec_gain, exp_thresh, comp_thresh
                         );
+                        if voice_db < -34.0 {
+                            summary.push_str("  ·  Far mic detected: try Desk / Relaxed Distance preset for extra clarity");
+                        }
                         self.config.chain.input_gain_db = rec_gain;
                         self.config.chain.expander.threshold_db = exp_thresh;
                         self.config.chain.compressor.threshold_db = comp_thresh;
@@ -1408,6 +1437,7 @@ impl MicFilterApp {
             match res {
                 Ok(prof) => {
                     self.config.noise_profile = Some(prof);
+                    self.config.noise_profile_gain_db = Some(0.0);
                     self.config.chain.noise.noise_print_enabled = true;
                     self.config.chain.noise.enabled = true;
                     self.show_notice("Learned 2s room noise fingerprint — Spectral Noise-Print enabled!");
@@ -2294,7 +2324,7 @@ impl MicFilterApp {
             self.update_banner_dismissed_ver = Some(ver);
         }
         if let Some(path) = do_restart {
-            self.apply_update_and_restart(&path);
+            self.apply_update_and_restart(ui.ctx(), &path);
         }
     }
 
@@ -2702,10 +2732,15 @@ impl MicFilterApp {
             ModuleKind::Eq => {
                 if let Some(b) = c.eq.solo {
                     Some(format!("S{}", b + 1))
-                } else if c.eq.warmth_enabled && c.eq.warmth > 0.01 {
-                    Some("Warm".into())
                 } else {
-                    None
+                    let clr = c.eq.clarity_enabled && c.eq.clarity > 0.01;
+                    let wrm = c.eq.warmth_enabled && c.eq.warmth > 0.01;
+                    match (clr, wrm) {
+                        (true, true) => Some("Clr+W".into()),
+                        (true, false) => Some("Clear".into()),
+                        (false, true) => Some("Warm".into()),
+                        (false, false) => None,
+                    }
                 }
             }
             ModuleKind::Compressor => {
@@ -3091,7 +3126,7 @@ impl MicFilterApp {
                     self.stop();
                     let fresh = AppConfig { setup_done: true, ..Default::default() };
                     self.config = fresh;
-                    self.shared.publish_noise_profile(None);
+                    self.shared.publish_noise_profile(None, None);
                     self.set_ui_zoom(ui.ctx(), self.config.ui_zoom);
                     self.vol_worker.reset_blocks();
                     self.vol_worker.sync(
@@ -3145,7 +3180,10 @@ impl MicFilterApp {
                             self.push_undo_checkpoint();
                             loaded.setup_done = true;
                             self.config = loaded;
-                            self.shared.publish_noise_profile(self.config.noise_profile.clone());
+                            self.shared.publish_noise_profile(
+                                self.config.noise_profile.clone(),
+                                self.config.noise_profile_gain_db,
+                            );
                             self.set_ui_zoom(ui.ctx(), self.config.ui_zoom);
                             self.vol_worker.reset_blocks();
                             self.vol_worker.sync(
@@ -3416,7 +3454,7 @@ impl MicFilterApp {
             self.show_notice("Skipped this release for startup prompts.");
         }
         if let Some(path) = do_restart {
-            self.apply_update_and_restart(&path);
+            self.apply_update_and_restart(ui.ctx(), &path);
         }
     }
 
@@ -3488,7 +3526,7 @@ impl MicFilterApp {
         }
         if let Some(path) = do_restart {
             self.show_release_notes = None;
-            self.apply_update_and_restart(&path);
+            self.apply_update_and_restart(ctx, &path);
         }
     }
 
@@ -3801,6 +3839,7 @@ impl MicFilterApp {
                                         slider_def(ui, "Ratio", &mut c.expander.ratio, 1.0..=10.0, " : 1", false, defs.expander.ratio, "How aggressively quiet sounds are turned down (2:1 is natural, 4:1+ acts like a gate).");
                                         slider_def(ui, "Max range", &mut c.expander.range_db, 0.0..=80.0, " dB", false, defs.expander.range_db, "Maximum volume cut applied during silence.");
                                         slider_def(ui, "Look-ahead", &mut c.expander.lookahead_ms, 0.0..=10.0, " ms", false, defs.expander.lookahead_ms, "Pre-opens the gate before consonants arrive so the first syllable of words is never clipped (3 ms recommended).");
+                                        slider_def(ui, "Sidechain HPF", &mut c.expander.sc_hpf_hz, 0.0..=250.0, " Hz", false, defs.expander.sc_hpf_hz, "Ignores low desk rumble/fan thrum below this cutoff in the gate detector so you can use lower thresholds for distant 10-inch speech (< 20 Hz = Off).");
                                         slider_def(ui, "Attack", &mut c.expander.attack_ms, 0.1..=50.0, " ms", true, defs.expander.attack_ms, "How quickly the mic opens when you start speaking.");
                                         slider_def(ui, "Hold", &mut c.expander.hold_ms, 0.0..=500.0, " ms", false, defs.expander.hold_ms, "Keeps the mic open briefly during short pauses between words so the gate doesn't flutter.");
                                         slider_def(ui, "Release", &mut c.expander.release_ms, 10.0..=2000.0, " ms", true, defs.expander.release_ms, "How smoothly the mic fades down after you stop speaking.");
@@ -3891,6 +3930,23 @@ impl MicFilterApp {
                             ui.separator();
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
+                                ui.checkbox(&mut c.eq.clarity_enabled, RichText::new("Vocal Clarity (De-Mud & Presence)").color(th.heading).strong())
+                                    .on_hover_text("Clears hollow room mud (~320 Hz) and lifts crisp consonant articulation (~3.2 kHz + gentle air) so speech stays clear even 10 inches away from the mic.");
+                                if c.eq.clarity_enabled {
+                                    let mut pct = c.eq.clarity * 100.0;
+                                    let r = ui
+                                        .add(egui::Slider::new(&mut pct, 0.0..=100.0).suffix(" %").max_decimals(0))
+                                        .on_hover_text("Amount of distant-voice clarity enhancement (30–55% sounds crisp and natural; shown on the EQ curve above). Double-click to reset.");
+                                    if r.changed() {
+                                        c.eq.clarity = (pct / 100.0).clamp(0.0, 1.0);
+                                    }
+                                    if r.double_clicked() {
+                                        c.eq.clarity = defs.eq.clarity;
+                                    }
+                                }
+                            });
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
                                 ui.checkbox(&mut c.eq.warmth_enabled, RichText::new("Vocal Warmth (Tape / Tube Saturation)").color(th.heading).strong())
                                     .on_hover_text("Adds subtle even-harmonic broadcast richness without changing baseline loudness.");
                                 if c.eq.warmth_enabled {
@@ -3919,12 +3975,13 @@ impl MicFilterApp {
                                 ui.add_space(4.0);
                                 params(ui, "lev", |ui| {
                                     slider_def(ui, "Target loudness", &mut c.compressor.leveler_target_lufs, -24.0..=-10.0, " LUFS", false, defs.compressor.leveler_target_lufs, "Desired speaking loudness (-18 to -14 LUFS is ideal for Discord / streams).");
-                                    slider_def(ui, "Max boost", &mut c.compressor.leveler_max_boost_db, 0.0..=18.0, " dB", false, defs.compressor.leveler_max_boost_db, "Maximum gain boost when you lean back or speak softly.");
+                                    slider_def(ui, "Max boost", &mut c.compressor.leveler_max_boost_db, 0.0..=24.0, " dB", false, defs.compressor.leveler_max_boost_db, "Maximum gain boost when you lean back (up to 10+ inches) or speak softly.");
                                     slider_def(ui, "Max cut", &mut c.compressor.leveler_max_cut_db, 0.0..=18.0, " dB", false, defs.compressor.leveler_max_cut_db, "Maximum gain reduction when you lean close or speak loudly.");
                                     pct_slider_def(ui, "Ride speed", &mut c.compressor.leveler_speed, defs.compressor.leveler_speed, "How quickly the vocal rider adjusts gain (35–55% sounds invisible and smooth).");
                                 });
                                 ui.add_space(4.0);
-                                win7_bipolar_bar(ui, "Auto-leveler gain", live_leveler_db, 18.0);
+                                let bar_span = c.compressor.leveler_max_boost_db.max(c.compressor.leveler_max_cut_db).max(18.0);
+                                win7_bipolar_bar(ui, "Auto-leveler gain", live_leveler_db, bar_span);
                             }
                         });
                         ui.add_space(8.0);
@@ -3986,8 +4043,9 @@ impl MicFilterApp {
                 }
                 if clear_np {
                     self.config.noise_profile = None;
+                    self.config.noise_profile_gain_db = None;
                     self.config.chain.noise.noise_print_enabled = false;
-                    self.shared.publish_noise_profile(None);
+                    self.shared.publish_noise_profile(None, None);
                     self.show_notice("Cleared learned room noise fingerprint.");
                 }
             });
