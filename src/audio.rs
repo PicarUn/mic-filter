@@ -1,12 +1,15 @@
 //! Audio I/O: opens the chosen input + output (+ optional headphone monitor)
-//! devices with cpal and runs the filter chain in between.
+//! devices with cpal and runs the filter chain on a dedicated real-time `"Pro Audio"`
+//! worker thread so WASAPI capture callbacks never block behind neural DSP.
 //!
-//! input device ──► mono ──► resample to 48k ──► [Recorder / Looper] ──►
-//!     [Chain, 10 ms blocks] ──┬──► resample to output rate ──► ring ──► output device
-//!                             └──► monitor ring ──► resample ──► monitor headphones
+//! input device (Pro Audio) ──► mono ──► raw_ring + WinEvent ──►
+//!   DSP worker (Pro Audio + FTZ/DAZ): resample to 48k ──► [Recorder / Looper] ──►
+//!     [Chain, 10 ms blocks] ──┬──► out_ring ──► resample to output rate ──► output device (Pro Audio)
+//!                             └──► monitor_ring ──► resample ──► monitor headphones (Pro Audio)
 
-use crate::dsp::{self, db_to_lin, Chain, LoudnessMeter, Resampler, BLOCK, DFN3_DELAY, FFT_SIZE, STFT_N};
+use crate::dsp::{self, db_to_lin, Chain, DcBlocker, LoudnessMeter, Resampler, BLOCK, DFN3_DELAY, FFT_SIZE, STFT_N};
 use crate::settings::{self, AppConfig, ChainSettings, DenoiserEngine};
+use crate::sys_win;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample};
 use std::path::PathBuf;
@@ -841,7 +844,10 @@ fn find_device(host: &cpal::Host, id: Option<&str>, input: bool) -> Result<cpal:
 // Engine (main input/output + hot-swappable secondary monitor)
 // ---------------------------------------------------------------------------
 pub struct Engine {
-    _input: cpal::Stream,
+    input: Option<cpal::Stream>,
+    dsp_stop: Arc<AtomicBool>,
+    dsp_wake: Arc<sys_win::WinEvent>,
+    dsp_thread: Option<std::thread::JoinHandle<()>>,
     _output: cpal::Stream,
     monitor: Option<cpal::Stream>,
     monitor_dev_id: Option<String>,
@@ -856,6 +862,13 @@ pub struct Engine {
 impl Drop for Engine {
     fn drop(&mut self) {
         self.shared.monitor_active.store(false, Ordering::Release);
+        // Stop capture first so no new raw samples arrive, then wake and join the DSP worker cleanly.
+        self.input.take();
+        self.dsp_stop.store(true, Ordering::Release);
+        self.dsp_wake.signal();
+        if let Some(h) = self.dsp_thread.take() {
+            let _ = h.join();
+        }
     }
 }
 
@@ -894,6 +907,9 @@ impl Engine {
             last_gain: self.shared.monitor_gain.load(),
             err_smooth: 0.0,
             err_int: 0.0,
+            rt_guard: None,
+            last_sample: 0.0,
+            fade_in_rem: 0,
         };
 
         let oc = cfg.config();
@@ -935,33 +951,31 @@ impl Engine {
     }
 }
 
-/// Everything the input callback owns.
-struct Processor {
+/// Ultra-lightweight WASAPI capture callback: converts input frames to mono,
+/// checks for hardware clipping, pushes into the lock-free `raw_ring`, and wakes the
+/// dedicated `"Pro Audio"` DSP thread so `IAudioCaptureClient::ReleaseBuffer` returns in <5 us.
+struct CaptureIngest {
     shared: Arc<Shared>,
     in_rate: f32,
     channels: usize,
     pick_channel: Option<usize>,
     mono: Vec<f32>,
-    to_internal: Resampler,
-    pending: Vec<f32>,
-    chain: Chain,
-    loudness: LoudnessMeter,
-    last_settings: ChainSettings,
-    seen_version: u64,
-    seen_prof_ver: u64,
-    last_raw_override: bool,
-    dsp_load_smooth: f32,
     clip_det: ClipDetector,
-    calib_clip_det: ClipDetector,
-    ring: Arc<Ring>,
+    raw_ring: Arc<Ring>,
+    dsp_wake: Arc<sys_win::WinEvent>,
+    rt_guard: Option<sys_win::AudioThreadGuard>,
 }
 
-impl Processor {
+impl CaptureIngest {
     fn handle<T>(&mut self, data: &[T])
     where
         T: SizedSample,
         f32: FromSample<T>,
     {
+        if self.rt_guard.is_none() {
+            self.rt_guard = Some(sys_win::boost_audio_thread_priority());
+            sys_win::enable_denormals_ftz_daz();
+        }
         self.mono.clear();
         let ch = self.channels.max(1);
         let frames = data.len() / ch;
@@ -986,22 +1000,91 @@ impl Processor {
             self.clip_det.reset();
         }
 
-        self.to_internal.process(&self.mono, &mut self.pending);
-
-        let mut offset = 0;
-        while self.pending.len() - offset >= BLOCK {
-            let mut block = [0f32; BLOCK];
-            block.copy_from_slice(&self.pending[offset..offset + BLOCK]);
-            offset += BLOCK;
-            self.process_block(&mut block);
+        if !self.mono.is_empty() {
+            let pushed = self.raw_ring.push(&self.mono);
+            if pushed < self.mono.len() {
+                self.shared.underruns.fetch_add(1, Ordering::Relaxed);
+            }
+            self.dsp_wake.signal();
         }
-        self.pending.drain(..offset);
+    }
+}
+
+/// Dedicated real-time DSP worker thread: drains `raw_ring`, resamples to 48 kHz,
+/// runs the full filter chain (including DeepFilterNet3 / RNNoise), and feeds output & monitor rings.
+struct Processor {
+    shared: Arc<Shared>,
+    raw_ring: Arc<Ring>,
+    raw_scratch: Vec<f32>,
+    to_internal: Resampler,
+    dc_blocker: DcBlocker,
+    pending: Vec<f32>,
+    chain: Chain,
+    loudness: LoudnessMeter,
+    last_settings: ChainSettings,
+    seen_version: u64,
+    seen_prof_ver: u64,
+    last_raw_override: bool,
+    dsp_load_smooth: f32,
+    calib_clip_det: ClipDetector,
+    ring: Arc<Ring>,
+}
+
+impl Processor {
+    fn run_worker(mut self, stop: Arc<AtomicBool>, wake: Arc<sys_win::WinEvent>) {
+        let _rt = sys_win::boost_audio_thread_priority();
+        sys_win::enable_denormals_ftz_daz();
+        loop {
+            let mut progressed = false;
+            loop {
+                let got = self.raw_ring.pop(&mut self.raw_scratch);
+                if got == 0 {
+                    break;
+                }
+                progressed = true;
+                self.to_internal.process(&self.raw_scratch[..got], &mut self.pending);
+                let mut offset = 0;
+                while self.pending.len() - offset >= BLOCK {
+                    let mut block = [0f32; BLOCK];
+                    block.copy_from_slice(&self.pending[offset..offset + BLOCK]);
+                    offset += BLOCK;
+                    self.process_block(&mut block);
+                }
+                if offset > 0 {
+                    self.pending.drain(..offset);
+                }
+            }
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
+            if !progressed {
+                wake.wait_ms(20);
+            }
+        }
     }
 
     fn process_block(&mut self, block: &mut [f32; BLOCK]) {
         let t0 = Instant::now();
-        // Recorder / Looper hook (operates on raw 48 kHz mono pre-chain)
+        // Recorder / Looper hook (operates on DC-blocked 48 kHz mono pre-chain)
         let rec_mode = self.shared.rec_mode();
+        let calib_mode = CalibCapMode::from_u8(self.shared.calib_mode.load(Ordering::Acquire));
+        // Check raw hardware rail clipping before DC blocking shifts asymmetric rail peaks.
+        let calib_clips = if rec_mode != RecMode::Looping
+            && calib_mode == CalibCapMode::Voice
+            && self.shared.calib_voice_started.load(Ordering::Acquire)
+        {
+            self.calib_clip_det.feed(block)
+        } else {
+            if calib_mode != CalibCapMode::Voice {
+                self.calib_clip_det.reset();
+            }
+            0
+        };
+        if rec_mode != RecMode::Looping {
+            // Strip any USB ADC DC offset right away so input meters, Noise-Print learning,
+            // pre-spectrum FFT, calibration, and DeepFilterNet3 all receive clean AC audio.
+            self.dc_blocker.process_block(block);
+        }
         match rec_mode {
             RecMode::Recording => {
                 if let Ok(mut buf) = self.shared.rec_buf.try_lock() {
@@ -1068,12 +1151,9 @@ impl Processor {
         sh.pre_tap.push(block);
 
         // Smart Auto-Calibrate 48 kHz raw pre-gain capture (zero-cost single atomic check when idle)
-        match CalibCapMode::from_u8(sh.calib_mode.load(Ordering::Acquire)) {
-            CalibCapMode::Idle => {
-                self.calib_clip_det.reset();
-            }
+        match calib_mode {
+            CalibCapMode::Idle => {}
             CalibCapMode::Quiet => {
-                self.calib_clip_det.reset();
                 if let Ok(mut buf) = sh.calib_quiet_buf.try_lock() {
                     let rem = CALIB_QUIET_SAMPLES.saturating_sub(buf.len());
                     let take = rem.min(BLOCK);
@@ -1102,9 +1182,8 @@ impl Processor {
                     sh.calib_voice_tail.store(18, Ordering::Relaxed); // 180 ms syllable tail
                 }
                 if sh.calib_voice_started.load(Ordering::Acquire) {
-                    let clips = self.calib_clip_det.feed(block);
-                    if clips > 0 {
-                        sh.calib_clipped_samples.fetch_add(clips, Ordering::Relaxed);
+                    if calib_clips > 0 {
+                        sh.calib_clipped_samples.fetch_add(calib_clips, Ordering::Relaxed);
                     }
                     if let Ok(mut buf) = sh.calib_voice_buf.try_lock() {
                         let rem = CALIB_VOICE_MAX_SAMPLES.saturating_sub(buf.len());
@@ -1215,6 +1294,9 @@ struct Player {
     resampled: Vec<f32>,
     err_smooth: f32,
     err_int: f32,
+    rt_guard: Option<sys_win::AudioThreadGuard>,
+    last_sample: f32,
+    fade_in_rem: usize,
 }
 
 impl Player {
@@ -1222,35 +1304,40 @@ impl Player {
     where
         T: SizedSample + FromSample<f32>,
     {
+        if self.rt_guard.is_none() {
+            self.rt_guard = Some(sys_win::boost_audio_thread_priority());
+            sys_win::enable_denormals_ftz_daz();
+        }
         let ch = self.channels.max(1);
         let frames = data.len() / ch;
         if frames > 0 {
             self.shared.out_callback_ms.store(frames as f32 * 1000.0 / self.out_rate as f32);
         }
-        let target_48k = ((self.shared.buffer_ms.load().clamp(5.0, 500.0) / 1000.0) * INTERNAL_RATE as f32) as usize;
+        let target_48k = ((self.shared.buffer_ms.load().clamp(5.0, 500.0) / 1000.0) * INTERNAL_RATE as f32).round() as usize;
+        let target_eff = target_48k.max(BLOCK);
         let need_48k = ((frames as f64 * INTERNAL_RATE as f64 / self.out_rate as f64).ceil() as usize) + 16;
 
         let avail = self.ring.len();
         // Emergency cap only for catastrophic OS stalls (>350 ms backup); normal drift is handled smoothly below.
-        let emergency_cap = (target_48k + need_48k + (INTERNAL_RATE as usize / 3))
-            .max(target_48k * 4)
+        let emergency_cap = (target_eff + need_48k + (INTERNAL_RATE as usize / 3))
+            .max(target_eff * 4)
             .min(self.ring.cap().saturating_sub(BLOCK * 4));
         if avail > emergency_cap {
-            self.ring.skip(avail - target_48k - need_48k);
+            self.ring.skip(avail - target_eff - need_48k);
             self.err_smooth = 0.0;
             self.err_int = 0.0;
         }
-        if !self.primed && self.ring.len() >= target_48k + need_48k {
+        if !self.primed && self.ring.len() >= target_eff + need_48k {
             self.primed = true;
             self.err_smooth = 0.0;
         }
 
         // Gentle PI drift-compensation controller: nudges resample ratio by tiny amounts (±0.4% max)
-        // so buffer fill hovers smoothly around `target_48k` with zero sample drops or clicks.
+        // so post-callback buffer cushion hovers smoothly around `target_eff` (pre-pop target = target_eff + need_48k).
         if self.primed {
             let fill_48k = (self.ring.len() + self.to_output.pending()) as f32
                 + (self.resampled.len() as f32 * INTERNAL_RATE as f32 / self.out_rate as f32);
-            let err_ms = (fill_48k - (target_48k as f32 + need_48k as f32 * 0.5)) * 1000.0 / INTERNAL_RATE as f32;
+            let err_ms = (fill_48k - (target_eff + need_48k) as f32) * 1000.0 / INTERNAL_RATE as f32;
             self.err_smooth = self.err_smooth * 0.96 + err_ms * 0.04;
             self.err_int = (self.err_int + self.err_smooth * 0.000_012).clamp(-0.003, 0.003);
             let adj = 1.0 + (self.err_smooth as f64 * 0.000_18).clamp(-0.004, 0.004) + self.err_int as f64;
@@ -1273,9 +1360,27 @@ impl Player {
             self.to_output.process(&self.raw_scratch[..got], &mut self.resampled);
         }
 
+        let fade_len = ((self.out_rate as usize * 3) / 1000).max(16);
         let avail_out = self.resampled.len().min(frames);
+        if avail_out < frames {
+            self.fade_in_rem = fade_len;
+        }
         for (i, frame) in data.chunks_mut(ch).enumerate() {
-            let v = if i < avail_out { self.resampled[i].clamp(-1.0, 1.0) } else { 0.0 };
+            let v = if i < avail_out {
+                let mut s = self.resampled[i].clamp(-1.0, 1.0);
+                if self.fade_in_rem > 0 {
+                    s *= 1.0 - (self.fade_in_rem as f32 / fade_len as f32);
+                    self.fade_in_rem -= 1;
+                }
+                self.last_sample = s;
+                s
+            } else {
+                self.last_sample *= 0.90;
+                if self.last_sample.abs() < 1e-5 {
+                    self.last_sample = 0.0;
+                }
+                self.last_sample
+            };
             frame.fill(T::from_sample(v));
         }
         self.resampled.drain(..avail_out);
@@ -1300,6 +1405,9 @@ struct MonitorPlayer {
     last_gain: f32,
     err_smooth: f32,
     err_int: f32,
+    rt_guard: Option<sys_win::AudioThreadGuard>,
+    last_sample: f32,
+    fade_in_rem: usize,
 }
 
 impl MonitorPlayer {
@@ -1307,21 +1415,26 @@ impl MonitorPlayer {
     where
         T: SizedSample + FromSample<f32>,
     {
+        if self.rt_guard.is_none() {
+            self.rt_guard = Some(sys_win::boost_audio_thread_priority());
+            sys_win::enable_denormals_ftz_daz();
+        }
         let ch = self.channels.max(1);
         let frames = data.len() / ch;
-        let target_48k = ((self.shared.buffer_ms.load().clamp(5.0, 500.0) / 1000.0) * INTERNAL_RATE as f32) as usize;
+        let target_48k = ((self.shared.buffer_ms.load().clamp(5.0, 500.0) / 1000.0) * INTERNAL_RATE as f32).round() as usize;
+        let target_eff = target_48k.max(BLOCK);
         let need_48k = ((frames as f64 * INTERNAL_RATE as f64 / self.out_rate as f64).ceil() as usize) + 16;
 
         let avail = self.ring.len();
-        let emergency_cap = (target_48k + need_48k + (INTERNAL_RATE as usize / 3))
-            .max(target_48k * 4)
+        let emergency_cap = (target_eff + need_48k + (INTERNAL_RATE as usize / 3))
+            .max(target_eff * 4)
             .min(self.ring.cap().saturating_sub(BLOCK * 4));
         if avail > emergency_cap {
-            self.ring.skip(avail - target_48k - need_48k);
+            self.ring.skip(avail - target_eff - need_48k);
             self.err_smooth = 0.0;
             self.err_int = 0.0;
         }
-        if !self.primed && self.ring.len() >= target_48k + need_48k {
+        if !self.primed && self.ring.len() >= target_eff + need_48k {
             self.primed = true;
             self.err_smooth = 0.0;
         }
@@ -1329,7 +1442,7 @@ impl MonitorPlayer {
         if self.primed {
             let fill_48k = (self.ring.len() + self.to_output.pending()) as f32
                 + (self.resampled.len() as f32 * INTERNAL_RATE as f32 / self.out_rate as f32);
-            let err_ms = (fill_48k - (target_48k as f32 + need_48k as f32 * 0.5)) * 1000.0 / INTERNAL_RATE as f32;
+            let err_ms = (fill_48k - (target_eff + need_48k) as f32) * 1000.0 / INTERNAL_RATE as f32;
             self.err_smooth = self.err_smooth * 0.96 + err_ms * 0.04;
             self.err_int = (self.err_int + self.err_smooth * 0.000_012).clamp(-0.003, 0.003);
             let adj = 1.0 + (self.err_smooth as f64 * 0.000_18).clamp(-0.004, 0.004) + self.err_int as f64;
@@ -1354,10 +1467,28 @@ impl MonitorPlayer {
         self.last_gain = g1;
         let inv = 1.0 / frames.max(1) as f32;
 
+        let fade_len = ((self.out_rate as usize * 3) / 1000).max(16);
         let avail_out = self.resampled.len().min(frames);
+        if avail_out < frames {
+            self.fade_in_rem = fade_len;
+        }
         for (i, frame) in data.chunks_mut(ch).enumerate() {
             let g = g0 + (g1 - g0) * (i as f32 * inv);
-            let v = if i < avail_out { (self.resampled[i] * g).clamp(-1.0, 1.0) } else { 0.0 };
+            let v = if i < avail_out {
+                let mut s = (self.resampled[i] * g).clamp(-1.0, 1.0);
+                if self.fade_in_rem > 0 {
+                    s *= 1.0 - (self.fade_in_rem as f32 / fade_len as f32);
+                    self.fade_in_rem -= 1;
+                }
+                self.last_sample = s;
+                s
+            } else {
+                self.last_sample *= 0.90;
+                if self.last_sample.abs() < 1e-5 {
+                    self.last_sample = 0.0;
+                }
+                self.last_sample
+            };
             frame.fill(T::from_sample(v));
         }
         self.resampled.drain(..avail_out);
@@ -1384,7 +1515,7 @@ fn handle_stream_err(sh: &Shared, label: &str, e: cpal::Error, is_monitor: bool)
     }
 }
 
-fn build_input<T>(device: &cpal::Device, config: cpal::StreamConfig, mut p: Processor) -> Result<cpal::Stream, cpal::Error>
+fn build_input<T>(device: &cpal::Device, config: cpal::StreamConfig, mut p: CaptureIngest) -> Result<cpal::Stream, cpal::Error>
 where
     T: SizedSample,
     f32: FromSample<T>,
@@ -1454,7 +1585,10 @@ pub fn start(shared: Arc<Shared>, cfg: &AppConfig) -> Result<Engine, String> {
     shared.lufs_momentary.store(-70.0);
     shared.lufs_short_term.store(-70.0);
 
+    let raw_ring = Arc::new(Ring::new((in_rate as usize / 2).max(16_384)));
     let ring = Arc::new(Ring::new(INTERNAL_RATE as usize * 2));
+    let dsp_wake = Arc::new(sys_win::WinEvent::new().ok_or_else(|| "Could not create DSP wakeup event".to_string())?);
+    let dsp_stop = Arc::new(AtomicBool::new(false));
     let chain_settings = *shared.settings.lock().unwrap_or_else(|e| e.into_inner());
     let mut chain = Chain::new(chain_settings);
     let prof_ver = shared.noise_profile_ver.load(Ordering::Acquire);
@@ -1464,13 +1598,23 @@ pub fn start(shared: Arc<Shared>, cfg: &AppConfig) -> Result<Engine, String> {
         }
     }
 
-    let processor = Processor {
+    let ingest = CaptureIngest {
         shared: shared.clone(),
         in_rate: in_rate as f32,
         channels: in_ch,
         pick_channel: cfg.input_channel.map(|c| c as usize).filter(|c| *c < in_ch),
         mono: Vec::with_capacity(16_384),
+        clip_det: ClipDetector::default(),
+        raw_ring: raw_ring.clone(),
+        dsp_wake: dsp_wake.clone(),
+        rt_guard: None,
+    };
+    let processor = Processor {
+        shared: shared.clone(),
+        raw_ring,
+        raw_scratch: vec![0.0; 4096],
         to_internal: Resampler::new(in_rate, INTERNAL_RATE),
+        dc_blocker: DcBlocker::default(),
         pending: Vec::with_capacity(32_768),
         chain,
         loudness: LoudnessMeter::default(),
@@ -1479,7 +1623,6 @@ pub fn start(shared: Arc<Shared>, cfg: &AppConfig) -> Result<Engine, String> {
         seen_prof_ver: prof_ver,
         last_raw_override: false,
         dsp_load_smooth: 0.0,
-        clip_det: ClipDetector::default(),
         calib_clip_det: ClipDetector::default(),
         ring: ring.clone(),
     };
@@ -1494,16 +1637,19 @@ pub fn start(shared: Arc<Shared>, cfg: &AppConfig) -> Result<Engine, String> {
         resampled: Vec::with_capacity(16_384),
         err_smooth: 0.0,
         err_int: 0.0,
+        rt_guard: None,
+        last_sample: 0.0,
+        fade_in_rem: 0,
     };
 
     let ic = in_cfg.config();
     let input = match in_cfg.sample_format() {
-        SampleFormat::F32 => build_input::<f32>(&in_dev, ic, processor),
-        SampleFormat::I16 => build_input::<i16>(&in_dev, ic, processor),
-        SampleFormat::I32 => build_input::<i32>(&in_dev, ic, processor),
-        SampleFormat::U16 => build_input::<u16>(&in_dev, ic, processor),
-        SampleFormat::U8 => build_input::<u8>(&in_dev, ic, processor),
-        SampleFormat::F64 => build_input::<f64>(&in_dev, ic, processor),
+        SampleFormat::F32 => build_input::<f32>(&in_dev, ic, ingest),
+        SampleFormat::I16 => build_input::<i16>(&in_dev, ic, ingest),
+        SampleFormat::I32 => build_input::<i32>(&in_dev, ic, ingest),
+        SampleFormat::U16 => build_input::<u16>(&in_dev, ic, ingest),
+        SampleFormat::U8 => build_input::<u8>(&in_dev, ic, ingest),
+        SampleFormat::F64 => build_input::<f64>(&in_dev, ic, ingest),
         f => return Err(format!("Unsupported input sample format {f}")),
     }
     .map_err(|e| format!("Could not open input: {e}"))?;
@@ -1520,8 +1666,12 @@ pub fn start(shared: Arc<Shared>, cfg: &AppConfig) -> Result<Engine, String> {
     }
     .map_err(|e| format!("Could not open output: {e}"))?;
 
-    input.play().map_err(|e| format!("Could not start input: {e}"))?;
-    output.play().map_err(|e| format!("Could not start output: {e}"))?;
+    let stop_flag = dsp_stop.clone();
+    let wake_flag = dsp_wake.clone();
+    let dsp_thread = std::thread::Builder::new()
+        .name("mic_filter_dsp".into())
+        .spawn(move || processor.run_worker(stop_flag, wake_flag))
+        .map_err(|e| format!("Could not start DSP thread: {e}"))?;
 
     let name = |d: &cpal::Device| d.description().map(|x| x.name().to_string()).unwrap_or_default();
     let info = format!(
@@ -1534,7 +1684,10 @@ pub fn start(shared: Arc<Shared>, cfg: &AppConfig) -> Result<Engine, String> {
         out_ch
     );
     let mut engine = Engine {
-        _input: input,
+        input: Some(input),
+        dsp_stop,
+        dsp_wake,
+        dsp_thread: Some(dsp_thread),
         _output: output,
         monitor: None,
         monitor_dev_id: None,
@@ -1545,6 +1698,18 @@ pub fn start(shared: Arc<Shared>, cfg: &AppConfig) -> Result<Engine, String> {
         info,
         monitor_info: None,
     };
+
+    engine
+        .input
+        .as_ref()
+        .unwrap()
+        .play()
+        .map_err(|e| format!("Could not start input: {e}"))?;
+    engine
+        ._output
+        .play()
+        .map_err(|e| format!("Could not start output: {e}"))?;
+
     if cfg.monitor_enabled {
         if let Err(e) = engine.sync_monitor(true, cfg.monitor_device.as_deref()) {
             engine.shared.report_monitor_error(e);

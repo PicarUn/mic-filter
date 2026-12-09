@@ -169,14 +169,15 @@ mod imp {
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
     };
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
     use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
         HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ,
     };
     use windows_sys::Win32::System::Threading::{
-        CreateMutexW, GetCurrentProcessId, OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+        CreateEventW, CreateMutexW, GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId, OpenProcess, SetEvent,
+        SetThreadPriority, WaitForSingleObject, PROCESS_SYNCHRONIZE, THREAD_PRIORITY_TIME_CRITICAL,
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
@@ -221,6 +222,139 @@ mod imp {
     const CMD_PRESET_BASE: u32 = 2000;
 
     const CF_UNICODETEXT: u32 = 13;
+
+    // -----------------------------------------------------------------------
+    // Real-Time Audio Thread Priority (MMCSS "Pro Audio"), FTZ/DAZ & WinEvent
+    // -----------------------------------------------------------------------
+    type AvSetMmThreadCharacteristicsWFn = unsafe extern "system" fn(*const u16, *mut u32) -> HANDLE;
+    type AvSetMmThreadPriorityFn = unsafe extern "system" fn(HANDLE, i32) -> i32;
+    type AvRevertMmThreadCharacteristicsFn = unsafe extern "system" fn(HANDLE) -> i32;
+
+    struct AvrtApi {
+        set_chars: AvSetMmThreadCharacteristicsWFn,
+        set_prio: Option<AvSetMmThreadPriorityFn>,
+        revert: AvRevertMmThreadCharacteristicsFn,
+    }
+
+    static AVRT_API: std::sync::OnceLock<Option<AvrtApi>> = std::sync::OnceLock::new();
+
+    fn avrt_api() -> Option<&'static AvrtApi> {
+        AVRT_API
+            .get_or_init(|| unsafe {
+                let dll = wide("avrt.dll");
+                let hmod = LoadLibraryW(dll.as_ptr());
+                if hmod.is_null() {
+                    return None;
+                }
+                let p_set = GetProcAddress(hmod, c"AvSetMmThreadCharacteristicsW".as_ptr().cast())?;
+                let p_rev = GetProcAddress(hmod, c"AvRevertMmThreadCharacteristics".as_ptr().cast())?;
+                let p_prio = GetProcAddress(hmod, c"AvSetMmThreadPriority".as_ptr().cast());
+                Some(AvrtApi {
+                    set_chars: std::mem::transmute::<unsafe extern "system" fn() -> isize, AvSetMmThreadCharacteristicsWFn>(p_set),
+                    set_prio: p_prio.map(|f| {
+                        std::mem::transmute::<unsafe extern "system" fn() -> isize, AvSetMmThreadPriorityFn>(f)
+                    }),
+                    revert: std::mem::transmute::<unsafe extern "system" fn() -> isize, AvRevertMmThreadCharacteristicsFn>(p_rev),
+                })
+            })
+            .as_ref()
+    }
+
+    /// RAII guard keeping an audio thread registered with Windows MMCSS `"Pro Audio"`.
+    pub struct AudioThreadGuard {
+        avrt_handle: HANDLE,
+        owner_tid: u32,
+    }
+
+    // SAFETY: `avrt_handle` is only reverted on `Drop` when the calling thread matches `owner_tid`
+    // (cpal moves stream callbacks onto the audio worker thread where they are also dropped).
+    unsafe impl Send for AudioThreadGuard {}
+
+    impl Drop for AudioThreadGuard {
+        fn drop(&mut self) {
+            if !self.avrt_handle.is_null() {
+                unsafe {
+                    if GetCurrentThreadId() == self.owner_tid {
+                        if let Some(api) = avrt_api() {
+                            (api.revert)(self.avrt_handle);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Promote the calling thread to real-time audio scheduling via Windows MMCSS `"Pro Audio"`
+    /// (`AVRT_PRIORITY_CRITICAL`), falling back to `THREAD_PRIORITY_TIME_CRITICAL`.
+    pub fn boost_audio_thread_priority() -> AudioThreadGuard {
+        unsafe {
+            let tid = GetCurrentThreadId();
+            if let Some(api) = avrt_api() {
+                let task = wide("Pro Audio");
+                let mut task_idx = 0u32;
+                let h = (api.set_chars)(task.as_ptr(), &mut task_idx);
+                if !h.is_null() {
+                    if let Some(set_prio) = api.set_prio {
+                        // AVRT_PRIORITY_CRITICAL = 2
+                        let _ = set_prio(h, 2);
+                    }
+                    return AudioThreadGuard { avrt_handle: h, owner_tid: tid };
+                }
+            }
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+            AudioThreadGuard { avrt_handle: null_mut(), owner_tid: tid }
+        }
+    }
+
+    /// Enable x86_64 MXCSR Flush-To-Zero (FTZ) and Denormals-Are-Zero (DAZ) on the current
+    /// audio thread so neural denoisers, FFTs, and recursive IIR filters never suffer subnormal stalls.
+    pub fn enable_denormals_ftz_daz() {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            let mut csr: u32 = 0;
+            core::arch::asm!("stmxcsr [{}]", in(reg) &mut csr, options(nostack, preserves_flags));
+            csr |= 0x8040;
+            core::arch::asm!("ldmxcsr [{}]", in(reg) &csr, options(nostack, preserves_flags));
+        }
+    }
+
+    /// Lightweight auto-reset Windows event for lock-free audio capture -> DSP thread wakeup.
+    pub struct WinEvent(HANDLE);
+
+    // SAFETY: Win32 Event handles are thread-safe for concurrent SetEvent / WaitForSingleObject.
+    unsafe impl Send for WinEvent {}
+    unsafe impl Sync for WinEvent {}
+
+    impl WinEvent {
+        pub fn new() -> Option<Self> {
+            unsafe {
+                let h = CreateEventW(null(), 0, 0, null());
+                if h.is_null() { None } else { Some(Self(h)) }
+            }
+        }
+        #[inline]
+        pub fn signal(&self) {
+            unsafe {
+                let _ = SetEvent(self.0);
+            }
+        }
+        #[inline]
+        pub fn wait_ms(&self, ms: u32) {
+            unsafe {
+                let _ = WaitForSingleObject(self.0, ms);
+            }
+        }
+    }
+
+    impl Drop for WinEvent {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
 
     // -----------------------------------------------------------------------
     // Single-Instance Guard + Self-Update Handoff Helpers
@@ -1827,6 +1961,33 @@ mod imp {
 #[cfg(not(windows))]
 mod imp {
     use super::*;
+    pub struct AudioThreadGuard;
+    pub fn boost_audio_thread_priority() -> AudioThreadGuard {
+        AudioThreadGuard
+    }
+    pub fn enable_denormals_ftz_daz() {}
+    pub struct WinEvent(std::sync::Mutex<bool>, std::sync::Condvar);
+    impl WinEvent {
+        pub fn new() -> Option<Self> {
+            Some(Self(std::sync::Mutex::new(false), std::sync::Condvar::new()))
+        }
+        pub fn signal(&self) {
+            if let Ok(mut g) = self.0.lock() {
+                *g = true;
+                self.1.notify_one();
+            }
+        }
+        pub fn wait_ms(&self, ms: u32) {
+            if let Ok(mut g) = self.0.lock() {
+                if !*g {
+                    let _ = self.1.wait_timeout(g, std::time::Duration::from_millis(ms as u64));
+                } else {
+                    *g = false;
+                }
+            }
+        }
+    }
+
     pub struct SingleInstanceGuard;
     pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
         Some(SingleInstanceGuard)
@@ -1906,10 +2067,11 @@ mod imp {
 }
 
 pub use imp::{
-    acquire_single_instance, apply_aero_glass, clipboard_get_text, clipboard_set_text, detect_running_audio_apps,
-    fix_endpoint_volume, get_endpoint_volume_info, get_start_with_windows, is_main_window_visible,
-    open_classic_sound_panel, open_folder, open_url, open_windows_sound_settings, poll_hotkey_capture,
-    release_single_instance, set_start_with_windows, wait_for_pid_exit, MicVolumeWorker, SystemBridge,
+    acquire_single_instance, apply_aero_glass, boost_audio_thread_priority, clipboard_get_text, clipboard_set_text,
+    detect_running_audio_apps, enable_denormals_ftz_daz, fix_endpoint_volume, get_endpoint_volume_info,
+    get_start_with_windows, is_main_window_visible, open_classic_sound_panel, open_folder, open_url,
+    open_windows_sound_settings, poll_hotkey_capture, release_single_instance, set_start_with_windows,
+    wait_for_pid_exit, AudioThreadGuard, MicVolumeWorker, SystemBridge, WinEvent,
 };
 
 #[cfg(test)]
@@ -1933,5 +2095,26 @@ mod tests {
         if let Some(pct) = imp::get_mic_volume_pct(None) {
             assert!((0.0..=100.0).contains(&pct), "unexpected mic vol {pct}");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pro_audio_priority_and_win_event_work() {
+        let ev = WinEvent::new().expect("CreateEventW should succeed");
+        ev.signal();
+        let t0 = std::time::Instant::now();
+        ev.wait_ms(500);
+        assert!(t0.elapsed() < std::time::Duration::from_millis(100), "signaled WinEvent blocked");
+
+        let jh = std::thread::spawn(|| {
+            use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+            let before = unsafe { GetThreadPriority(GetCurrentThread()) };
+            let guard = boost_audio_thread_priority();
+            let during = unsafe { GetThreadPriority(GetCurrentThread()) };
+            enable_denormals_ftz_daz();
+            assert!(during > before, "expected boosted audio thread priority: before={before} during={during}");
+            drop(guard);
+        });
+        jh.join().expect("pro audio thread should exit cleanly");
     }
 }

@@ -57,6 +57,46 @@ impl Default for Biquad {
 
 const DENORM_FLOOR: f32 = 1e-25;
 
+/// Ultra-clean zero-latency 1st-order DC blocker (~6 Hz high-pass, `R = 0.9992`).
+/// Strips constant USB ADC DC offsets (such as Razer/condenser interfaces sitting at -18 dBFS DC)
+/// before neural denoisers, spectral noise-print learning, and input meters ever see the signal.
+#[derive(Clone, Copy, Debug)]
+pub struct DcBlocker {
+    x1: f32,
+    y1: f32,
+    primed: bool,
+}
+impl Default for DcBlocker {
+    fn default() -> Self {
+        Self { x1: 0.0, y1: 0.0, primed: false }
+    }
+}
+impl DcBlocker {
+    pub fn reset(&mut self) {
+        self.x1 = 0.0;
+        self.y1 = 0.0;
+        self.primed = false;
+    }
+    pub fn process_block(&mut self, block: &mut [f32; BLOCK]) {
+        const R: f32 = 0.9992; // ~6.1 Hz @ 48 kHz: -0.01 dB at 40 Hz, -inf dB at DC
+        for x in block.iter_mut() {
+            let s = if x.is_finite() { *x } else { 0.0 };
+            if !self.primed {
+                // Seed x1 from the first sample so a large constant DC bias doesn't thump on startup.
+                self.x1 = s;
+                self.y1 = 0.0;
+                self.primed = true;
+                *x = 0.0;
+                continue;
+            }
+            let y = s - self.x1 + R * self.y1;
+            self.x1 = s;
+            self.y1 = if y.is_finite() && y.abs() >= DENORM_FLOOR { y } else { 0.0 };
+            *x = self.y1;
+        }
+    }
+}
+
 impl Biquad {
     /// Build directly from normalized coefficients (a0 = 1).
     pub fn from_coeffs(b0: f32, b1: f32, b2: f32, a1: f32, a2: f32) -> Self {
@@ -189,6 +229,7 @@ pub fn configure_eq_band(bq: &mut Biquad, band: &EqBand) {
 // ---------------------------------------------------------------------------
 pub struct NoiseSuppressor {
     state: Box<DenoiseState<'static>>,
+    rn_dirty: bool,
     dfn: Box<dfn3_rs::Denoiser>,
     active_engine: DenoiserEngine,
     last_dfn_atten_db: f32,
@@ -196,14 +237,13 @@ pub struct NoiseSuppressor {
     scratch_out: [f32; BLOCK],
     /// Dry signal delayed by one frame so it lines up with RNNoise output.
     dry_delay: [f32; BLOCK],
-    /// Smooth internal pre-denoiser gain normalizer (1.0..=4.0, unity net gain) so quiet
-    /// 10-inch distant speech enters RNNoise / DeepFilterNet3 in their neural sweet spot.
+    /// Smooth internal pre-RNNoise gain normalizer (1.0..=4.0, unity net gain) so quiet
+    /// 10-inch distant speech enters RNNoise's 16-bit neural sweet spot. DeepFilterNet3 has
+    /// built-in scale-invariant ERB/complex normalization and runs cleanly at unity gain.
     norm_gain: f32,
     prev_norm_gain: f32,
     /// 1-frame delayed `(g_start, g_end)` pair aligned to RNNoise's 10 ms (480-sample) delay.
     rn_delayed_pair: (f32, f32),
-    /// 3-frame history of `(g_start, g_end)` pairs aligned to DeepFilterNet3's 30 ms (1440-sample) delay.
-    dfn_norm_hist: [(f32, f32); 3],
     /// 3-frame VAD history aligned to DeepFilterNet3's 30 ms output delay.
     dfn_vad_hist: [f32; 3],
     gate_gain: f32,
@@ -214,9 +254,21 @@ pub struct NoiseSuppressor {
 
 impl NoiseSuppressor {
     pub fn new(initial_engine: DenoiserEngine) -> Self {
+        let mut dfn = Box::new(dfn3_rs::Denoiser::new());
+        // Keep neural ERB masking continuous down to the mathematical LSNR floor (-15 dB)
+        // instead of dfn3_rs's default -10 dB hard-zero cutoff, which chops soft syllables
+        // and freezes decoder GRU/FIR states on quiet speech.
+        dfn.set_thresholds(-15.0, 35.0, 25.0);
+        // Pre-fault the embedded 5.26 MB model weights on the startup thread so the first live
+        // audio frame never suffers a cold page-fault stall.
+        let warm_in = [1e-4f32; BLOCK];
+        let mut warm_out = [0.0f32; BLOCK];
+        let _ = dfn.process(&warm_in, &mut warm_out);
+        dfn.reset();
         Self {
             state: DenoiseState::new(),
-            dfn: Box::new(dfn3_rs::Denoiser::new()),
+            rn_dirty: false,
+            dfn,
             active_engine: initial_engine,
             last_dfn_atten_db: -1.0,
             scratch_in: [0.0; BLOCK],
@@ -225,7 +277,6 @@ impl NoiseSuppressor {
             norm_gain: 1.0,
             prev_norm_gain: 1.0,
             rn_delayed_pair: (1.0, 1.0),
-            dfn_norm_hist: [(1.0, 1.0); 3],
             dfn_vad_hist: [0.0; 3],
             gate_gain: 1.0,
             vad_hold_blocks: 0,
@@ -235,14 +286,16 @@ impl NoiseSuppressor {
     }
 
     pub fn reset_buffers(&mut self) {
-        self.state = DenoiseState::new();
+        if self.rn_dirty {
+            self.state = DenoiseState::new();
+            self.rn_dirty = false;
+        }
         self.dry_delay.fill(0.0);
         self.dfn.reset();
         self.last_dfn_atten_db = -1.0;
         self.norm_gain = 1.0;
         self.prev_norm_gain = 1.0;
         self.rn_delayed_pair = (1.0, 1.0);
-        self.dfn_norm_hist = [(1.0, 1.0); 3];
         self.dfn_vad_hist = [0.0; 3];
         self.gate_gain = 1.0;
         self.vad_hold_blocks = 0;
@@ -260,28 +313,6 @@ impl NoiseSuppressor {
             None
         };
 
-        // Pre-denoiser adaptive gain normalization (exact sample-matched unity net gain):
-        // Quiet distant voices (-44 to -28 dBFS) get lifted up to +12 dB into the neural
-        // sweet spot and scaled right back down at the exact neural latency offset.
-        // Sudden loud peaks clamp the block's start gain too so DFN3/RNNoise never hard-clip.
-        let block_peak = block.iter().fold(0.0f32, |a, &x| a.max(x.abs()));
-        let g_prev = self.prev_norm_gain;
-        let g_in_start = if block_peak < 1e-4 {
-            self.norm_gain = 1.0 + (self.norm_gain - 1.0) * 0.96;
-            g_prev
-        } else {
-            let safe_cap = (0.85 / block_peak).clamp(1.0, 4.0);
-            let desired = (0.24 / block_peak).clamp(1.0, 4.0);
-            if desired < self.norm_gain {
-                self.norm_gain = (self.norm_gain * 0.60 + desired * 0.40).min(safe_cap);
-            } else {
-                self.norm_gain = (self.norm_gain * 0.90 + desired * 0.10).min(safe_cap);
-            }
-            g_prev.min(safe_cap)
-        };
-        let g_curr = self.norm_gain;
-        self.prev_norm_gain = g_curr;
-
         // Max attenuation cap in dB combined with wet/dry blend
         let floor = if s.max_reduction_db >= 59.5 { 0.0 } else { db_to_lin(-s.max_reduction_db.clamp(0.0, 60.0)) };
         let wet_amt = s.strength.clamp(0.0, 1.0) * (1.0 - floor);
@@ -290,12 +321,34 @@ impl NoiseSuppressor {
 
         let ((g_out_start, g_out_end), gate_vad) = match s.engine {
             DenoiserEngine::RnNoise => {
+                // Pre-RNNoise adaptive gain normalization (exact sample-matched unity net gain):
+                // Quiet distant voices (-44 to -28 dBFS) get lifted up to +12 dB into RNNoise's
+                // 16-bit neural sweet spot and scaled right back down at the 1-frame delay offset.
+                let block_peak = block.iter().fold(0.0f32, |a, &x| a.max(x.abs()));
+                let g_prev = self.prev_norm_gain;
+                let g_in_start = if block_peak < 1e-4 {
+                    self.norm_gain = 1.0 + (self.norm_gain - 1.0) * 0.96;
+                    g_prev
+                } else {
+                    let safe_cap = (0.85 / block_peak).clamp(1.0, 4.0);
+                    let desired = (0.24 / block_peak).clamp(1.0, 4.0);
+                    if desired < self.norm_gain {
+                        self.norm_gain = (self.norm_gain * 0.60 + desired * 0.40).min(safe_cap);
+                    } else {
+                        self.norm_gain = (self.norm_gain * 0.90 + desired * 0.10).min(safe_cap);
+                    }
+                    g_prev.min(safe_cap)
+                };
+                let g_curr = self.norm_gain;
+                self.prev_norm_gain = g_curr;
+
                 // nnnoiseless expects 16-bit sample scale; ramp input gain g_in_start -> g_curr
                 // and unscale with the exact matching 1-frame-delayed pair.
                 for (i, (d, x)) in self.scratch_in.iter_mut().zip(block.iter()).enumerate() {
                     let g_in = g_in_start + (g_curr - g_in_start) * (i as f32 * inv_blk);
                     *d = *x * g_in * 32768.0;
                 }
+                self.rn_dirty = true;
                 self.vad = self.state.process_frame(&mut self.scratch_out, &self.scratch_in);
                 self.vad_valid = true;
                 let out_pair = self.rn_delayed_pair;
@@ -303,10 +356,11 @@ impl NoiseSuppressor {
                 (out_pair, self.vad)
             }
             DenoiserEngine::DeepFilterNet3 => {
-                // dfn3_rs expects normalized [-1, 1] 48 kHz mono PCM (exact 480-sample hop, 30 ms delay).
-                for (i, (d, x)) in self.scratch_in.iter_mut().zip(block.iter()).enumerate() {
-                    let g_in = g_in_start + (g_curr - g_in_start) * (i as f32 * inv_blk);
-                    *d = (*x * g_in).clamp(-1.0, 1.0);
+                // dfn3_rs already applies scale-invariant 1-second ERB mean normalization and
+                // complex unit normalization internally; pass unity-gain PCM so its running
+                // noise mean and 5-frame complex FIR filter never see artificial gain pumping.
+                for (d, x) in self.scratch_in.iter_mut().zip(block.iter()) {
+                    *d = x.clamp(-1.0, 1.0);
                 }
                 let eff_atten_db = if wet_amt >= 0.999 {
                     100.0
@@ -336,11 +390,7 @@ impl NoiseSuppressor {
                 self.dfn_vad_hist.copy_within(1.., 0);
                 self.dfn_vad_hist[2] = live_vad;
                 self.vad = if self.vad_valid { aligned_vad } else { 0.0 };
-
-                let out_pair = self.dfn_norm_hist[0];
-                self.dfn_norm_hist.copy_within(1.., 0);
-                self.dfn_norm_hist[2] = (g_in_start, g_curr);
-                (out_pair, live_vad.max(aligned_vad))
+                ((1.0, 1.0), live_vad.max(aligned_vad))
             }
         };
 
@@ -379,9 +429,8 @@ impl NoiseSuppressor {
             DenoiserEngine::DeepFilterNet3 => {
                 for i in 0..BLOCK {
                     let t = i as f32 * inv_blk;
-                    let g_unscale = g_out_start + (g_out_end - g_out_start) * t;
                     let g = start + (end - start) * t;
-                    block[i] = (self.scratch_out[i] / g_unscale) * g;
+                    block[i] = self.scratch_out[i] * g;
                 }
             }
         }
@@ -500,13 +549,15 @@ pub fn learn_noise_profile(samples: &[f32]) -> Vec<f32> {
 
     let mut pos = 0usize;
     while pos + STFT_N <= samples.len() {
+        // Remove per-frame DC before windowing so a USB ADC DC offset never leaks into bins 0..2.
+        let frame_mean = samples[pos..pos + STFT_N].iter().copied().sum::<f32>() / STFT_N as f32;
         for i in 0..STFT_N {
-            re[i] = samples[pos + i] * win[i];
+            re[i] = (samples[pos + i] - frame_mean) * win[i];
             im[i] = 0.0;
         }
         fft_in_place(&mut re, &mut im);
         for k in 0..NOISE_PRINT_BINS {
-            let mag = (re[k] * re[k] + im[k] * im[k]).sqrt() as f64;
+            let mag = if k == 0 { 0.0 } else { (re[k] * re[k] + im[k] * im[k]).sqrt() as f64 };
             sum[k] += mag;
             sum_sq[k] += mag * mag;
         }
@@ -600,8 +651,17 @@ impl SpectralProcessor {
         if let Some(p) = prof {
             if p.len() == NOISE_PRINT_BINS {
                 self.profile.copy_from_slice(p);
+                // Never subtract DC (bin 0). If a legacy profile was learned with a large USB ADC
+                // DC offset (bin 0 > 3.0), also clamp sine-window DC leakage in bins 1..=2 so
+                // chest voice (90-190 Hz) isn't hollowed out.
+                if self.profile[0] > 3.0 {
+                    let cap = self.profile[3];
+                    self.profile[1] = self.profile[1].min(cap);
+                    self.profile[2] = self.profile[2].min(cap);
+                }
+                self.profile[0] = 0.0;
                 self.profile_gain_db = profile_gain_db;
-                self.has_profile = p.iter().any(|&v| v > 1e-7);
+                self.has_profile = self.profile.iter().any(|&v| v > 1e-7);
                 return;
             }
         }
@@ -652,8 +712,8 @@ impl SpectralProcessor {
         self.in_q.extend_from_slice(block);
         let use_np = active && s.noise_print_enabled && self.has_profile && s.noise_print_amount > 0.005;
         let np_amt = s.noise_print_amount.clamp(0.0, 1.0);
-        let np_alpha = 0.65 + np_amt * 1.9;
-        let np_floor = db_to_lin(-(8.0 + np_amt * 28.0));
+        let np_alpha = 0.55 + np_amt * 1.15;
+        let np_floor = db_to_lin(-(6.0 + np_amt * 24.0));
         // Scale learned noise-print magnitude to track any post-learning changes to Input Gain
         let np_gain_lin = self
             .profile_gain_db
@@ -686,11 +746,18 @@ impl SpectralProcessor {
 
             let mut raw_g = [1.0f32; NOISE_PRINT_BINS];
             for (k, rg) in raw_g.iter_mut().enumerate() {
+                if k == 0 {
+                    *rg = 1.0;
+                    continue;
+                }
                 let p_sig = self.re[k] * self.re[k] + self.im[k] * self.im[k];
                 let mut g = 1.0f32;
                 if use_np {
                     let p_noise = self.profile[k] * self.profile[k] * np_power_scale;
-                    let g_np = ((p_sig - p_noise).max(0.0) / (p_sig + 1e-12)).sqrt().clamp(np_floor, 1.0);
+                    // Smooth soft-knee Wiener gain avoids metallic "musical noise" bubbles when
+                    // stacked ahead of DeepFilterNet3 or RNNoise.
+                    let snr = p_sig / (p_noise + 1e-12);
+                    let g_np = ((snr - 1.0).max(0.0) / (snr + 0.30)).sqrt().clamp(np_floor, 1.0);
                     g *= g_np;
                 }
                 if use_rev {
@@ -1698,6 +1765,7 @@ impl Limiter {
 // ---------------------------------------------------------------------------
 pub struct Chain {
     pub settings: ChainSettings,
+    dc: DcBlocker,
     ns: NoiseSuppressor,
     declick: DeClicker,
     spectral: SpectralProcessor,
@@ -1749,6 +1817,7 @@ impl Chain {
         }
         let mut c = Self {
             settings,
+            dc: DcBlocker::default(),
             ns: NoiseSuppressor::new(settings.noise.engine),
             declick: DeClicker::default(),
             spectral: SpectralProcessor::default(),
@@ -1841,6 +1910,7 @@ impl Chain {
         let need_wet = !s.bypass || !self.was_bypass;
         if !s.bypass && self.was_bypass {
             // Returning from bypass: flush stale delay lines / filter state so no old ghost audio leaks out.
+            self.dc.reset();
             self.ns.reset_buffers();
             self.declick.reset_state();
             self.spectral.reset_state();
@@ -1852,6 +1922,8 @@ impl Chain {
             self.lim.reset_state();
         }
         if need_wet {
+            // Strip any USB ADC DC offset on the wet path before neural denoisers, Noise-Print, or dynamics.
+            self.dc.process_block(block);
             for kind in s.order {
                 let idx = mod_idx(kind);
                 let now_on = s.is_enabled(kind);
@@ -3872,40 +3944,44 @@ mod tests {
 
     #[test]
     fn noise_suppressor_loud_transient_after_quiet_does_not_collapse() {
-        let mut ns = NoiseSuppressor::new(DenoiserEngine::DeepFilterNet3);
+        let mut ns = NoiseSuppressor::new(DenoiserEngine::RnNoise);
         let s = NoiseSettings {
             enabled: true,
-            engine: DenoiserEngine::DeepFilterNet3,
-            strength: 0.0, // isolate pre-norm input clamping & 3-frame unscaling from DFN3 sine suppression
+            engine: DenoiserEngine::RnNoise,
+            strength: 1.0,
             max_reduction_db: 25.0,
             vad_gate: false,
             ..Default::default()
         };
         let mut blk = [0.0f32; BLOCK];
-        // Prime normalizer to high gain (~4x) on quiet distant speech (-36 dBFS)
+        // Prime RNNoise pre-normalizer to high gain (~4x) on quiet distant harmonic voice (-36 dBFS)
         for step in 0..25 {
             for (i, slot) in blk.iter_mut().enumerate() {
                 let t = (step * BLOCK + i) as f32 / SAMPLE_RATE;
-                *slot = 0.015 * (std::f32::consts::TAU * 350.0 * t).sin();
+                *slot = 0.015
+                    * (0.6 * (std::f32::consts::TAU * 180.0 * t).sin()
+                        + 0.4 * (std::f32::consts::TAU * 360.0 * t).sin());
             }
             ns.process(&mut blk, &s);
         }
-        assert!(ns.norm_gain > 2.5, "expected high pre-norm gain, got {}", ns.norm_gain);
+        assert!(ns.norm_gain > 2.5, "expected high RNNoise pre-norm gain, got {}", ns.norm_gain);
 
-        // Sudden loud transient (-2 dBFS, peak ~0.79) must NOT be hard-clipped to 0.25 by g_prev=4.0
+        // Sudden loud transient (-2 dBFS, peak ~0.79) must clamp g_in_start so RNNoise doesn't clip
         let mut loud_peak = 0.0f32;
-        for step in 0..8 {
+        for step in 0..5 {
             for (i, slot) in blk.iter_mut().enumerate() {
                 let t = (step * BLOCK + i) as f32 / SAMPLE_RATE;
-                *slot = 0.79 * (std::f32::consts::TAU * 350.0 * t).sin();
+                *slot = 0.79
+                    * (0.6 * (std::f32::consts::TAU * 180.0 * t).sin()
+                        + 0.4 * (std::f32::consts::TAU * 360.0 * t).sin());
             }
             ns.process(&mut blk, &s);
-            if step == 3 {
-                // Exact first loud output frame (3-frame DFN3 delay) is where old g_prev=4.0 collapsed!
+            assert!(blk.iter().all(|v| v.is_finite()));
+            if step == 1 {
                 loud_peak = blk.iter().fold(0.0f32, |a, &x| a.max(x.abs()));
             }
         }
-        assert!(loud_peak > 0.72, "Sudden loud transient collapsed due to pre-norm clipping: peak={loud_peak}");
+        assert!(loud_peak > 0.35, "Sudden loud transient collapsed due to pre-norm clipping: peak={loud_peak}");
     }
 
     #[test]
@@ -3930,5 +4006,89 @@ mod tests {
         assert!(!ns.vad_valid);
         let peak = blk.iter().fold(0.0f32, |a, &x| a.max(x.abs()));
         assert!(peak > 0.2, "DFN3 strength=0 muted audio via vad_gate: peak={peak}");
+    }
+
+    #[test]
+    fn dfn3_runs_at_unity_without_prenorm_pumping_or_hard_zero_chopping() {
+        let mut ns = NoiseSuppressor::new(DenoiserEngine::DeepFilterNet3);
+        let s = NoiseSettings {
+            enabled: true,
+            engine: DenoiserEngine::DeepFilterNet3,
+            strength: 1.0,
+            max_reduction_db: 60.0,
+            vad_gate: false,
+            ..Default::default()
+        };
+        let mut rng = 0x55AA_1234u32;
+        let mut blk = [0.0f32; BLOCK];
+        let mut noise_out_sq = 0.0f64;
+        let mut noise_n = 0usize;
+        let mut onset_rms = 0.0f32;
+        for f in 0..120 {
+            for (i, x) in blk.iter_mut().enumerate() {
+                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                let n = ((rng >> 8) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0;
+                let t = (f * BLOCK + i) as f32 / SAMPLE_RATE;
+                let voice = if f >= 100 {
+                    0.14 * (std::f32::consts::TAU * 165.0 * t).sin()
+                        + 0.09 * (std::f32::consts::TAU * 330.0 * t).sin()
+                        + 0.06 * (std::f32::consts::TAU * 660.0 * t).sin()
+                } else {
+                    0.0
+                };
+                *x = 0.004 * n + voice;
+            }
+            ns.process(&mut blk, &s);
+            assert!(blk.iter().all(|v| v.is_finite()));
+            // DFN3 must never pump norm_gain above unity
+            assert!((ns.norm_gain - 1.0).abs() < 1e-6);
+            if (60..95).contains(&f) {
+                noise_out_sq += blk.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>();
+                noise_n += BLOCK;
+            }
+            if f == 104 {
+                onset_rms = (blk.iter().map(|&v| v * v).sum::<f32>() / BLOCK as f32).sqrt();
+            }
+        }
+        let noise_rms = (noise_out_sq / noise_n as f64).sqrt() as f32;
+        assert!(noise_rms < 0.001, "DFN3 failed to suppress steady noise with continuous thresholds: {noise_rms}");
+        assert!(onset_rms > 0.02, "DFN3 swallowed speech onset after room noise: onset_rms={onset_rms}");
+    }
+
+    #[test]
+    fn dc_blocker_protects_dfn3_and_noise_print_from_usb_dc_offset() {
+        // Simulate a USB mic with a large -19 dBFS (0.11) constant DC bias + quiet room noise.
+        let dc = 0.11f32;
+        let mut s = ChainSettings::default();
+        s.noise.enabled = true;
+        s.noise.engine = DenoiserEngine::DeepFilterNet3;
+        s.highpass.enabled = false; // verify DC is removed even BEFORE/WITHOUT High-Pass
+        let mut chain = Chain::new(s);
+        let mut rng = 0xCAFE_BABEu32;
+        let mut blk = [0.0f32; BLOCK];
+        let mut last_m = ChainMeters::default();
+        for _ in 0..80 {
+            for x in &mut blk {
+                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                let n = ((rng >> 8) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0;
+                *x = dc + 0.002 * n;
+            }
+            last_m = chain.process(&mut blk);
+        }
+        // Without DC blocking, 0.11 DC pins DFN3 VAD at 1.00 (100%); with DC blocking it drops near 0.
+        assert!(last_m.vad < 0.25, "USB DC offset falsely pinned DFN3 VAD high: vad={}", last_m.vad);
+        let mean_out = blk.iter().copied().sum::<f32>() / BLOCK as f32;
+        assert!(mean_out.abs() < 1e-3, "DC offset leaked through chain: mean_out={mean_out}");
+
+        // Legacy DC-contaminated noise_profile must have bin 0 cleared and bins 1..=2 clamped
+        let mut legacy = vec![0.2f32; NOISE_PRINT_BINS];
+        legacy[0] = 35.0;
+        legacy[1] = 14.0;
+        legacy[2] = 2.5;
+        legacy[3] = 0.4;
+        let mut sp = SpectralProcessor::default();
+        sp.set_profile(Some(&legacy), Some(0.0));
+        assert_eq!(sp.profile[0], 0.0);
+        assert!(sp.profile[1] <= 0.41 && sp.profile[2] <= 0.41);
     }
 }
