@@ -829,24 +829,48 @@ impl Default for AppConfig {
     }
 }
 
-/// Config and presets live next to the executable, so the app never writes outside its own folder.
-pub fn app_dir() -> PathBuf {
+/// Directory containing the running executable.
+pub fn exe_dir() -> PathBuf {
     std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|p| p.to_path_buf()))
         .unwrap_or_else(|| PathBuf::from("."))
 }
+
+/// Portable mode is active whenever `mic_filter_config.json` or `portable.txt`
+/// sits next to the executable. Otherwise app data lives cleanly in `%LOCALAPPDATA%\Mic Filter`
+/// so users can run `MicFilter.exe` directly from Desktop or Downloads without extra files beside it.
+pub fn is_portable_mode() -> bool {
+    let dir = exe_dir();
+    dir.join("mic_filter_config.json").exists() || dir.join("portable.txt").exists()
+}
+
+/// Active directory for config, presets, backups, and exported mic-check recordings.
+pub fn data_dir() -> PathBuf {
+    if is_portable_mode() {
+        return exe_dir();
+    }
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let p = PathBuf::from(local);
+        if !p.as_os_str().is_empty() {
+            return p.join("Mic Filter");
+        }
+    }
+    exe_dir()
+}
+
 pub fn config_path() -> PathBuf {
-    app_dir().join("mic_filter_config.json")
+    data_dir().join("mic_filter_config.json")
 }
 pub fn presets_dir() -> PathBuf {
-    app_dir().join("presets")
+    data_dir().join("presets")
 }
 pub fn backups_dir() -> PathBuf {
-    app_dir().join("backups")
+    data_dir().join("backups")
 }
 pub fn recordings_dir() -> PathBuf {
-    app_dir().join("recordings")
+    data_dir().join("recordings")
 }
 
 /// Find the first unused `<prefix>_NNN<suffix>` path inside `dir`.
@@ -965,8 +989,10 @@ impl AppConfig {
         c
     }
     pub fn save(&self) -> Result<(), String> {
+        let dir = data_dir();
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let s = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(config_path(), s).map_err(|e| e.to_string())
+        std::fs::write(dir.join("mic_filter_config.json"), s).map_err(|e| e.to_string())
     }
 }
 

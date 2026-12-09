@@ -1,6 +1,6 @@
 [package]
 name = "mic_filter"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 description = "Real-time microphone filter chain with noise suppression and selectable input/output devices"
 
@@ -29,6 +29,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
+    "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_UI_Controls",
     "Win32_UI_Input_KeyboardAndMouse",

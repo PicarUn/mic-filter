@@ -484,12 +484,13 @@ pub struct MicFilterApp {
     sec_appearance_open: bool,
     sec_backup_open: bool,
     sec_updates_open: bool,
-    // Auto-updater (GitHub Releases + SHA-256 + Update & Restart)
+    // Auto-updater (GitHub Releases + SHA-256 + Update & Restart) & Windows startup state
     updater: UpdateManager,
     startup_update_at: Option<Instant>,
     update_banner_dismissed_ver: Option<String>,
     update_notified_ver: Option<String>,
     show_release_notes: Option<ReleaseInfo>,
+    start_with_windows: bool,
     // Desktop Gadget Mini-Mode
     mini_mode: bool,
     pre_mini_size: [f32; 2],
@@ -683,6 +684,7 @@ impl MicFilterApp {
             update_banner_dismissed_ver: None,
             update_notified_ver: None,
             show_release_notes: None,
+            start_with_windows: sys_win::get_start_with_windows(),
             mini_mode: false,
             pre_mini_size,
             sys,
@@ -2343,6 +2345,7 @@ impl MicFilterApp {
         let mut do_stop = false;
         let mut set_raw: Option<bool> = None;
         let mut export_wav: Option<bool> = None; // Some(filtered)
+        let mut do_open_rec = false;
         let mut do_clear = false;
 
         let th = pal(ui);
@@ -2384,10 +2387,20 @@ impl MicFilterApp {
             {
                 export_wav = Some(false);
             }
+            if aero_button(ui, "Open Folder", BtnIcon::None, BtnTone::Neutral, false, 84.0)
+                .on_hover_text("Open the recordings folder in File Explorer")
+                .clicked()
+            {
+                do_open_rec = true;
+            }
             if aero_button(ui, "Clear", BtnIcon::None, BtnTone::Neutral, false, 52.0).clicked() {
                 do_clear = true;
             }
         });
+
+        if do_open_rec {
+            sys_win::open_folder(&recordings_dir());
+        }
 
         if do_loop {
             self.calib = CalibState::Idle;
@@ -2614,7 +2627,7 @@ impl MicFilterApp {
 
             ui.add_space(5.0);
             let bak_badge = if self.backups.is_empty() {
-                String::new()
+                "Folder".to_string()
             } else {
                 format!("{} backup(s)", self.backups.len())
             };
@@ -2922,6 +2935,22 @@ impl MicFilterApp {
             }
         });
         ui.checkbox(&mut self.config.minimize_button_to_tray, "Minimize button sends to tray");
+        let prev_startup = self.start_with_windows;
+        ui.checkbox(&mut self.start_with_windows, "Start with Windows")
+            .on_hover_text("Automatically launch Mic Filter when you sign into Windows (uses your current exe path, no admin needed).");
+        if self.start_with_windows != prev_startup {
+            match sys_win::set_start_with_windows(self.start_with_windows) {
+                Ok(()) => self.show_notice(if self.start_with_windows {
+                    "Mic Filter will now start automatically with Windows."
+                } else {
+                    "Removed Mic Filter from Windows startup."
+                }),
+                Err(e) => {
+                    self.start_with_windows = prev_startup;
+                    self.error = Some(e);
+                }
+            }
+        }
         ui.checkbox(&mut self.config.start_minimized, "Start minimized to tray");
         ui.checkbox(&mut self.config.tray_notifications, "Tray notification on mic disconnect");
         ui.checkbox(&mut self.config.sound_cues, "Play subtle chime on Mute / Bypass")
@@ -3014,9 +3043,23 @@ impl MicFilterApp {
     }
 
     fn backup_reset_ui(&mut self, ui: &mut Ui) {
+        let th = pal(ui);
+        let dir = data_dir();
+        let dir_str = dir.display().to_string();
+        let mode_lbl = if is_portable_mode() {
+            "Storage: Portable (next to MicFilter.exe)"
+        } else {
+            "Storage: %LOCALAPPDATA%\\Mic Filter"
+        };
         ui.horizontal(|ui| {
-            if aero_button(ui, "Export Backup", BtnIcon::None, BtnTone::Neutral, false, 118.0)
-                .on_hover_text("Export full settings (devices, hotkeys, filter chain, appearance) to backups\\ inside Mic Filter")
+            if aero_button(ui, "Open Data Folder", BtnIcon::None, BtnTone::Blue, false, 128.0)
+                .on_hover_text(format!("Open folder containing config, presets, backups, and recordings:\n{dir_str}"))
+                .clicked()
+            {
+                sys_win::open_folder(&dir);
+            }
+            if aero_button(ui, "Export Backup", BtnIcon::None, BtnTone::Neutral, false, 114.0)
+                .on_hover_text(format!("Export full settings (devices, hotkeys, filter chain, appearance) to {dir_str}\\backups"))
                 .clicked()
             {
                 match export_settings_backup(&self.config) {
@@ -3030,6 +3073,10 @@ impl MicFilterApp {
                     Err(e) => self.error = Some(format!("Could not export backup: {e}")),
                 }
             }
+        });
+        ui.label(RichText::new(mode_lbl).color(th.text_muted).size(10.5));
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
             if !self.confirm_factory_reset {
                 if aero_button(ui, "Factory Reset", BtnIcon::None, BtnTone::Neutral, false, 110.0)
                     .on_hover_text("Reset all settings, hotkeys, and filter chain back to defaults")

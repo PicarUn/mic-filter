@@ -167,6 +167,10 @@ mod imp {
     };
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+        HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+    };
     use windows_sys::Win32::System::Threading::{
         CreateMutexW, GetCurrentProcessId, OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
     };
@@ -259,6 +263,85 @@ mod imp {
             let verb = wide("open");
             let target = wide(url);
             ShellExecuteW(null_mut(), verb.as_ptr(), target.as_ptr(), null(), null(), SW_SHOWNORMAL);
+        }
+    }
+
+    /// Create `path` if needed and open it directly in Windows File Explorer.
+    pub fn open_folder(path: &std::path::Path) {
+        let _ = std::fs::create_dir_all(path);
+        let Some(s) = path.to_str() else {
+            return;
+        };
+        unsafe {
+            let verb = wide("open");
+            let target = wide(s);
+            ShellExecuteW(null_mut(), verb.as_ptr(), target.as_ptr(), null(), null(), SW_SHOWNORMAL);
+        }
+    }
+
+    const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    const RUN_VALUE: &str = "MicFilter";
+
+    /// Check whether Mic Filter is registered to launch automatically at Windows login (HKCU Run).
+    pub fn get_start_with_windows() -> bool {
+        unsafe {
+            let subkey = wide(RUN_SUBKEY);
+            let mut key: HKEY = null_mut();
+            if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut key) != 0 {
+                return false;
+            }
+            let val = wide(RUN_VALUE);
+            let mut ty = 0u32;
+            let mut len = 0u32;
+            let status = RegQueryValueExW(key, val.as_ptr(), null(), &mut ty, null_mut(), &mut len);
+            RegCloseKey(key);
+            status == 0 && len > 2
+        }
+    }
+
+    /// Enable or disable automatic launch at Windows login under `HKCU\...\Run` (no admin/UAC required).
+    pub fn set_start_with_windows(enable: bool) -> Result<(), String> {
+        unsafe {
+            let subkey = wide(RUN_SUBKEY);
+            let val = wide(RUN_VALUE);
+            let mut key: HKEY = null_mut();
+            if enable {
+                let exe = std::env::current_exe().map_err(|e| format!("Could not locate executable: {e}"))?;
+                let cmd = format!("\"{}\"", exe.display());
+                let data = wide(&cmd);
+                let byte_len = (data.len() * std::mem::size_of::<u16>()) as u32;
+                let st = RegCreateKeyExW(
+                    HKEY_CURRENT_USER,
+                    subkey.as_ptr(),
+                    0,
+                    null(),
+                    REG_OPTION_NON_VOLATILE,
+                    KEY_SET_VALUE,
+                    null(),
+                    &mut key,
+                    null_mut(),
+                );
+                if st != 0 {
+                    return Err(format!("Could not open Windows startup registry key (err {st})."));
+                }
+                let wr = RegSetValueExW(key, val.as_ptr(), 0, REG_SZ, data.as_ptr().cast(), byte_len);
+                RegCloseKey(key);
+                if wr != 0 {
+                    return Err(format!("Could not save startup entry (err {wr})."));
+                }
+            } else {
+                let st = RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_SET_VALUE, &mut key);
+                if st != 0 {
+                    return Ok(());
+                }
+                let del = RegDeleteValueW(key, val.as_ptr());
+                RegCloseKey(key);
+                // ERROR_FILE_NOT_FOUND (2) is fine — already removed
+                if del != 0 && del != 2 {
+                    return Err(format!("Could not remove startup entry (err {del})."));
+                }
+            }
+            Ok(())
         }
     }
 
@@ -1510,6 +1593,13 @@ mod imp {
     pub fn release_single_instance() {}
     pub fn wait_for_pid_exit(_pid: u32, _timeout_ms: u32) {}
     pub fn open_url(_url: &str) {}
+    pub fn open_folder(_path: &std::path::Path) {}
+    pub fn get_start_with_windows() -> bool {
+        false
+    }
+    pub fn set_start_with_windows(_enable: bool) -> Result<(), String> {
+        Err("Start with Windows is only supported on Windows.".into())
+    }
     pub fn clipboard_set_text(_text: &str) -> Result<(), String> {
         Err("Clipboard unavailable on this platform.".into())
     }
@@ -1558,8 +1648,9 @@ mod imp {
 }
 
 pub use imp::{
-    acquire_single_instance, apply_aero_glass, clipboard_get_text, clipboard_set_text, is_main_window_visible,
-    open_url, poll_hotkey_capture, release_single_instance, wait_for_pid_exit, MicVolumeWorker, SystemBridge,
+    acquire_single_instance, apply_aero_glass, clipboard_get_text, clipboard_set_text, get_start_with_windows,
+    is_main_window_visible, open_folder, open_url, poll_hotkey_capture, release_single_instance,
+    set_start_with_windows, wait_for_pid_exit, MicVolumeWorker, SystemBridge,
 };
 
 #[cfg(test)]

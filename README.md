@@ -4,9 +4,9 @@ A Windows desktop app written in Rust that processes your microphone in real tim
 
 ## Download
 
-Grab the latest `MicFilter.exe` from the [Releases](https://github.com/PicarUn/mic-filter/releases) page.
+Grab `MicFilter.exe` from the [Releases](https://github.com/PicarUn/mic-filter/releases) page and double-click it to run.
 
-There is no installer. Put `MicFilter.exe` in its own folder and run it. All config files, presets, backups, and exported test clips stay in that same folder.
+There is no installer and no extra runtime required (the Visual C++ runtime is statically linked). You can run `MicFilter.exe` directly from your Desktop or Downloads folder without creating a folder for it first. Settings, presets, backups, and exported clips are stored in `%LOCALAPPDATA%\Mic Filter` by default, and you can jump straight there with the **Open Data Folder** button in the sidebar. If you prefer portable mode (for example on a USB drive), drop an empty `portable.txt` file next to `MicFilter.exe` and it will store everything beside the executable instead.
 
 ## Features
 
@@ -46,7 +46,7 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 
 ## Files written by the app
 
-Everything is stored next to `MicFilter.exe` (nothing is written to `%APPDATA%`):
+Stored in `%LOCALAPPDATA%\Mic Filter` by default (or next to `MicFilter.exe` when `portable.txt` or `mic_filter_config.json` already exists beside it). Click **Open Data Folder** under **Backup & Reset** in the sidebar to open it in File Explorer:
 
 - `mic_filter_config.json`: current settings and learned room noise fingerprint
 - `presets\*.json`: saved user presets
