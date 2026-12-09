@@ -47,7 +47,7 @@ fn main() -> eframe::Result {
     let cfg = settings::AppConfig::load();
     let start_visible = force_show || !cfg.start_minimized;
     let icon = eframe::egui::IconData {
-        rgba: sys_win::generate_aero_orb_rgba(64, cfg.aero_tint.rgb()),
+        rgba: sys_win::generate_aero_orb_rgba(64, cfg.effective_tint_rgb()),
         width: 64,
         height: 64,
     };

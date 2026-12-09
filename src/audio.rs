@@ -5,8 +5,8 @@
 //!     [Chain, 10 ms blocks] ──┬──► resample to output rate ──► ring ──► output device
 //!                             └──► monitor ring ──► resample ──► monitor headphones
 
-use crate::dsp::{self, db_to_lin, Chain, LoudnessMeter, Resampler, BLOCK, FFT_SIZE, STFT_N};
-use crate::settings::{self, AppConfig, ChainSettings};
+use crate::dsp::{self, db_to_lin, Chain, LoudnessMeter, Resampler, BLOCK, DFN3_DELAY, FFT_SIZE, STFT_N};
+use crate::settings::{self, AppConfig, ChainSettings, DenoiserEngine};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample};
 use std::path::PathBuf;
@@ -18,6 +18,29 @@ const INTERNAL_RATE: u32 = 48_000;
 pub const MAX_RECORD_SECS: usize = 15;
 const MAX_RECORD_SAMPLES: usize = INTERNAL_RATE as usize * MAX_RECORD_SECS;
 const NOISE_LEARN_SAMPLES: usize = INTERNAL_RATE as usize * 2; // 2 seconds of room noise
+/// 0.3s settle (ignores mouse-click release) + 2.0s clean quiet measurement.
+pub const CALIB_QUIET_SAMPLES: usize = (INTERNAL_RATE as usize * 23) / 10;
+/// Active talking duration collected during Step 2 before completing analysis.
+pub const CALIB_VOICE_TARGET_ACTIVE: usize = (INTERNAL_RATE as usize * 35) / 10;
+/// Hard ceiling on total samples buffered during Step 2 (12s safety cap).
+const CALIB_VOICE_MAX_SAMPLES: usize = INTERNAL_RATE as usize * 12;
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CalibCapMode {
+    Idle = 0,
+    Quiet = 1,
+    Voice = 2,
+}
+impl CalibCapMode {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Quiet,
+            2 => Self::Voice,
+            _ => Self::Idle,
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Small lock-free helpers
@@ -128,6 +151,186 @@ impl SpectrumTap {
     }
 }
 
+/// Detects genuine hardware/ADC clipping (consecutive flat-topped samples or dense rail hits)
+/// while ignoring isolated 1-2 sample transient spikes that are not audible distortion.
+#[derive(Default)]
+pub struct ClipDetector {
+    consec: usize,
+    recent_hard: u32,
+    window_samples: usize,
+}
+
+impl ClipDetector {
+    /// Threshold for consecutive flat-topped rail samples (-0.043 dBFS).
+    pub const RAIL_CONSEC: f32 = 0.995;
+    /// Threshold for repeated hard full-scale rail hits (-0.017 dBFS).
+    pub const RAIL_HARD: f32 = 0.998;
+    /// Rolling window (~250 ms at 48 kHz) for counting repeated hard rail hits.
+    const HARD_WINDOW_SAMPLES: usize = 12_000;
+
+    /// Feed a slice of raw mono samples (`-1.0..=1.0`).
+    /// Returns the number of clipped samples detected if true clipping occurred in this slice,
+    /// or `0` if clean (isolated 1-2 sample spikes are ignored).
+    pub fn feed(&mut self, samples: &[f32]) -> usize {
+        let mut max_run = 0usize;
+        let mut total_rail = 0usize;
+        let mut triggered_hard = false;
+        for &v in samples {
+            let a = v.abs();
+            if a >= Self::RAIL_CONSEC {
+                self.consec += 1;
+                total_rail += 1;
+                if self.consec > max_run {
+                    max_run = self.consec;
+                }
+                if a >= Self::RAIL_HARD {
+                    self.recent_hard = self.recent_hard.saturating_add(1);
+                    if self.recent_hard >= 6 {
+                        triggered_hard = true;
+                    }
+                }
+            } else {
+                self.consec = 0;
+            }
+            self.window_samples += 1;
+            if self.window_samples >= Self::HARD_WINDOW_SAMPLES {
+                self.window_samples = 0;
+                // Decay window count cleanly so sparse clicks seconds apart never accumulate.
+                self.recent_hard /= 2;
+            }
+        }
+        if max_run >= 3 {
+            total_rail.max(max_run)
+        } else if triggered_hard {
+            self.recent_hard = 0;
+            self.window_samples = 0;
+            total_rail.max(6)
+        } else {
+            0
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.consec = 0;
+        self.recent_hard = 0;
+        self.window_samples = 0;
+    }
+}
+
+/// Actionable microphone gain recommendation produced when genuine input clipping occurs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClipAdvice {
+    /// Suggested Windows OS microphone volume percentage (`10..=80`), strictly lower than
+    /// the current Windows level whenever lowering the OS slider is still meaningful.
+    pub suggested_os_pct: Option<f32>,
+    /// True when Windows OS mic is already `<= 45%` yet the signal still clips (indicating
+    /// a physical gain knob on the mic/interface, Windows Mic Boost, or very close distance).
+    pub likely_hardware_gain: bool,
+    /// Clear explanation telling the user what level to try and where to adjust it.
+    pub summary: String,
+}
+
+/// Recommend a safer Windows microphone level (and hardware preamp guidance when OS gain is already low)
+/// based on the live Windows OS mic percentage, active AC speech RMS during clipping, and clip count.
+pub fn recommend_mic_level_for_clip(
+    current_os_pct: Option<f32>,
+    clip_rms_db: f32,
+    clip_events: u32,
+) -> ClipAdvice {
+    let heavy = clip_rms_db > -16.0 || clip_events >= 3;
+    let moderate = clip_rms_db > -24.0 || clip_events >= 2;
+
+    if let Some(raw_cur) = current_os_pct.filter(|v| v.is_finite()) {
+        let cur = raw_cur.clamp(1.0, 100.0).round();
+        let likely_hardware_gain = cur <= 45.0;
+
+        if likely_hardware_gain {
+            if cur <= 15.0 {
+                return ClipAdvice {
+                    suggested_os_pct: None,
+                    likely_hardware_gain: true,
+                    summary: format!(
+                        "Input clipping (0 dBFS) even at {cur:.0}% Windows mic — clipping is happening before Windows. Lower your mic's physical gain dial, disable Mic Boost in Sound Panel, or step slightly back."
+                    ),
+                };
+            }
+            let drop = if heavy {
+                15.0
+            } else if cur >= 30.0 {
+                10.0
+            } else {
+                5.0
+            };
+            let raw_target = (cur - drop).max(10.0);
+            let mut target = (raw_target / 5.0).floor() * 5.0;
+            if target >= cur {
+                target = (cur - 5.0).max(10.0);
+            }
+            target = target.clamp(10.0, 40.0);
+            return ClipAdvice {
+                suggested_os_pct: Some(target),
+                likely_hardware_gain: true,
+                summary: format!(
+                    "Input clipping (0 dBFS) even at {cur:.0}% Windows mic — try ~{target:.0}% in Windows, and lower your mic's physical gain dial (or turn off Mic Boost in Sound Panel)."
+                ),
+            };
+        }
+
+        let drop = if cur >= 80.0 {
+            if heavy {
+                25.0
+            } else if moderate {
+                20.0
+            } else {
+                15.0
+            }
+        } else if heavy {
+            20.0
+        } else if moderate {
+            15.0
+        } else {
+            10.0
+        };
+        let raw_target = (cur - drop).max(15.0);
+        let mut target = (raw_target / 5.0).round() * 5.0;
+        if target >= cur {
+            target = (cur - 5.0).max(15.0);
+        }
+        target = target.clamp(15.0, 80.0);
+        ClipAdvice {
+            suggested_os_pct: Some(target),
+            likely_hardware_gain: false,
+            summary: format!(
+                "Input clipping (0 dBFS) at {cur:.0}% Windows mic — try ~{target:.0}% for clean headroom (filters cannot fix hardware clipping)."
+            ),
+        }
+    } else {
+        ClipAdvice {
+            suggested_os_pct: None,
+            likely_hardware_gain: false,
+            summary: "Input clipping (0 dBFS) — lower your Windows mic level (try ~65–75%) or turn down your mic's physical gain dial (aim for peaks around -6 to -3 dB).".into(),
+        }
+    }
+}
+
+/// Compute DC-removed AC RMS for a slice of audio samples so a USB ADC DC offset
+/// does not inflate loudness or noise-floor measurements.
+pub fn ac_rms(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let mean = samples.iter().copied().sum::<f32>() / samples.len() as f32;
+    let var = samples
+        .iter()
+        .map(|&x| {
+            let d = x - mean;
+            d * d
+        })
+        .sum::<f32>()
+        / samples.len() as f32;
+    var.sqrt()
+}
+
 // ---------------------------------------------------------------------------
 // Recorder / mic-check looper state
 // ---------------------------------------------------------------------------
@@ -178,6 +381,19 @@ pub struct Shared {
     np_buf: Mutex<Vec<f32>>,
     np_len: AtomicUsize,
 
+    // smart auto-calibrate 48 kHz raw pre-gain capture (quiet + speech-triggered voice)
+    calib_mode: AtomicU8,
+    calib_quiet_ready: AtomicBool,
+    calib_voice_ready: AtomicBool,
+    calib_voice_started: AtomicBool,
+    calib_quiet_buf: Mutex<Vec<f32>>,
+    calib_voice_buf: Mutex<Vec<f32>>,
+    calib_quiet_len: AtomicUsize,
+    calib_voice_active: AtomicUsize,
+    calib_voice_tail: AtomicUsize,
+    calib_voice_thresh_lin: AtomicF32,
+    calib_clipped_samples: AtomicUsize,
+
     // spectrum taps (pre-chain and post-chain at 48 kHz)
     pub pre_tap: SpectrumTap,
     pub post_tap: SpectrumTap,
@@ -186,14 +402,19 @@ pub struct Shared {
     pub input_peak: AtomicF32,
     pub input_rms: AtomicF32,
     pub input_clipped: AtomicBool,
+    pub input_clip_events: AtomicU32,
+    pub input_clip_rms: AtomicF32,
     pub output_peak: AtomicF32,
     pub output_rms: AtomicF32,
     pub lufs_momentary: AtomicF32,
     pub lufs_short_term: AtomicF32,
     pub vad: AtomicF32,
+    pub declick_red: AtomicF32,
+    pub deplosive_red: AtomicF32,
     pub expander_red: AtomicF32,
     pub expander_in: AtomicF32,
     pub deesser_red: AtomicF32,
+    pub debreath_red: AtomicF32,
     pub compressor_red: AtomicF32,
     pub compressor_in: AtomicF32,
     pub leveler_db: AtomicF32,
@@ -232,19 +453,35 @@ impl Shared {
             np_ready: AtomicBool::new(false),
             np_buf: Mutex::new(Vec::new()),
             np_len: AtomicUsize::new(0),
+            calib_mode: AtomicU8::new(CalibCapMode::Idle as u8),
+            calib_quiet_ready: AtomicBool::new(false),
+            calib_voice_ready: AtomicBool::new(false),
+            calib_voice_started: AtomicBool::new(false),
+            calib_quiet_buf: Mutex::new(Vec::new()),
+            calib_voice_buf: Mutex::new(Vec::new()),
+            calib_quiet_len: AtomicUsize::new(0),
+            calib_voice_active: AtomicUsize::new(0),
+            calib_voice_tail: AtomicUsize::new(0),
+            calib_voice_thresh_lin: AtomicF32::default(),
+            calib_clipped_samples: AtomicUsize::new(0),
             pre_tap: SpectrumTap::default(),
             post_tap: SpectrumTap::default(),
             input_peak: AtomicF32::default(),
             input_rms: AtomicF32::default(),
             input_clipped: AtomicBool::new(false),
+            input_clip_events: AtomicU32::new(0),
+            input_clip_rms: AtomicF32::default(),
             output_peak: AtomicF32::default(),
             output_rms: AtomicF32::default(),
             lufs_momentary: AtomicF32::default(),
             lufs_short_term: AtomicF32::default(),
             vad: AtomicF32::default(),
+            declick_red: AtomicF32::default(),
+            deplosive_red: AtomicF32::default(),
             expander_red: AtomicF32::default(),
             expander_in: AtomicF32::default(),
             deesser_red: AtomicF32::default(),
+            debreath_red: AtomicF32::default(),
             compressor_red: AtomicF32::default(),
             compressor_in: AtomicF32::default(),
             leveler_db: AtomicF32::default(),
@@ -266,12 +503,12 @@ impl Shared {
     }
 
     pub fn publish(&self, chain: &ChainSettings) {
-        *self.settings.lock().unwrap() = *chain;
+        *self.settings.lock().unwrap_or_else(|e| e.into_inner()) = *chain;
         self.version.fetch_add(1, Ordering::Release);
     }
 
     pub fn publish_noise_profile(&self, prof: Option<Vec<f32>>, profile_gain_db: Option<f32>) {
-        *self.noise_profile.lock().unwrap() = prof.map(|p| (p, profile_gain_db));
+        *self.noise_profile.lock().unwrap_or_else(|e| e.into_inner()) = prof.map(|p| (p, profile_gain_db));
         self.noise_profile_ver.fetch_add(1, Ordering::Release);
     }
 
@@ -319,6 +556,96 @@ impl Shared {
         }
         self.publish_noise_profile(Some(prof.clone()), Some(0.0));
         Some(Ok(prof))
+    }
+
+    pub fn start_calib_quiet(&self) {
+        self.calib_mode.store(CalibCapMode::Idle as u8, Ordering::Release);
+        self.calib_quiet_ready.store(false, Ordering::Release);
+        self.calib_voice_ready.store(false, Ordering::Release);
+        self.calib_voice_started.store(false, Ordering::Release);
+        self.calib_quiet_len.store(0, Ordering::Relaxed);
+        self.calib_voice_active.store(0, Ordering::Relaxed);
+        self.calib_voice_tail.store(0, Ordering::Relaxed);
+        self.calib_clipped_samples.store(0, Ordering::Relaxed);
+        if let Ok(mut b) = self.calib_quiet_buf.lock() {
+            b.clear();
+            b.reserve(CALIB_QUIET_SAMPLES);
+        }
+        if let Ok(mut b) = self.calib_voice_buf.lock() {
+            b.clear();
+        }
+        self.calib_mode.store(CalibCapMode::Quiet as u8, Ordering::Release);
+    }
+
+    pub fn start_calib_voice(&self, speech_thresh_lin: f32) {
+        self.calib_mode.store(CalibCapMode::Idle as u8, Ordering::Release);
+        self.calib_voice_ready.store(false, Ordering::Release);
+        self.calib_voice_started.store(false, Ordering::Release);
+        self.calib_voice_active.store(0, Ordering::Relaxed);
+        self.calib_voice_tail.store(0, Ordering::Relaxed);
+        self.calib_clipped_samples.store(0, Ordering::Relaxed);
+        self.calib_voice_thresh_lin.store(speech_thresh_lin.clamp(1e-5, 0.25));
+        if let Ok(mut b) = self.calib_voice_buf.lock() {
+            b.clear();
+            b.reserve(CALIB_VOICE_TARGET_ACTIVE + INTERNAL_RATE as usize * 3);
+        }
+        self.calib_mode.store(CalibCapMode::Voice as u8, Ordering::Release);
+    }
+
+    pub fn stop_calib(&self) {
+        self.calib_mode.store(CalibCapMode::Idle as u8, Ordering::Release);
+        self.calib_quiet_ready.store(false, Ordering::Release);
+        self.calib_voice_ready.store(false, Ordering::Release);
+        self.calib_voice_started.store(false, Ordering::Release);
+        self.calib_quiet_len.store(0, Ordering::Relaxed);
+        self.calib_voice_active.store(0, Ordering::Relaxed);
+        self.calib_voice_tail.store(0, Ordering::Relaxed);
+        if let Ok(mut b) = self.calib_quiet_buf.lock() {
+            b.clear();
+            b.shrink_to_fit();
+        }
+        if let Ok(mut b) = self.calib_voice_buf.lock() {
+            b.clear();
+            b.shrink_to_fit();
+        }
+    }
+
+    pub fn calib_quiet_progress(&self) -> (f32, usize) {
+        let len = self.calib_quiet_len.load(Ordering::Relaxed);
+        ((len as f32 / CALIB_QUIET_SAMPLES as f32).clamp(0.0, 1.0), len)
+    }
+
+    pub fn calib_voice_status(&self) -> (bool, f32) {
+        let started = self.calib_voice_started.load(Ordering::Acquire);
+        let active = self.calib_voice_active.load(Ordering::Relaxed);
+        (started, (active as f32 / CALIB_VOICE_TARGET_ACTIVE as f32).clamp(0.0, 1.0))
+    }
+
+    pub fn take_calib_quiet_if_ready(&self) -> Option<Vec<f32>> {
+        if !self.calib_quiet_ready.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        self.calib_quiet_buf.lock().ok().map(|mut b| {
+            let out = b.clone();
+            b.clear();
+            b.shrink_to_fit();
+            out
+        })
+    }
+
+    pub fn take_calib_voice_if_ready(&self, force: bool) -> Option<(Vec<f32>, usize)> {
+        if !force && !self.calib_voice_ready.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        self.calib_mode.store(CalibCapMode::Idle as u8, Ordering::Release);
+        self.calib_voice_ready.store(false, Ordering::Release);
+        let clipped = self.calib_clipped_samples.load(Ordering::Relaxed);
+        self.calib_voice_buf.lock().ok().map(|mut b| {
+            let out = b.clone();
+            b.clear();
+            b.shrink_to_fit();
+            (out, clipped)
+        })
     }
 
     pub fn rec_mode(&self) -> RecMode {
@@ -380,7 +707,14 @@ impl Shared {
             let use_spectral = chain_settings.noise.enabled
                 && dsp::spectral_is_active(&chain_settings.noise, prof.as_ref().map(|(p, _)| p.as_slice()));
             // Compensate for pipeline lookahead latency so Raw and Filtered exports stay aligned.
-            let skip = (if chain_settings.noise.enabled { BLOCK } else { 0 })
+            let nr_delay = if !chain_settings.noise.enabled {
+                0
+            } else if chain_settings.noise.engine == DenoiserEngine::DeepFilterNet3 {
+                DFN3_DELAY
+            } else {
+                BLOCK
+            };
+            let skip = nr_delay
                 + (if use_spectral { STFT_N } else { 0 })
                 + (if chain_settings.expander.enabled {
                     (chain_settings.expander.lookahead_ms.clamp(0.0, 10.0) * 48.0).round() as usize
@@ -392,14 +726,14 @@ impl Shared {
             if let Some((ref p, g)) = prof {
                 chain.set_noise_profile(Some(p.as_slice()), g);
             }
-            let mut full = Vec::with_capacity(orig_len + skip + BLOCK);
+            let mut full = Vec::with_capacity(orig_len + skip + BLOCK * 2);
             for chunk in samples.chunks(BLOCK) {
                 let mut block = [0.0f32; BLOCK];
                 block[..chunk.len()].copy_from_slice(chunk);
                 chain.process(&mut block);
-                full.extend_from_slice(&block[..chunk.len()]);
+                full.extend_from_slice(&block);
             }
-            // Flush trailing latency samples out of RNNoise / Limiter delay lines
+            // Flush trailing latency samples out of RNNoise / DeepFilterNet3 / Limiter delay lines
             let flush_blocks = skip.div_ceil(BLOCK);
             for _ in 0..flush_blocks {
                 let mut block = [0.0f32; BLOCK];
@@ -445,6 +779,7 @@ pub struct DeviceEntry {
     pub id: String,
     pub name: String,
     pub channels: u16,
+    pub sample_rate: u32,
     pub is_default: bool,
 }
 
@@ -452,9 +787,9 @@ fn entry(d: &cpal::Device, input: bool, default_id: Option<&str>) -> Option<Devi
     let id = d.id().ok()?.to_string();
     let name = d.description().map(|x| x.name().to_string()).unwrap_or_else(|_| id.clone());
     let cfg = if input { d.default_input_config() } else { d.default_output_config() };
-    let channels = cfg.map(|c| c.channels()).unwrap_or(0);
+    let (channels, sample_rate) = cfg.map(|c| (c.channels(), c.sample_rate())).unwrap_or((0, 0));
     let is_default = default_id == Some(id.as_str());
-    Some(DeviceEntry { id, name, channels, is_default })
+    Some(DeviceEntry { id, name, channels, sample_rate, is_default })
 }
 
 pub fn default_device_ids() -> (Option<String>, Option<String>) {
@@ -536,7 +871,7 @@ impl Engine {
         self.monitor_info = None;
         self.shared.monitor_ring.clear();
         self.shared.monitor_failed.store(false, Ordering::Release);
-        *self.shared.monitor_error.lock().unwrap() = None;
+        *self.shared.monitor_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
 
         let host = cpal::default_host();
         let dev = find_device(&host, device_id, false)?;
@@ -612,6 +947,8 @@ struct Processor {
     seen_prof_ver: u64,
     last_raw_override: bool,
     dsp_load_smooth: f32,
+    clip_det: ClipDetector,
+    calib_clip_det: ClipDetector,
     ring: Arc<Ring>,
 }
 
@@ -627,19 +964,22 @@ impl Processor {
         if frames > 0 {
             self.shared.in_callback_ms.store(frames as f32 * 1000.0 / self.in_rate);
         }
-        let mut raw_clip = false;
         for frame in data.chunks(ch) {
             let v = match self.pick_channel {
                 Some(c) if c < frame.len() => frame[c].to_sample::<f32>(),
                 _ => frame.iter().map(|s| s.to_sample::<f32>()).sum::<f32>() / frame.len() as f32,
             };
-            if v.abs() >= 0.99 {
-                raw_clip = true;
-            }
             self.mono.push(v);
         }
-        if raw_clip && self.shared.rec_mode() != RecMode::Looping {
-            self.shared.input_clipped.store(true, Ordering::Release);
+        if self.shared.rec_mode() != RecMode::Looping {
+            if self.clip_det.feed(&self.mono) > 0 {
+                let rms = ac_rms(&self.mono);
+                self.shared.input_clip_rms.fetch_max(rms);
+                self.shared.input_clip_events.fetch_add(1, Ordering::Relaxed);
+                self.shared.input_clipped.store(true, Ordering::Release);
+            }
+        } else {
+            self.clip_det.reset();
         }
 
         self.to_internal.process(&self.mono, &mut self.pending);
@@ -706,10 +1046,64 @@ impl Processor {
         }
 
         let in_peak = block.iter().fold(0f32, |a, x| a.max(x.abs()));
-        let in_rms = (block.iter().map(|x| x * x).sum::<f32>() / BLOCK as f32).sqrt();
+        let in_rms = ac_rms(block);
         sh.input_peak.fetch_max(in_peak);
         sh.input_rms.fetch_max(in_rms);
         sh.pre_tap.push(block);
+
+        // Smart Auto-Calibrate 48 kHz raw pre-gain capture (zero-cost single atomic check when idle)
+        match CalibCapMode::from_u8(sh.calib_mode.load(Ordering::Acquire)) {
+            CalibCapMode::Idle => {
+                self.calib_clip_det.reset();
+            }
+            CalibCapMode::Quiet => {
+                self.calib_clip_det.reset();
+                if let Ok(mut buf) = sh.calib_quiet_buf.try_lock() {
+                    let rem = CALIB_QUIET_SAMPLES.saturating_sub(buf.len());
+                    let take = rem.min(BLOCK);
+                    buf.extend_from_slice(&block[..take]);
+                    sh.calib_quiet_len.store(buf.len(), Ordering::Relaxed);
+                    if buf.len() >= CALIB_QUIET_SAMPLES {
+                        sh.calib_mode.store(CalibCapMode::Idle as u8, Ordering::Release);
+                        sh.calib_quiet_ready.store(true, Ordering::Release);
+                    }
+                }
+            }
+            CalibCapMode::Voice => {
+                let thresh = sh.calib_voice_thresh_lin.load();
+                let above = in_rms >= thresh;
+                if above {
+                    sh.calib_voice_started.store(true, Ordering::Release);
+                    sh.calib_voice_tail.store(18, Ordering::Relaxed); // 180 ms syllable tail
+                }
+                if sh.calib_voice_started.load(Ordering::Acquire) {
+                    let clips = self.calib_clip_det.feed(block);
+                    if clips > 0 {
+                        sh.calib_clipped_samples.fetch_add(clips, Ordering::Relaxed);
+                    }
+                    if let Ok(mut buf) = sh.calib_voice_buf.try_lock() {
+                        let rem = CALIB_VOICE_MAX_SAMPLES.saturating_sub(buf.len());
+                        let take = rem.min(BLOCK);
+                        buf.extend_from_slice(&block[..take]);
+                        let active_now = if above {
+                            sh.calib_voice_active.fetch_add(take, Ordering::Relaxed) + take
+                        } else {
+                            let tail = sh.calib_voice_tail.load(Ordering::Relaxed);
+                            if tail > 0 {
+                                sh.calib_voice_tail.store(tail - 1, Ordering::Relaxed);
+                                sh.calib_voice_active.fetch_add(take, Ordering::Relaxed) + take
+                            } else {
+                                sh.calib_voice_active.load(Ordering::Relaxed)
+                            }
+                        };
+                        if active_now >= CALIB_VOICE_TARGET_ACTIVE || buf.len() >= CALIB_VOICE_MAX_SAMPLES {
+                            sh.calib_mode.store(CalibCapMode::Idle as u8, Ordering::Release);
+                            sh.calib_voice_ready.store(true, Ordering::Release);
+                        }
+                    }
+                }
+            }
+        }
 
         let pv = sh.noise_profile_ver.load(Ordering::Acquire);
         if pv != self.seen_prof_ver {
@@ -750,16 +1144,19 @@ impl Processor {
         sh.output_peak.fetch_max(out_peak);
         sh.output_rms.fetch_max(out_rms);
         sh.vad.fetch_max(m.vad);
+        sh.declick_red.fetch_max(-m.declick_db);
+        sh.deplosive_red.fetch_max(-m.deplosive_db);
         sh.expander_red.fetch_max(-m.expander_db);
         sh.expander_in.fetch_max(db_to_lin(m.expander_in_db));
         sh.deesser_red.fetch_max(-m.deesser_db);
+        sh.debreath_red.fetch_max(-m.debreath_db);
         sh.compressor_red.fetch_max(-m.compressor_db);
         sh.compressor_in.fetch_max(db_to_lin(m.compressor_in_db));
         sh.leveler_db.store(m.leveler_db);
         sh.limiter_red.fetch_max(-m.limiter_db);
 
         // Push 48 kHz processed audio to both main output ring and optional monitor ring
-        if sh.monitor_active.load(Ordering::Relaxed) {
+        if sh.monitor_active.load(Ordering::Acquire) {
             sh.monitor_ring.push(block);
         }
         self.ring.push(block);
@@ -991,7 +1388,7 @@ where
 
 pub fn start(shared: Arc<Shared>, cfg: &AppConfig) -> Result<Engine, String> {
     // reset run-time status
-    *shared.error.lock().unwrap() = None;
+    *shared.error.lock().unwrap_or_else(|e| e.into_inner()) = None;
     shared.failed.store(false, Ordering::Release);
     shared.underruns.store(0, Ordering::Relaxed);
     shared.monitor_active.store(false, Ordering::Release);
@@ -1011,6 +1408,8 @@ pub fn start(shared: Arc<Shared>, cfg: &AppConfig) -> Result<Engine, String> {
     let out_ch = out_cfg.channels() as usize;
 
     shared.input_clipped.store(false, Ordering::Release);
+    shared.input_clip_events.store(0, Ordering::Relaxed);
+    shared.input_clip_rms.store(0.0);
     shared.leveler_db.store(0.0);
     shared.dsp_load_pct.store(0.0);
     shared.drift_ppm.store(0.0);
@@ -1018,7 +1417,7 @@ pub fn start(shared: Arc<Shared>, cfg: &AppConfig) -> Result<Engine, String> {
     shared.lufs_short_term.store(-70.0);
 
     let ring = Arc::new(Ring::new(INTERNAL_RATE as usize * 2));
-    let chain_settings = *shared.settings.lock().unwrap();
+    let chain_settings = *shared.settings.lock().unwrap_or_else(|e| e.into_inner());
     let mut chain = Chain::new(chain_settings);
     let prof_ver = shared.noise_profile_ver.load(Ordering::Acquire);
     if let Ok(p) = shared.noise_profile.lock() {
@@ -1042,6 +1441,8 @@ pub fn start(shared: Arc<Shared>, cfg: &AppConfig) -> Result<Engine, String> {
         seen_prof_ver: prof_ver,
         last_raw_override: false,
         dsp_load_smooth: 0.0,
+        clip_det: ClipDetector::default(),
+        calib_clip_det: ClipDetector::default(),
         ring: ring.clone(),
     };
     let player = Player {
@@ -1348,6 +1749,65 @@ mod tests {
         tap.snapshot(&mut snap);
         assert_eq!(snap[0], (3000 - FFT_SIZE) as f32);
         assert_eq!(snap[FFT_SIZE - 1], 2999.0);
+    }
+
+    #[test]
+    fn clip_detector_ignores_single_spikes_and_catches_flat_tops_and_dense_rail_hits() {
+        let mut det = ClipDetector::default();
+        // Isolated 1-2 sample spikes (desk tap / brief transient) must NOT false-alarm
+        let mut sig = vec![0.1f32; 480];
+        sig[50] = 0.996;
+        sig[200] = -1.0;
+        sig[201] = -0.997;
+        assert_eq!(det.feed(&sig), 0, "1-2 sample spikes should not trigger hardware clipping");
+
+        // 3 consecutive flat-topped rail samples spanning a callback boundary MUST trigger
+        det.reset();
+        let mut cb1 = vec![0.0f32; 480];
+        cb1[478] = 0.996;
+        cb1[479] = 0.998;
+        let mut cb2 = vec![0.0f32; 480];
+        cb2[0] = 0.996;
+        assert_eq!(det.feed(&cb1), 0);
+        assert!(det.feed(&cb2) >= 3, "3 consecutive rail samples across callback boundary must trigger");
+
+        // 6 repeated hard rail hits (>= 0.998) within a short window MUST trigger even if non-consecutive
+        det.reset();
+        let mut dense = vec![0.2f32; 960];
+        for k in 0..6 {
+            dense[k * 100] = 0.999;
+        }
+        assert!(det.feed(&dense) >= 6, "dense repeated hard rail hits must trigger");
+    }
+
+    #[test]
+    fn clip_level_advice_never_raises_low_mic_and_flags_hardware_gain() {
+        // User's exact scenario: clipping even at 35% Windows mic!
+        let low = recommend_mic_level_for_clip(Some(35.0), -20.0, 1);
+        assert!(low.likely_hardware_gain);
+        assert_eq!(low.suggested_os_pct, Some(25.0));
+        assert!(low.summary.contains("35%") && low.summary.contains("25%") && low.summary.contains("physical gain"));
+
+        // Very low OS mic (12%): should NOT suggest lower OS %, point to physical gain / Mic Boost
+        let min = recommend_mic_level_for_clip(Some(12.0), -18.0, 2);
+        assert!(min.likely_hardware_gain);
+        assert_eq!(min.suggested_os_pct, None);
+        assert!(min.summary.contains("before Windows"));
+
+        // High OS mic (100%): suggest meaningful reduction into 75-85% headroom range
+        let high = recommend_mic_level_for_clip(Some(100.0), -14.0, 3);
+        assert!(!high.likely_hardware_gain);
+        assert_eq!(high.suggested_os_pct, Some(75.0));
+
+        // Moderate OS mic (85%): strictly lower target
+        let med = recommend_mic_level_for_clip(Some(85.0), -20.0, 1);
+        assert!(!med.likely_hardware_gain);
+        assert!(med.suggested_os_pct.unwrap() < 85.0);
+
+        // Unknown OS mic
+        let none = recommend_mic_level_for_clip(None, -18.0, 1);
+        assert_eq!(none.suggested_os_pct, None);
+        assert!(none.summary.contains("65–75%"));
     }
 
     #[test]

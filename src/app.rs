@@ -98,11 +98,9 @@ struct ThemePalette {
     // Pills / badges / keycaps
     pill_bg: Color32,
     pill_border: Color32,
-    // Collapsible accordion header
+    // Segmented tab / header gradient
     acc_top: Color32,
     acc_bot: Color32,
-    acc_hover_t: Color32,
-    acc_hover_b: Color32,
     // Grip handle lines
     grip_a: Color32,
     grip_b: Color32,
@@ -176,8 +174,6 @@ static LIGHT_PAL: std::sync::LazyLock<ThemePalette> = std::sync::LazyLock::new(|
     pill_border: Color32::from_rgb(184, 204, 226),
     acc_top: Color32::from_rgb(246, 250, 255),
     acc_bot: Color32::from_rgb(232, 240, 250),
-    acc_hover_t: Color32::from_rgb(236, 247, 255),
-    acc_hover_b: Color32::from_rgb(216, 235, 252),
     grip_a: Color32::from_rgb(142, 162, 184),
     grip_b: Color32::from_rgb(255, 255, 255),
     plot_border: Color32::from_rgb(138, 166, 196),
@@ -249,8 +245,6 @@ static DARK_PAL: std::sync::LazyLock<ThemePalette> = std::sync::LazyLock::new(||
     pill_border: Color32::from_rgb(58, 82, 112),
     acc_top: Color32::from_rgb(31, 43, 60),
     acc_bot: Color32::from_rgb(24, 34, 48),
-    acc_hover_t: Color32::from_rgb(40, 58, 82),
-    acc_hover_b: Color32::from_rgb(30, 46, 66),
     grip_a: Color32::from_rgb(96, 120, 148),
     grip_b: Color32::from_rgb(16, 24, 34),
     plot_border: Color32::from_rgb(64, 96, 132),
@@ -273,6 +267,153 @@ const SPEC_W: usize = 160;   // ~5.3 seconds of spectrogram columns
 const SPEC_BINS: usize = 96; // log-spaced vertical frequency bins
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SidebarTab {
+    Chain,
+    Devices,
+    Customize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiagSeverity {
+    Ok,
+    Warn,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiagAction {
+    None,
+    UnmuteMic,
+    SetMicVol(u8),
+    FixOutputVol,
+    EnableAntiAgc,
+    BumpBuffer,
+    SwitchRnNoise,
+    OpenWizard,
+    OpenClassicSound,
+}
+
+#[derive(Clone, Debug)]
+struct DiagItem {
+    title: String,
+    detail: String,
+    severity: DiagSeverity,
+    action: DiagAction,
+    action_label: String,
+}
+
+#[derive(Clone, Debug)]
+struct DiagReport {
+    items: Vec<DiagItem>,
+    running_apps: Vec<&'static str>,
+}
+
+#[derive(Clone, Copy)]
+struct AnalyzerTheme {
+    bg_top: Color32,
+    bg_bot: Color32,
+    grid: Color32,
+    label: Color32,
+    primary: Color32,
+    primary_fill: Color32,
+    secondary: Color32,
+    secondary_fill: Color32,
+    vad_line: Color32,
+    vad_fill: Color32,
+    gr_line: Color32,
+    gr_fill: Color32,
+    limit_line: Color32,
+    limit_fill: Color32,
+}
+
+impl AnalyzerTheme {
+    fn get(p: AnalyzerPalette) -> Self {
+        match p {
+            AnalyzerPalette::AeroSapphire => Self {
+                bg_top: Color32::from_rgb(14, 34, 56),
+                bg_bot: Color32::from_rgb(24, 52, 82),
+                grid: Color32::from_rgba_unmultiplied(130, 172, 214, 48),
+                label: Color32::from_rgb(156, 192, 224),
+                primary: Color32::from_rgb(108, 228, 255),
+                primary_fill: Color32::from_rgba_unmultiplied(64, 206, 255, 40),
+                secondary: Color32::from_rgba_unmultiplied(248, 184, 72, 165),
+                secondary_fill: Color32::from_rgba_unmultiplied(248, 184, 72, 24),
+                vad_line: Color32::from_rgb(104, 244, 134),
+                vad_fill: Color32::from_rgba_unmultiplied(74, 234, 118, 42),
+                gr_line: Color32::from_rgb(255, 202, 74),
+                gr_fill: Color32::from_rgba_unmultiplied(248, 178, 44, 52),
+                limit_line: Color32::from_rgb(255, 102, 102),
+                limit_fill: Color32::from_rgba_unmultiplied(255, 84, 84, 72),
+            },
+            AnalyzerPalette::EmeraldStudio => Self {
+                bg_top: Color32::from_rgb(10, 32, 26),
+                bg_bot: Color32::from_rgb(18, 48, 38),
+                grid: Color32::from_rgba_unmultiplied(110, 194, 164, 45),
+                label: Color32::from_rgb(142, 214, 184),
+                primary: Color32::from_rgb(86, 246, 178),
+                primary_fill: Color32::from_rgba_unmultiplied(52, 226, 152, 40),
+                secondary: Color32::from_rgba_unmultiplied(244, 204, 92, 160),
+                secondary_fill: Color32::from_rgba_unmultiplied(244, 204, 92, 22),
+                vad_line: Color32::from_rgb(138, 255, 148),
+                vad_fill: Color32::from_rgba_unmultiplied(84, 238, 112, 42),
+                gr_line: Color32::from_rgb(255, 194, 76),
+                gr_fill: Color32::from_rgba_unmultiplied(244, 172, 44, 52),
+                limit_line: Color32::from_rgb(255, 104, 108),
+                limit_fill: Color32::from_rgba_unmultiplied(255, 84, 88, 70),
+            },
+            AnalyzerPalette::MidnightObsidian => Self {
+                bg_top: Color32::from_rgb(12, 15, 21),
+                bg_bot: Color32::from_rgb(20, 25, 34),
+                grid: Color32::from_rgba_unmultiplied(140, 158, 184, 38),
+                label: Color32::from_rgb(154, 172, 198),
+                primary: Color32::from_rgb(112, 204, 255),
+                primary_fill: Color32::from_rgba_unmultiplied(74, 176, 248, 38),
+                secondary: Color32::from_rgba_unmultiplied(220, 172, 102, 150),
+                secondary_fill: Color32::from_rgba_unmultiplied(220, 172, 102, 20),
+                vad_line: Color32::from_rgb(92, 236, 152),
+                vad_fill: Color32::from_rgba_unmultiplied(64, 216, 132, 38),
+                gr_line: Color32::from_rgb(252, 186, 82),
+                gr_fill: Color32::from_rgba_unmultiplied(244, 168, 52, 48),
+                limit_line: Color32::from_rgb(252, 98, 104),
+                limit_fill: Color32::from_rgba_unmultiplied(246, 78, 86, 68),
+            },
+            AnalyzerPalette::AmberBroadcast => Self {
+                bg_top: Color32::from_rgb(30, 22, 14),
+                bg_bot: Color32::from_rgb(46, 34, 20),
+                grid: Color32::from_rgba_unmultiplied(216, 174, 118, 44),
+                label: Color32::from_rgb(228, 194, 148),
+                primary: Color32::from_rgb(255, 212, 102),
+                primary_fill: Color32::from_rgba_unmultiplied(246, 184, 62, 42),
+                secondary: Color32::from_rgba_unmultiplied(128, 206, 244, 155),
+                secondary_fill: Color32::from_rgba_unmultiplied(128, 206, 244, 22),
+                vad_line: Color32::from_rgb(154, 238, 114),
+                vad_fill: Color32::from_rgba_unmultiplied(124, 220, 86, 40),
+                gr_line: Color32::from_rgb(255, 146, 68),
+                gr_fill: Color32::from_rgba_unmultiplied(246, 126, 48, 56),
+                limit_line: Color32::from_rgb(255, 92, 88),
+                limit_fill: Color32::from_rgba_unmultiplied(246, 74, 72, 72),
+            },
+            AnalyzerPalette::SunsetNeon => Self {
+                bg_top: Color32::from_rgb(22, 14, 42),
+                bg_bot: Color32::from_rgb(38, 20, 62),
+                grid: Color32::from_rgba_unmultiplied(184, 134, 232, 46),
+                label: Color32::from_rgb(206, 174, 238),
+                primary: Color32::from_rgb(112, 238, 255),
+                primary_fill: Color32::from_rgba_unmultiplied(84, 214, 252, 40),
+                secondary: Color32::from_rgba_unmultiplied(255, 116, 198, 170),
+                secondary_fill: Color32::from_rgba_unmultiplied(255, 116, 198, 28),
+                vad_line: Color32::from_rgb(112, 246, 184),
+                vad_fill: Color32::from_rgba_unmultiplied(82, 234, 164, 42),
+                gr_line: Color32::from_rgb(255, 156, 212),
+                gr_fill: Color32::from_rgba_unmultiplied(246, 122, 196, 52),
+                limit_line: Color32::from_rgb(255, 96, 128),
+                limit_fill: Color32::from_rgba_unmultiplied(255, 76, 112, 72),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HotkeySlot {
     Mute,
     Bypass,
@@ -291,6 +432,7 @@ enum BtnIcon {
     Record,
     Refresh,
     Wand,
+    Shield,
 }
 
 #[derive(Clone, Copy)]
@@ -308,9 +450,12 @@ struct Meters {
     output_peak_db: f32,
     output_rms_db: f32,
     vad: f32,
+    declick: f32,
+    deplosive: f32,
     expander: f32,
     expander_in_db: f32,
     deesser: f32,
+    debreath: f32,
     compressor: f32,
     compressor_in_db: f32,
     limiter: f32,
@@ -323,9 +468,12 @@ impl Default for Meters {
             output_peak_db: -90.0,
             output_rms_db: -90.0,
             vad: 0.0,
+            declick: 0.0,
+            deplosive: 0.0,
             expander: 0.0,
             expander_in_db: -90.0,
             deesser: 0.0,
+            debreath: 0.0,
             compressor: 0.0,
             compressor_in_db: -90.0,
             limiter: 0.0,
@@ -381,20 +529,27 @@ impl History {
 
 enum CalibState {
     Idle,
+    PreCheck {
+        muted: bool,
+        volume_pct: f32,
+        clipping: bool,
+    },
     Noise {
         started: Instant,
         prev_chain: ChainSettings,
-        samples: Vec<f32>,
     },
     Voice {
         started: Instant,
         prev_chain: ChainSettings,
-        noise_db: f32,
-        samples: Vec<f32>,
+        quiet_samples: Vec<f32>,
     },
-    Done {
+    Review {
         prev_chain: ChainSettings,
-        summary: String,
+        analysis: Box<dsp::CalibAnalysis>,
+        sel: dsp::CalibSelection,
+        save_to_slot_b: bool,
+        lock_anti_agc: bool,
+        win_mic_pct: Option<f32>,
     },
 }
 
@@ -463,6 +618,8 @@ pub struct MicFilterApp {
     // Hotkey recorder, input clip warning, auto-refresh, default follow & off-thread Windows mic volume lock
     recording_hotkey: Option<(HotkeySlot, Instant)>,
     input_clip_until: Option<Instant>,
+    input_clip_events: u32,
+    input_clip_rms_db: f32,
     devices_dirty_at: Option<Instant>,
     last_default_poll: Instant,
     last_def_in: Option<String>,
@@ -478,12 +635,10 @@ pub struct MicFilterApp {
     undo_baseline: ChainSettings,
     undo_last_seen: ChainSettings,
     undo_dirty_at: Option<Instant>,
-    // Collapsible sidebar section state
-    sec_presets_open: bool,
-    sec_tray_open: bool,
-    sec_appearance_open: bool,
-    sec_backup_open: bool,
-    sec_updates_open: bool,
+    // Sidebar tab & Audio Diagnostics modal (#13)
+    sidebar_tab: SidebarTab,
+    show_diagnostics: bool,
+    diag_report: Option<DiagReport>,
     // Auto-updater (GitHub Releases + SHA-256 + Update & Restart) & Windows startup state
     updater: UpdateManager,
     startup_update_at: Option<Instant>,
@@ -494,6 +649,7 @@ pub struct MicFilterApp {
     // Desktop Gadget Mini-Mode
     mini_mode: bool,
     pre_mini_size: [f32; 2],
+    last_mini_aot: bool,
     // System tray & live Aero glass state
     sys: SystemBridge,
     visible: bool,
@@ -501,9 +657,10 @@ pub struct MicFilterApp {
     vis_settle_until: Instant,
     quitting: bool,
     glass_reapply: u8,
-    last_glass: (AeroTint, u8, bool, bool),
+    last_glass: ([u8; 3], u8, bool, bool),
     last_dark_mode: bool,
-    last_icon_tint: AeroTint,
+    last_icon_rgb: [u8; 3],
+    last_analyzer_palette: AnalyzerPalette,
     last_logic: Instant,
 }
 
@@ -561,15 +718,16 @@ impl MicFilterApp {
         };
         let sys = SystemBridge::new(cc.egui_ctx.clone(), tray_init);
         let initial_chain = config.chain;
+        let tint_rgb = config.effective_tint_rgb();
         let glass_key = (
-            config.aero_tint,
+            tint_rgb,
             (config.aero_opacity * 100.0).round() as u8,
             config.dark_mode,
             config.aero_blur,
         );
         if start_visible {
             let _ = sys_win::apply_aero_glass(
-                config.aero_tint.rgb(),
+                tint_rgb,
                 config.aero_opacity,
                 config.dark_mode,
                 config.aero_blur,
@@ -661,6 +819,8 @@ impl MicFilterApp {
             wizard_mon,
             recording_hotkey: None,
             input_clip_until: None,
+            input_clip_events: 0,
+            input_clip_rms_db: -90.0,
             devices_dirty_at: None,
             last_default_poll: now,
             last_def_in,
@@ -674,11 +834,9 @@ impl MicFilterApp {
             undo_baseline: initial_chain,
             undo_last_seen: initial_chain,
             undo_dirty_at: None,
-            sec_presets_open: true,
-            sec_tray_open: false,
-            sec_appearance_open: false,
-            sec_backup_open: false,
-            sec_updates_open: false,
+            sidebar_tab: SidebarTab::Chain,
+            show_diagnostics: false,
+            diag_report: None,
             updater,
             startup_update_at,
             update_banner_dismissed_ver: None,
@@ -687,6 +845,7 @@ impl MicFilterApp {
             start_with_windows: sys_win::get_start_with_windows(),
             mini_mode: false,
             pre_mini_size,
+            last_mini_aot: true,
             sys,
             visible: start_visible,
             pending_start_hide,
@@ -695,17 +854,254 @@ impl MicFilterApp {
             glass_reapply,
             last_glass: glass_key,
             last_dark_mode: glass_key.2,
-            last_icon_tint: glass_key.0,
+            last_icon_rgb: tint_rgb,
+            last_analyzer_palette: AnalyzerPalette::AeroSapphire,
             last_logic: now,
         };
+        app.last_mini_aot = app.config.mini_always_on_top;
+        app.last_analyzer_palette = app.config.analyzer_palette;
         if app.config.auto_start {
             app.start();
         }
         app
     }
 
-    fn glass_style(&self) -> ([u8; 3], f32) {
-        (self.config.aero_tint.rgb(), self.config.aero_opacity)
+    fn glass_style(&self) -> ([u8; 3], f32, f32) {
+        (self.config.effective_tint_rgb(), self.config.aero_opacity, self.config.glass_sheen)
+    }
+
+    fn run_diagnostics(&mut self) {
+        self.refresh_devices_and_follow_defaults(false);
+        let mut items: Vec<DiagItem> = Vec::new();
+        let in_dev = self.resolved_input_entry().cloned();
+        let out_dev = self.resolved_output_entry().cloned();
+        let mon_dev = self.resolved_monitor_entry().cloned();
+
+        // 1. Sample Rate Alignment (48 kHz recommended for RNNoise / DeepFilterNet3)
+        let mut mismatches: Vec<String> = Vec::new();
+        if let Some(ref d) = in_dev {
+            if d.sample_rate > 0 && d.sample_rate != 48_000 {
+                mismatches.push(format!("Input ({} Hz)", d.sample_rate));
+            }
+        }
+        if let Some(ref d) = out_dev {
+            if d.sample_rate > 0 && d.sample_rate != 48_000 {
+                mismatches.push(format!("Output ({} Hz)", d.sample_rate));
+            }
+        }
+        if self.config.monitor_enabled {
+            if let Some(ref d) = mon_dev {
+                if d.sample_rate > 0 && d.sample_rate != 48_000 {
+                    mismatches.push(format!("Monitor ({} Hz)", d.sample_rate));
+                }
+            }
+        }
+        if mismatches.is_empty() {
+            items.push(DiagItem {
+                title: "Sample Rate (48 kHz Native)".into(),
+                detail: "Input and output devices match Mic Filter's 48 kHz internal rate (lowest latency, zero resampling).".into(),
+                severity: DiagSeverity::Ok,
+                action: DiagAction::None,
+                action_label: String::new(),
+            });
+        } else {
+            items.push(DiagItem {
+                title: "Sample Rate Mismatch Detected".into(),
+                detail: format!(
+                    "{} not running at 48,000 Hz. Mic Filter resamples automatically, but setting all devices to 48000 Hz in Windows Sound Panel reduces latency and clock drift.",
+                    mismatches.join(", ")
+                ),
+                severity: DiagSeverity::Warn,
+                action: DiagAction::OpenClassicSound,
+                action_label: "Open Sound Panel".into(),
+            });
+        }
+
+        // 2. Physical Microphone Windows Volume & Mute Check (WASAPI)
+        if let Some(vol) = sys_win::get_endpoint_volume_info(self.config.input_device.as_deref(), true) {
+            if vol.muted {
+                items.push(DiagItem {
+                    title: "Microphone is Muted in Windows".into(),
+                    detail: "Your selected microphone is hardware/OS muted inside Windows Sound Settings, so no audio can reach Mic Filter.".into(),
+                    severity: DiagSeverity::Error,
+                    action: DiagAction::UnmuteMic,
+                    action_label: "Unmute Mic Now".into(),
+                });
+            } else if self.input_clip_until.is_some() {
+                let advice = audio::recommend_mic_level_for_clip(
+                    Some(vol.volume_pct),
+                    self.input_clip_rms_db,
+                    self.input_clip_events.max(1),
+                );
+                let (action, action_label) = match advice.suggested_os_pct {
+                    Some(t) => (DiagAction::SetMicVol(t.round().clamp(1.0, 100.0) as u8), format!("Set Mic to {t:.0}%")),
+                    None => (DiagAction::OpenClassicSound, "Open Sound Panel".into()),
+                };
+                items.push(DiagItem {
+                    title: format!("Microphone Input Clipping ({:.0}% OS level)", vol.volume_pct),
+                    detail: advice.summary,
+                    severity: DiagSeverity::Warn,
+                    action,
+                    action_label,
+                });
+            } else if vol.volume_pct < 40.0 {
+                items.push(DiagItem {
+                    title: format!("Windows Mic Level is Low ({:.0}%)", vol.volume_pct),
+                    detail: "Low Windows mic volume can starve noise suppression and distant speech (unless your mic has a high physical gain knob). Raising it to 75–85% usually gives cleaner signal-to-noise.".into(),
+                    severity: DiagSeverity::Warn,
+                    action: DiagAction::SetMicVol(85),
+                    action_label: "Set Mic to 85%".into(),
+                });
+            } else {
+                items.push(DiagItem {
+                    title: format!("Windows Mic Endpoint OK ({:.0}%, unmuted)", vol.volume_pct),
+                    detail: if self.config.mic_vol_lock_enabled {
+                        format!("Anti-AGC Volume Lock is active at {:.0}%.", self.config.mic_vol_lock_pct)
+                    } else {
+                        "Mic is active. Enable Anti-AGC Lock if Discord, Chrome, or Steam ever moves your Windows mic slider.".into()
+                    },
+                    severity: DiagSeverity::Ok,
+                    action: if self.config.mic_vol_lock_enabled { DiagAction::None } else { DiagAction::EnableAntiAgc },
+                    action_label: "Enable Anti-AGC".into(),
+                });
+            }
+        } else {
+            items.push(DiagItem {
+                title: "Windows Mic Endpoint Unavailable".into(),
+                detail: "Could not read Windows endpoint volume for the selected input (device may be unplugged or virtual).".into(),
+                severity: DiagSeverity::Warn,
+                action: DiagAction::OpenClassicSound,
+                action_label: "Open Sound Panel".into(),
+            });
+        }
+
+        // 3. Virtual Cable Routing & Output Mute/Volume Check
+        let has_cable = self.outputs.iter().any(|d| audio::is_virtual_cable_output(&d.name));
+        let routing_to_cable = out_dev.as_ref().is_some_and(|d| audio::is_virtual_cable_output(&d.name));
+        if self.has_feedback_loop() {
+            items.push(DiagItem {
+                title: "Virtual Cable Feedback Loop!".into(),
+                detail: "CABLE Output is selected as Input while VB-Audio Virtual Cable is selected as Output. Select your physical microphone as Input.".into(),
+                severity: DiagSeverity::Error,
+                action: DiagAction::OpenWizard,
+                action_label: "Open Setup Wizard".into(),
+            });
+        } else if !has_cable {
+            items.push(DiagItem {
+                title: "VB-Audio Virtual Cable Not Detected".into(),
+                detail: "To feed cleaned audio into Discord, OBS, or games, install the free VB-Audio Virtual Cable driver and run Setup Wizard.".into(),
+                severity: DiagSeverity::Warn,
+                action: DiagAction::OpenWizard,
+                action_label: "Open Setup Wizard".into(),
+            });
+        } else if !routing_to_cable {
+            items.push(DiagItem {
+                title: "Output Not Routed to Virtual Cable".into(),
+                detail: format!(
+                    "Currently outputting to {}. Use Setup Wizard if you want Discord/OBS to receive Mic Filter via VB-Cable.",
+                    out_dev.as_ref().map(|d| d.name.as_str()).unwrap_or("System default")
+                ),
+                severity: DiagSeverity::Warn,
+                action: DiagAction::OpenWizard,
+                action_label: "Route to VB-Cable".into(),
+            });
+        } else if let Some(ovol) = sys_win::get_endpoint_volume_info(self.config.output_device.as_deref(), false) {
+            if ovol.muted || ovol.volume_pct < 80.0 {
+                items.push(DiagItem {
+                    title: if ovol.muted {
+                        "VB-Cable Output is Muted in Windows!".into()
+                    } else {
+                        format!("VB-Cable Output Volume is Low ({:.0}%)", ovol.volume_pct)
+                    },
+                    detail: "Windows playback volume for VB-Audio Virtual Cable directly scales what Discord/OBS hears. Keep it unmuted at 100%.".into(),
+                    severity: DiagSeverity::Error,
+                    action: DiagAction::FixOutputVol,
+                    action_label: "Fix Cable to 100%".into(),
+                });
+            } else {
+                items.push(DiagItem {
+                    title: format!("Virtual Cable Routing OK ({:.0}%)", ovol.volume_pct),
+                    detail: "VB-Audio Virtual Cable is active, unmuted, and receiving processed audio cleanly.".into(),
+                    severity: DiagSeverity::Ok,
+                    action: DiagAction::None,
+                    action_label: String::new(),
+                });
+            }
+        }
+
+        // 4. Running VoIP / Streaming / Competing DSP App Check
+        let running_apps = sys_win::detect_running_audio_apps();
+        if running_apps.is_empty() {
+            items.push(DiagItem {
+                title: "No Conflicting Audio Apps Detected".into(),
+                detail: "No competing VoIP or DSP processes detected right now.".into(),
+                severity: DiagSeverity::Ok,
+                action: DiagAction::None,
+                action_label: String::new(),
+            });
+        } else {
+            let competing = running_apps.iter().any(|a| {
+                matches!(
+                    *a,
+                    "NVIDIA Broadcast" | "VoiceMeeter" | "SteelSeries Sonar" | "Krisp" | "Elgato Wave Link"
+                )
+            });
+            items.push(DiagItem {
+                title: format!("Detected Active Apps: {}", running_apps.join(", ")),
+                detail: if competing {
+                    "Another audio DSP app is running alongside Mic Filter. Avoid double-filtering your mic (disable noise suppression in the other app or Discord Krisp).".into()
+                } else {
+                    "Remember to pick CABLE Output as your mic in these apps and turn OFF their built-in Krisp / Noise Suppression / AGC so your voice isn't double-processed.".into()
+                },
+                severity: DiagSeverity::Warn,
+                action: DiagAction::None,
+                action_label: String::new(),
+            });
+        }
+
+        // 5. DSP Load, Buffer & Dropout Health
+        let drops = self.shared.underruns.load(Ordering::Relaxed);
+        let cpu = self.shared.dsp_load_pct.load();
+        if self.engine.is_none() {
+            items.push(DiagItem {
+                title: "Audio Engine Stopped".into(),
+                detail: "Click Start in the toolbar to test live latency, CPU load, and dropouts.".into(),
+                severity: DiagSeverity::Warn,
+                action: DiagAction::None,
+                action_label: String::new(),
+            });
+        } else if cpu > 60.0 && self.config.chain.noise.engine == DenoiserEngine::DeepFilterNet3 {
+            items.push(DiagItem {
+                title: format!("High DSP CPU Load ({cpu:.1}%)"),
+                detail: "DeepFilterNet3 is using heavy CPU on this machine. Switching to RNNoise (10 ms) drops CPU load drastically.".into(),
+                severity: DiagSeverity::Warn,
+                action: DiagAction::SwitchRnNoise,
+                action_label: "Switch to RNNoise".into(),
+            });
+        } else if drops > 2 && self.config.buffer_ms < 80.0 {
+            items.push(DiagItem {
+                title: format!("Audio Dropouts Detected ({drops})"),
+                detail: format!("Output buffer is {:.0} ms. Increasing Buffer by +10 ms absorbs scheduling jitter cleanly.", self.config.buffer_ms),
+                severity: DiagSeverity::Warn,
+                action: DiagAction::BumpBuffer,
+                action_label: "Buffer +10 ms".into(),
+            });
+        } else {
+            let (lat, _) = self.estimated_latency();
+            items.push(DiagItem {
+                title: format!("DSP Health OK (~{lat:.0} ms · {cpu:.1}% CPU · {drops} drops)"),
+                detail: format!(
+                    "Engine: {} · Clock drift compensation: {:+.0} ppm.",
+                    self.config.chain.noise.engine.label(),
+                    self.shared.drift_ppm.load()
+                ),
+                severity: DiagSeverity::Ok,
+                action: DiagAction::None,
+                action_label: String::new(),
+            });
+        }
+
+        self.diag_report = Some(DiagReport { items, running_apps });
     }
 
     fn hide_to_tray(&mut self, ctx: &egui::Context) {
@@ -754,6 +1150,30 @@ impl MicFilterApp {
                 self.error = Some(format!("Update failed (original binary kept safely): {e}"));
             }
         }
+    }
+
+    fn clear_clip_warning(&mut self) {
+        self.input_clip_until = None;
+        self.input_clip_events = 0;
+        self.input_clip_rms_db = -90.0;
+        self.shared.input_clipped.store(false, Ordering::Release);
+        self.shared.input_clip_events.store(0, Ordering::Relaxed);
+        self.shared.input_clip_rms.store(0.0);
+    }
+
+    /// Set the selected microphone's Windows OS endpoint volume (and unmute), keeping Anti-AGC
+    /// Volume Lock in sync when enabled so the background guard never reverts the user's own click.
+    fn apply_os_mic_level(&mut self, target_pct: f32) -> Result<f32, String> {
+        let clamped = target_pct.clamp(1.0, 100.0).round();
+        sys_win::fix_endpoint_volume(self.config.input_device.as_deref(), true, Some(clamped))?;
+        if self.config.mic_vol_lock_enabled {
+            self.config.mic_vol_lock_pct = clamped;
+            self.vol_worker
+                .sync(self.config.input_device.as_deref(), true, clamped, true);
+        }
+        self.vol_worker.set_live_pct_hint(clamped);
+        self.clear_clip_warning();
+        Ok(clamped)
     }
 
     fn show_notice(&mut self, msg: impl Into<String>) {
@@ -966,7 +1386,18 @@ impl MicFilterApp {
         let out_cb = self.shared.out_callback_ms.load();
         let buf = self.shared.buffered_ms.load();
         let block = 10.0;
-        let nr = if !self.config.chain.bypass && self.config.chain.noise.enabled { 10.0 } else { 0.0 };
+        let nr = if !self.config.chain.bypass && self.config.chain.noise.enabled {
+            match self.config.chain.noise.engine {
+                DenoiserEngine::RnNoise => 10.0,
+                DenoiserEngine::DeepFilterNet3 => 30.0,
+            }
+        } else {
+            0.0
+        };
+        let nr_label = match self.config.chain.noise.engine {
+            DenoiserEngine::RnNoise => "RNNoise lookahead",
+            DenoiserEngine::DeepFilterNet3 => "DeepFilterNet3 lookahead",
+        };
         let spec_active = !self.config.chain.bypass
             && self.config.chain.noise.enabled
             && dsp::spectral_is_active(&self.config.chain.noise, self.config.noise_profile.as_deref());
@@ -982,7 +1413,7 @@ impl MicFilterApp {
             "Estimated end-to-end latency: {total:.1} ms\n\
              • Input device callback: {in_cb:.1} ms\n\
              • Processing frame: {block:.1} ms\n\
-             • RNNoise lookahead: {nr:.1} ms\n\
+             • {nr_label}: {nr:.1} ms\n\
              • Spectral Noise-Print / De-Reverb: {spec_ms:.1} ms\n\
              • Expander lookahead: {exp_la:.1} ms\n\
              • Limiter lookahead: {lim:.1} ms\n\
@@ -1157,6 +1588,7 @@ impl MicFilterApp {
                     }
                 }
             });
+            self.recording_hotkey = None;
             self.mini_mode = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(vec2(380.0, 148.0)));
@@ -1166,7 +1598,13 @@ impl MicFilterApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos2(mx / z, my / z)));
                 }
             }
-            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+            self.last_mini_aot = self.config.mini_always_on_top;
+            let lvl = if self.config.mini_always_on_top {
+                egui::WindowLevel::AlwaysOnTop
+            } else {
+                egui::WindowLevel::Normal
+            };
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(lvl));
         } else {
             self.mini_mode = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
@@ -1198,6 +1636,7 @@ impl MicFilterApp {
     fn start(&mut self) {
         self.engine = None;
         self.next_reconnect = None;
+        self.diag_report = None;
 
         // Feedback-loop safety guard: prevent routing VB-Audio CABLE Output back into VB-Audio Virtual Cable.
         if self.has_feedback_loop() {
@@ -1235,7 +1674,9 @@ impl MicFilterApp {
         self.want_running = false;
         self.next_reconnect = None;
         self.next_monitor_reconnect = None;
-        self.calib = CalibState::Idle;
+        self.diag_report = None;
+        self.clear_clip_warning();
+        self.cancel_calibration();
         self.shared.stop_loop();
         self.shared.cancel_noise_print_learn();
         self.shared.leveler_db.store(0.0);
@@ -1272,98 +1713,113 @@ impl MicFilterApp {
         }
     }
 
+    fn cancel_calibration(&mut self) {
+        self.shared.stop_calib();
+        self.calib = CalibState::Idle;
+    }
+
     fn start_calibration(&mut self) {
+        // Pre-check Windows mic mute/volume/clipping before calibrating so we never tune around a muted, starved, or clipping OS slider.
+        if let Some(vol) = sys_win::get_endpoint_volume_info(self.config.input_device.as_deref(), true) {
+            let clipping = self.input_clip_until.is_some();
+            if vol.muted || clipping || vol.volume_pct < 35.0 {
+                self.calib = CalibState::PreCheck {
+                    muted: vol.muted,
+                    volume_pct: vol.volume_pct,
+                    clipping,
+                };
+                return;
+            }
+        }
+        self.begin_calibration_capture();
+    }
+
+    fn begin_calibration_capture(&mut self) {
         if self.engine.is_none() {
             self.start();
         }
         if self.engine.is_some() {
             self.shared.stop_loop();
             self.shared.cancel_noise_print_learn();
+            self.shared.start_calib_quiet();
             self.calib = CalibState::Noise {
                 started: Instant::now(),
                 prev_chain: self.config.chain,
-                samples: Vec::with_capacity(128),
             };
         }
     }
 
-    fn step_calibration(&mut self, raw_rms_db: f32) {
-        let now = Instant::now();
-        let next = match &mut self.calib {
-            CalibState::Noise { started, prev_chain, samples } => {
-                if raw_rms_db > -89.0 {
-                    samples.push(raw_rms_db);
-                }
-                if now.duration_since(*started) >= Duration::from_secs(2) {
-                    samples.sort_by(|a, b| a.total_cmp(b));
-                    let noise_db = if samples.is_empty() {
-                        -65.0
-                    } else {
-                        samples[(samples.len() * 85 / 100).min(samples.len() - 1)]
-                    };
-                    Some(CalibState::Voice {
-                        started: now,
-                        prev_chain: *prev_chain,
-                        noise_db,
-                        samples: Vec::with_capacity(180),
-                    })
-                } else {
-                    None
-                }
-            }
-            CalibState::Voice { started, prev_chain, noise_db, samples } => {
-                if raw_rms_db > *noise_db + 3.0 {
-                    samples.push(raw_rms_db);
-                }
-                if now.duration_since(*started) >= Duration::from_secs(3) {
-                    if samples.is_empty() {
-                        self.error = Some("Auto-Calibrate canceled — no voice detected (check that your microphone is unmuted).".into());
-                        Some(CalibState::Idle)
-                    } else {
-                        samples.sort_by(|a, b| a.total_cmp(b));
-                        let voice_db = samples[(samples.len() * 75 / 100).min(samples.len() - 1)];
-                        let rec_gain = (-19.0 - voice_db).clamp(-12.0, 22.0);
-                        let rec_gain = (rec_gain * 2.0).round() / 2.0;
-                        let adj_noise = (*noise_db + rec_gain).clamp(-80.0, -25.0);
-                        let adj_voice = (voice_db + rec_gain).clamp(-40.0, -6.0);
-                        // Leave generous headroom below calibrated speech so speaking 10 inches away
-                        // never drops into the Expander gate (even more forgiving when RNNoise is active).
-                        let (headroom, max_exp) = if self.config.chain.noise.enabled {
-                            (22.0, -46.0)
-                        } else {
-                            (18.0, -40.0)
-                        };
-                        let exp_thresh = ((adj_noise + 5.0).min(adj_voice - headroom)).clamp(-70.0, max_exp).round();
-                        let comp_thresh = (adj_voice - 4.0).clamp(-36.0, -12.0).round();
-
-                        let prev = *prev_chain;
-                        let mut summary = format!(
-                            "Calibrated (Noise {:.0} dB · Voice {:.0} dB) → Input {:+.1} dB, Expander {:.0} dB, Compressor {:.0} dB",
-                            *noise_db, voice_db, rec_gain, exp_thresh, comp_thresh
-                        );
-                        if voice_db < -34.0 {
-                            summary.push_str("  ·  Far mic detected: try Desk / Relaxed Distance preset for extra clarity");
-                        }
-                        self.config.chain.input_gain_db = rec_gain;
-                        self.config.chain.expander.threshold_db = exp_thresh;
-                        self.config.chain.compressor.threshold_db = comp_thresh;
-
-                        Some(CalibState::Done { prev_chain: prev, summary })
-                    }
-                } else {
-                    None
-                }
-            }
-            _ => None,
+    fn finish_calibration_voice(&mut self, force: bool) {
+        let Some((voice_samples, clipped)) = self.shared.take_calib_voice_if_ready(force) else {
+            return;
         };
-        if let Some(state) = next {
-            if let CalibState::Done { prev_chain, .. } = &state {
-                // Record pre-calibration state in the global Undo stack too
-                self.push_undo_snap(*prev_chain);
-                self.redo_stack.clear();
-                self.sync_undo_baseline();
+        let (prev_chain, quiet_samples) = match std::mem::replace(&mut self.calib, CalibState::Idle) {
+            CalibState::Voice { prev_chain, quiet_samples, .. } => (prev_chain, quiet_samples),
+            other => {
+                self.calib = other;
+                return;
             }
-            self.calib = state;
+        };
+        match dsp::analyze_calibration(&quiet_samples, &voice_samples, clipped, &prev_chain) {
+            Ok(analysis) => {
+                let win_mic_pct = sys_win::get_endpoint_volume_info(self.config.input_device.as_deref(), true)
+                    .map(|v| v.volume_pct);
+                self.calib = CalibState::Review {
+                    prev_chain,
+                    analysis: Box::new(analysis),
+                    sel: dsp::CalibSelection::default(),
+                    save_to_slot_b: true,
+                    lock_anti_agc: !self.config.mic_vol_lock_enabled && win_mic_pct.is_some(),
+                    win_mic_pct,
+                };
+            }
+            Err(e) => {
+                self.error = Some(format!("Auto-Calibrate canceled — {e}"));
+                self.calib = CalibState::Idle;
+            }
+        }
+    }
+
+    fn step_calibration(&mut self) {
+        match &self.calib {
+            CalibState::Noise { started, prev_chain } => {
+                if let Some(quiet_samples) = self.shared.take_calib_quiet_if_ready() {
+                    let prev_chain = *prev_chain;
+                    // Compute settled quiet RMS (skipping initial 300 ms click settle) for speech-trigger threshold
+                    let settled = if quiet_samples.len() > dsp::CALIB_SETTLE_SAMPLES + 1024 {
+                        &quiet_samples[dsp::CALIB_SETTLE_SAMPLES..]
+                    } else {
+                        &quiet_samples
+                    };
+                    let mut frame_rms: Vec<f32> = settled
+                        .as_chunks::<1024>()
+                        .0
+                        .iter()
+                        .map(|c| audio::ac_rms(c))
+                        .collect();
+                    frame_rms.sort_by(|a, b| a.total_cmp(b));
+                    let quiet_rms = if frame_rms.is_empty() {
+                        db_to_lin(-65.0)
+                    } else {
+                        frame_rms[(frame_rms.len() * 75 / 100).min(frame_rms.len() - 1)]
+                    };
+                    let thresh_lin = (quiet_rms * db_to_lin(6.0)).clamp(db_to_lin(-58.0), db_to_lin(-24.0));
+                    self.shared.start_calib_voice(thresh_lin);
+                    self.calib = CalibState::Voice {
+                        started: Instant::now(),
+                        prev_chain,
+                        quiet_samples,
+                    };
+                } else if started.elapsed() >= Duration::from_secs(6) {
+                    self.cancel_calibration();
+                    self.error = Some("Auto-Calibrate timed out waiting for audio input from your microphone.".into());
+                }
+            }
+            CalibState::Voice { started, .. } => {
+                let timed_out = started.elapsed() >= Duration::from_secs(12);
+                self.finish_calibration_voice(timed_out);
+            }
+            _ => {}
         }
     }
 
@@ -1480,19 +1936,25 @@ impl MicFilterApp {
             }
         }
 
-        // Raw pre-gain microphone clip detection
+        // Raw pre-gain microphone clip detection (consecutive flat-top / repeated rail hits)
         if self.shared.input_clipped.swap(false, Ordering::AcqRel) {
+            let new_ev = self.shared.input_clip_events.swap(0, Ordering::Relaxed).max(1);
+            self.input_clip_events = self.input_clip_events.saturating_add(new_ev);
+            let clip_rms = self.shared.input_clip_rms.take();
+            if clip_rms > 0.0 {
+                self.input_clip_rms_db = self.input_clip_rms_db.max(lin_to_db(clip_rms));
+            }
             self.input_clip_until = Some(Instant::now() + Duration::from_secs(8));
         }
         if self.input_clip_until.is_some_and(|until| Instant::now() >= until) {
-            self.input_clip_until = None;
+            self.clear_clip_warning();
         }
 
         if self.shared.failed.swap(false, Ordering::AcqRel) {
-            let msg = self.shared.error.lock().unwrap().take();
+            let msg = self.shared.error.lock().unwrap_or_else(|e| e.into_inner()).take();
             self.engine = None;
             if matches!(self.calib, CalibState::Noise { .. } | CalibState::Voice { .. }) {
-                self.calib = CalibState::Idle;
+                self.cancel_calibration();
             }
             if !self.visible && self.config.tray_notifications {
                 self.sys.notify(
@@ -1514,7 +1976,7 @@ impl MicFilterApp {
         }
 
         if self.shared.monitor_failed.swap(false, Ordering::AcqRel) {
-            let msg = self.shared.monitor_error.lock().unwrap().take();
+            let msg = self.shared.monitor_error.lock().unwrap_or_else(|e| e.into_inner()).take();
             if let Some(eng) = self.engine.as_mut() {
                 eng.stop_monitor();
             }
@@ -1582,8 +2044,8 @@ impl MicFilterApp {
             }
         }
 
-        let fall_peak = 26.0 * dt;
-        let fall_rms = 34.0 * dt;
+        let fall_peak = self.config.meter_decay.peak_db_per_sec() * dt;
+        let fall_rms = (self.config.meter_decay.peak_db_per_sec() * 1.3) * dt;
         let sh = &self.shared;
         let m = &mut self.meters;
         let running = self.engine.is_some();
@@ -1598,8 +2060,11 @@ impl MicFilterApp {
         m.compressor_in_db = to_db(sh.compressor_in.take()).max(m.compressor_in_db - fall_peak);
 
         let gr = |cur: f32, v: f32| if running { v.max(cur - fall_peak) } else { 0.0 };
+        m.declick = gr(m.declick, sh.declick_red.take());
+        m.deplosive = gr(m.deplosive, sh.deplosive_red.take());
         m.expander = gr(m.expander, sh.expander_red.take());
         m.deesser = gr(m.deesser, sh.deesser_red.take());
+        m.debreath = gr(m.debreath, sh.debreath_red.take());
         m.compressor = gr(m.compressor, sh.compressor_red.take());
         m.limiter = gr(m.limiter, sh.limiter_red.take());
         let v = sh.vad.take();
@@ -1615,7 +2080,7 @@ impl MicFilterApp {
         }
 
         if running && matches!(self.calib, CalibState::Noise { .. } | CalibState::Voice { .. }) {
-            self.step_calibration(raw_in_rms_db);
+            self.step_calibration();
         }
 
         // Update FFT spectrum & spectrogram at 30 Hz whenever actively visible in full mode & viewing EQ / High-Pass / De-Esser
@@ -1650,8 +2115,9 @@ impl MicFilterApp {
         }
 
         // Live-update Windows DWM Aero glass color, see-through opacity, dark mode, and frosted blur
+        let tint_rgb = self.config.effective_tint_rgb();
         let glass_key = (
-            self.config.aero_tint,
+            tint_rgb,
             (self.config.aero_opacity * 100.0).round() as u8,
             self.config.dark_mode,
             self.config.aero_blur,
@@ -1662,13 +2128,17 @@ impl MicFilterApp {
         }
         if self.visible && self.glass_reapply > 0
             && sys_win::apply_aero_glass(
-                self.config.aero_tint.rgb(),
+                tint_rgb,
                 self.config.aero_opacity,
                 self.config.dark_mode,
                 self.config.aero_blur,
             )
         {
             self.glass_reapply -= 1;
+        }
+        if self.config.analyzer_palette != self.last_analyzer_palette {
+            self.last_analyzer_palette = self.config.analyzer_palette;
+            self.spec_dirty = true;
         }
 
         if self.config.chain != self.published {
@@ -1737,13 +2207,13 @@ impl MicFilterApp {
         let dark = th.dark;
         ui.spacing_mut().item_spacing.y = 0.0;
         let running = self.engine.is_some();
-        let (glass_rgb, glass_op) = self.glass_style();
+        let (glass_rgb, glass_op, glass_sheen) = self.glass_style();
 
         let title_h = 30.0;
         let addr_h = 34.0;
         let glass_h = title_h + addr_h;
         let (glass_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), glass_h), Sense::hover());
-        paint_translucent_aero_glass(ui.painter(), glass_rect, glass_rgb, glass_op, dark);
+        paint_translucent_aero_glass(ui.painter(), glass_rect, glass_rgb, glass_op, glass_sheen, dark);
 
         // --- Row 1: Translucent Aero Glass Title Bar ---
         let title_rect = Rect::from_min_size(glass_rect.min, vec2(glass_rect.width(), title_h));
@@ -1776,7 +2246,8 @@ impl MicFilterApp {
 
         let title_pos = pos2(title_rect.left() + 34.0, title_rect.center().y);
         let p = ui.painter();
-        let title_galley = p.layout_no_wrap("Mic Filter".into(), FontId::proportional(13.5), th.title_text);
+        let title_str = format!("Mic Filter  v{}", updater::CURRENT_VERSION);
+        let title_galley = p.layout_no_wrap(title_str, FontId::proportional(13.0), th.title_text);
         let glow_rect = Rect::from_min_size(
             pos2(title_pos.x - 7.0, title_pos.y - title_galley.size().y * 0.5 - 2.0),
             title_galley.size() + vec2(14.0, 4.0),
@@ -1807,7 +2278,12 @@ impl MicFilterApp {
             apply_win7_theme(ui.ctx(), self.config.dark_mode);
             self.last_dark_mode = self.config.dark_mode;
         }
-        if aero_caption_button(ui, mini_rect, "cap_mini", CaptionKind::MiniCollapse, Some("Compact Always-on-Top Mini-Mode")) {
+        let mini_tip = if self.config.mini_always_on_top {
+            "Compact Always-on-Top Mini-Mode"
+        } else {
+            "Compact Mini-Mode"
+        };
+        if aero_caption_button(ui, mini_rect, "cap_mini", CaptionKind::MiniCollapse, Some(mini_tip)) {
             self.set_mini_mode(ui.ctx(), true);
         }
         if aero_caption_button(
@@ -1876,18 +2352,53 @@ impl MicFilterApp {
             p.circle_filled(pos2(st_rect.left() + 8.0, st_rect.center().y), 3.0, st_dot);
             p.text(pos2(st_rect.left() + 14.0, st_rect.center().y), Align2::LEFT_CENTER, st_lbl, FontId::proportional(10.0), st_txt);
 
-            // Optional Anti-AGC lock pill on the right edge
+            // Optional Anti-AGC lock pill + clickable Diagnostics pill on the right edge
             let mut right_clip = addr_rect.right() - 8.0;
+            let mut open_diag_pill = false;
+            {
+                let counts = self.diag_report.as_ref().map(|r| {
+                    let errs = r.items.iter().filter(|i| i.severity == DiagSeverity::Error).count();
+                    let warns = r.items.iter().filter(|i| i.severity == DiagSeverity::Warn).count();
+                    (errs, warns)
+                });
+                let (d_lbl, d_bg, d_bdr, d_txt) = match counts {
+                    Some((0, 0)) => ("✓ Healthy".to_string(), th.banner_ok_bg, th.banner_ok_border, th.ok_text),
+                    Some((e, _)) if e > 0 => (format!("⚠ {e} Issue"), th.banner_err_bg, th.banner_err_border, th.err_text),
+                    Some((_, w)) => (format!("⚠ {w} Check"), th.banner_warn_bg, th.banner_warn_border, th.warn_text),
+                    None => ("Health Check".to_string(), th.pill_bg, th.pill_border, th.heading),
+                };
+                let dg = p.layout_no_wrap(d_lbl.clone(), FontId::proportional(10.0), d_txt);
+                let dw = dg.size().x + 14.0;
+                let drect = Rect::from_min_size(pos2(right_clip - dw, addr_rect.center().y - 8.5), vec2(dw, 17.0));
+                if drect.left() > st_rect.right() + 60.0 {
+                    let dresp = ui
+                        .interact(drect, ui.scope_id().with("addr_diag_pill"), Sense::click())
+                        .on_hover_text("Run 1-Click Audio Diagnostics (sample rate, Windows mute/volume, VB-Cable, app conflicts)");
+                    if dresp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if dresp.clicked() {
+                        open_diag_pill = true;
+                    }
+                    p.rect(drect, CornerRadius::same(8), d_bg, Stroke::new(1.0, if dresp.hovered() { th.accent } else { d_bdr }), StrokeKind::Inside);
+                    p.text(drect.center(), Align2::CENTER_CENTER, d_lbl, FontId::proportional(10.0), d_txt);
+                    right_clip = drect.left() - 6.0;
+                }
+            }
             if self.config.mic_vol_lock_enabled {
                 let lk_txt = format!("Anti-AGC {:.0}%", self.config.mic_vol_lock_pct);
                 let lk_g = p.layout_no_wrap(lk_txt.clone(), FontId::proportional(10.0), th.ok_text);
                 let lk_w = lk_g.size().x + 12.0;
-                let lk_rect = Rect::from_min_size(pos2(addr_rect.right() - lk_w - 5.0, addr_rect.center().y - 8.5), vec2(lk_w, 17.0));
+                let lk_rect = Rect::from_min_size(pos2(right_clip - lk_w, addr_rect.center().y - 8.5), vec2(lk_w, 17.0));
                 if lk_rect.left() > st_rect.right() + 40.0 {
                     p.rect(lk_rect, CornerRadius::same(8), th.banner_ok_bg, Stroke::new(1.0, th.banner_ok_border), StrokeKind::Inside);
                     p.text(lk_rect.center(), Align2::CENTER_CENTER, lk_txt, FontId::proportional(10.0), th.ok_text);
                     right_clip = lk_rect.left() - 8.0;
                 }
+            }
+            if open_diag_pill {
+                self.run_diagnostics();
+                self.show_diagnostics = true;
             }
 
             let mut route_txt = self.status.clone();
@@ -1913,7 +2424,7 @@ impl MicFilterApp {
 
         let inner = crect.shrink2(vec2(8.0, 5.0));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::left_to_right(egui::Align::Center)));
-        child.spacing_mut().item_spacing.x = 4.0;
+        child.spacing_mut().item_spacing.x = 3.0;
 
         let reconnecting = !running && self.want_running;
         let (start_lbl, start_tone, start_icon) = if running || reconnecting {
@@ -1921,7 +2432,7 @@ impl MicFilterApp {
         } else {
             ("Start", BtnTone::Green, BtnIcon::Play)
         };
-        if aero_button(&mut child, start_lbl, start_icon, start_tone, running || reconnecting, 64.0).clicked() {
+        if aero_button(&mut child, start_lbl, start_icon, start_tone, running || reconnecting, 58.0).clicked() {
             if running || reconnecting {
                 self.stop();
             } else {
@@ -1941,7 +2452,7 @@ impl MicFilterApp {
             if muted { BtnIcon::MicMuted } else { BtnIcon::Mic },
             if muted { BtnTone::Red } else { BtnTone::Neutral },
             muted,
-            66.0,
+            62.0,
         )
         .on_hover_text(mute_tip)
         .clicked()
@@ -1951,7 +2462,7 @@ impl MicFilterApp {
 
         let bypass = self.config.chain.bypass;
         let bypass_tip = format!("Click-free bypass of all filters (Hotkey: {})", self.config.bypass_hotkey.label());
-        if aero_button(&mut child, "Bypass", BtnIcon::None, if bypass { BtnTone::Amber } else { BtnTone::Neutral }, bypass, 56.0)
+        if aero_button(&mut child, "Bypass", BtnIcon::None, if bypass { BtnTone::Amber } else { BtnTone::Neutral }, bypass, 52.0)
             .on_hover_text(bypass_tip)
             .clicked()
         {
@@ -1959,7 +2470,7 @@ impl MicFilterApp {
         }
 
         let mon = self.config.monitor_enabled;
-        if aero_button(&mut child, "Monitor", BtnIcon::Headphones, if mon { BtnTone::Blue } else { BtnTone::Neutral }, mon, 72.0)
+        if aero_button(&mut child, "Monitor", BtnIcon::Headphones, if mon { BtnTone::Blue } else { BtnTone::Neutral }, mon, 68.0)
             .on_hover_text("Listen to your filtered mic on your Monitor headphones without interrupting main output")
             .clicked()
         {
@@ -1971,7 +2482,7 @@ impl MicFilterApp {
         self.mic_check_bar(&mut child);
         cmd_divider(&mut child);
 
-        // Quick Auto-Calibrate button
+        // Quick Auto-Calibrate & 1-Click Audio Diagnostics buttons
         let calibrating = matches!(self.calib, CalibState::Noise { .. } | CalibState::Voice { .. });
         if aero_button(
             &mut child,
@@ -1979,16 +2490,30 @@ impl MicFilterApp {
             BtnIcon::Wand,
             if calibrating { BtnTone::Blue } else { BtnTone::Neutral },
             calibrating,
-            78.0,
+            74.0,
         )
-        .on_hover_text("Auto-Calibrate: measure 2s of room silence + 3s of normal speech to set Input gain, Expander, and Compressor")
+        .on_hover_text("Smart Auto-Calibrate: scans room noise, 50/60 Hz hum, voice pitch, plosives, sibilance & distance, then previews changes before applying")
         .clicked()
         {
             if calibrating {
-                self.calib = CalibState::Idle;
+                self.cancel_calibration();
             } else {
                 self.start_calibration();
             }
+        }
+        if aero_button(
+            &mut child,
+            "Health",
+            BtnIcon::Shield,
+            if self.show_diagnostics { BtnTone::Blue } else { BtnTone::Neutral },
+            self.show_diagnostics,
+            66.0,
+        )
+        .on_hover_text("1-Click Audio Diagnostics: check 48 kHz sample rates, Windows mic/VB-Cable mute & volume, and running app conflicts")
+        .clicked()
+        {
+            self.run_diagnostics();
+            self.show_diagnostics = true;
         }
 
         cmd_divider(&mut child);
@@ -2083,19 +2608,58 @@ impl MicFilterApp {
         self.update_banner(ui, glass_rgb, glass_op);
 
         if self.input_clip_until.is_some() {
+            let advice = audio::recommend_mic_level_for_clip(
+                self.vol_worker.live_pct(),
+                self.input_clip_rms_db,
+                self.input_clip_events.max(1),
+            );
             let mut dismiss = false;
+            let mut apply_pct: Option<f32> = None;
+            let mut open_sound_panel = false;
             info_banner(ui, th.banner_err_bg, th.banner_err_border, glass_rgb, glass_op, |ui| {
-                ui.label(
-                    RichText::new("Input clipping (0 dBFS) — lower your microphone gain in Windows Sound Settings (filters cannot fix hardware clipping).")
-                        .color(th.err_text)
-                        .strong(),
-                );
+                ui.label(RichText::new(&advice.summary).color(th.err_text).strong());
+                if let Some(target) = advice.suggested_os_pct {
+                    let lbl = format!("Set OS Mic {target:.0}%");
+                    if aero_button(ui, &lbl, BtnIcon::None, BtnTone::Amber, false, 112.0)
+                        .on_hover_text(if self.config.mic_vol_lock_enabled {
+                            "Lower Windows mic volume and update Anti-AGC Lock to this level"
+                        } else {
+                            "Lower Windows mic volume to this recommended headroom level"
+                        })
+                        .clicked()
+                    {
+                        apply_pct = Some(target);
+                    }
+                }
+                if (advice.likely_hardware_gain || advice.suggested_os_pct.is_none())
+                    && aero_button(ui, "Sound Panel", BtnIcon::None, BtnTone::Neutral, false, 88.0)
+                        .on_hover_text("Open classic Windows Sound Panel (mmsys.cpl) to check Levels & Microphone Boost")
+                        .clicked()
+                {
+                    open_sound_panel = true;
+                }
                 if aero_button(ui, "Dismiss", BtnIcon::None, BtnTone::Neutral, false, 64.0).clicked() {
                     dismiss = true;
                 }
             });
+            if let Some(target) = apply_pct {
+                match self.apply_os_mic_level(target) {
+                    Ok(pct) => {
+                        let extra = if self.config.mic_vol_lock_enabled {
+                            " (Anti-AGC Lock updated)"
+                        } else {
+                            ""
+                        };
+                        self.show_notice(format!("Set Windows microphone volume to {pct:.0}%{extra}."));
+                    }
+                    Err(e) => self.error = Some(e),
+                }
+            }
+            if open_sound_panel {
+                sys_win::open_classic_sound_panel();
+            }
             if dismiss {
-                self.input_clip_until = None;
+                self.clear_clip_warning();
             }
         }
 
@@ -2175,62 +2739,65 @@ impl MicFilterApp {
     fn calibration_banner(&mut self, ui: &mut Ui) {
         let th = pal(ui);
         let mut cancel = false;
-        let mut undo: Option<ChainSettings> = None;
-        let mut dismiss = false;
-        let (glass_rgb, glass_op) = self.glass_style();
+        let mut finish_early = false;
+        let (glass_rgb, glass_op, _) = self.glass_style();
         match &self.calib {
-            CalibState::Idle => {}
-            CalibState::Noise { started, .. } => {
-                let elapsed = started.elapsed().as_secs_f32();
-                let rem = (2.0 - elapsed).max(0.0);
+            CalibState::Noise { .. } => {
+                let (prog, captured) = self.shared.calib_quiet_progress();
+                let settling = captured < dsp::CALIB_SETTLE_SAMPLES;
+                let rem_s = ((audio::CALIB_QUIET_SAMPLES.saturating_sub(captured)) as f32 / SAMPLE_RATE).max(0.0);
+                let msg = if settling {
+                    "Step 1/2 — Hands off mouse & keyboard (settling…)" .to_string()
+                } else {
+                    format!("Step 1/2 — Stay quiet to scan room floor, 50/60 Hz hum & noise-print ({rem_s:.1}s left)…")
+                };
                 info_banner(ui, th.banner_info_bg, th.banner_info_border, glass_rgb, glass_op, |ui| {
-                    ui.label(RichText::new(format!("Step 1/2 — Stay quiet so we can measure room noise floor ({rem:.1}s left)…")).color(th.heading).strong());
-                    win7_mini_progress(ui, (elapsed / 2.0).clamp(0.0, 1.0), BtnTone::Blue, 140.0);
+                    ui.label(RichText::new(msg).color(th.heading).strong());
+                    win7_mini_progress(ui, prog, BtnTone::Blue, 140.0);
                     if aero_button(ui, "Cancel", BtnIcon::None, BtnTone::Neutral, false, 64.0).clicked() {
                         cancel = true;
                     }
                 });
             }
             CalibState::Voice { started, .. } => {
-                let elapsed = started.elapsed().as_secs_f32();
-                let rem = (3.0 - elapsed).max(0.0);
+                let (voice_started, prog) = self.shared.calib_voice_status();
+                let active_s = prog * (audio::CALIB_VOICE_TARGET_ACTIVE as f32 / SAMPLE_RATE);
+                let target_s = audio::CALIB_VOICE_TARGET_ACTIVE as f32 / SAMPLE_RATE;
+                let timeout_rem = (12.0 - started.elapsed().as_secs_f32()).max(0.0);
+                let msg = if !voice_started {
+                    format!("Step 2/2 — Speak normally at your desk distance (waiting for voice… {timeout_rem:.0}s)")
+                } else {
+                    format!("Step 2/2 — Analyzing voice ({active_s:.1}s / {target_s:.1}s) — keep reading normally…")
+                };
                 info_banner(ui, th.banner_ok_bg, th.banner_ok_border, glass_rgb, glass_op, |ui| {
-                    ui.label(RichText::new(format!("Step 2/2 — Speak normally at your comfortable desk distance ({rem:.1}s left)…")).color(th.ok_text).strong());
-                    win7_mini_progress(ui, (elapsed / 3.0).clamp(0.0, 1.0), BtnTone::Green, 140.0);
-                    if aero_button(ui, "Cancel", BtnIcon::None, BtnTone::Neutral, false, 64.0).clicked() {
-                        cancel = true;
-                    }
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(msg).color(th.ok_text).strong());
+                            win7_mini_progress(ui, prog, BtnTone::Green, 140.0);
+                            if voice_started && active_s >= 1.5
+                                && aero_button(ui, "Finish Now", BtnIcon::None, BtnTone::Green, false, 80.0).clicked()
+                            {
+                                finish_early = true;
+                            }
+                            if aero_button(ui, "Cancel", BtnIcon::None, BtnTone::Neutral, false, 64.0).clicked() {
+                                cancel = true;
+                            }
+                        });
+                        ui.label(
+                            RichText::new("Read aloud:  \"Peter's podcast sounds super crisp and smooth across sixty-six sessions.\"")
+                                .color(th.heading)
+                                .strong()
+                                .size(12.0),
+                        );
+                    });
                 });
             }
-            CalibState::Done { prev_chain, summary } => {
-                let prev = *prev_chain;
-                let text = summary.clone();
-                info_banner(ui, th.banner_ok_bg, th.banner_ok_border, glass_rgb, glass_op, |ui| {
-                    ui.label(RichText::new(text).color(th.ok_text).strong());
-                    if aero_button(ui, "Undo", BtnIcon::None, BtnTone::Neutral, false, 58.0).clicked() {
-                        undo = Some(prev);
-                    }
-                    if aero_button(ui, "Done", BtnIcon::None, BtnTone::Green, false, 58.0).clicked() {
-                        dismiss = true;
-                    }
-                });
-            }
+            CalibState::Idle | CalibState::PreCheck { .. } | CalibState::Review { .. } => {}
         }
-        if cancel || dismiss {
-            self.calib = CalibState::Idle;
-        }
-        if let Some(prev) = undo {
-            let muted = self.config.chain.muted;
-            let prev_norm = Self::norm_undo_snap(prev);
-            let cur_norm = Self::norm_undo_snap(self.config.chain);
-            if self.undo_stack.last() == Some(&prev_norm) {
-                self.undo_stack.pop();
-            }
-            self.redo_stack.push(cur_norm);
-            self.config.chain = prev_norm;
-            self.config.chain.muted = muted;
-            self.sync_undo_baseline();
-            self.calib = CalibState::Idle;
+        if cancel {
+            self.cancel_calibration();
+        } else if finish_early {
+            self.finish_calibration_voice(true);
         }
     }
 
@@ -2337,7 +2904,7 @@ impl MicFilterApp {
                     .on_hover_text("Record up to 15s of raw mic audio, then loop it through the live filters to tune hands-free")
                     .clicked()
                 {
-                    self.calib = CalibState::Idle;
+                    self.cancel_calibration();
                     if self.engine.is_none() {
                         self.start();
                     }
@@ -2435,7 +3002,7 @@ impl MicFilterApp {
         }
 
         if do_loop {
-            self.calib = CalibState::Idle;
+            self.cancel_calibration();
             if self.engine.is_none() {
                 self.start();
             }
@@ -2464,230 +3031,288 @@ impl MicFilterApp {
     }
 
     // -----------------------------------------------------------------------
-    // Left panel: Windows 7 Explorer Navigation Pane
+    // Left panel: Overhauled Windows 7 Aero Segmented Navigation Pane
+    //   [Filter Chain]  |  [Devices]  |  [Customize]
     // -----------------------------------------------------------------------
     fn left_panel(&mut self, ui: &mut Ui) {
         let th = pal(ui);
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            ui.spacing_mut().slider_width = 148.0;
-            win7_section(ui, "Audio Devices");
-            let mut restart = false;
-            let prev_in_dev = self.config.input_device.clone();
+        let upd_snap = self.updater.snapshot();
+        let has_upd = matches!(upd_snap, UpdateState::Available(_) | UpdateState::Ready { .. });
 
-            ui.label(RichText::new("Input (microphone):").color(th.text_muted).size(11.5));
-            restart |= device_combo(ui, "in_dev", &mut self.config.input_device, &self.inputs);
-            let channels = self
-                .config
-                .input_device
-                .as_ref()
-                .and_then(|id| self.inputs.iter().find(|d| &d.id == id))
-                .or_else(|| self.inputs.iter().find(|d| d.is_default))
-                .map(|d| d.channels)
-                .unwrap_or(0);
-            if channels > 1 {
-                let before = self.config.input_channel;
-                let text = match self.config.input_channel {
-                    None => "Mix all channels".to_string(),
-                    Some(c) => format!("Channel {}", c + 1),
-                };
-                egui::ComboBox::from_id_salt("in_ch").selected_text(text).width((ui.available_width() - 4.0).max(120.0)).show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.config.input_channel, None, "Mix all channels");
-                    for c in 0..channels {
-                        ui.selectable_value(&mut self.config.input_channel, Some(c), format!("Channel {}", c + 1));
-                    }
-                });
-                restart |= before != self.config.input_channel;
-            }
-
-            ui.add_space(4.0);
-            ui.label(RichText::new("Output (virtual cable / target):").color(th.text_muted).size(11.5));
-            restart |= device_combo(ui, "out_dev", &mut self.config.output_device, &self.outputs);
-
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                let before = self.config.monitor_enabled;
-                ui.checkbox(&mut self.config.monitor_enabled, RichText::new("Monitor (headphones)").color(th.text).size(12.0));
-                if before != self.config.monitor_enabled {
-                    self.sync_monitor_live();
+        // Windows 7 Aero Segmented Tab Strip pinned cleanly at top of sidebar
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            let tab_w = ((ui.available_width() - 6.0) / 3.0).max(86.0);
+            let tabs = [
+                (SidebarTab::Chain, "Filter Chain", false),
+                (SidebarTab::Devices, "Devices", false),
+                (SidebarTab::Customize, "Customize", has_upd),
+            ];
+            for (tab, label, dot) in tabs {
+                let active = self.sidebar_tab == tab;
+                let (rect, resp) = ui.allocate_exact_size(vec2(tab_w, 27.0), Sense::click());
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
-            });
-            let mon_changed = device_combo(ui, "mon_dev", &mut self.config.monitor_device, &self.outputs);
-            if mon_changed && self.config.monitor_enabled {
-                self.sync_monitor_live();
-            }
-            if self.config.monitor_enabled {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Volume:").color(th.text_muted).size(11.5));
-                    let r = ui.add(egui::Slider::new(&mut self.config.monitor_volume_db, -40.0..=12.0).suffix(" dB").max_decimals(1));
-                    if r.double_clicked() {
-                        self.config.monitor_volume_db = 0.0;
-                    }
-                });
-            }
-
-            ui.add_space(5.0);
-            ui.horizontal(|ui| {
-                if aero_button(ui, "Refresh", BtnIcon::Refresh, BtnTone::Neutral, false, 74.0)
-                    .on_hover_text("Rescan audio devices (also updates automatically when devices plug/unplug)")
-                    .clicked()
-                {
-                    self.refresh_devices_and_follow_defaults(false);
+                if resp.clicked() {
+                    self.sidebar_tab = tab;
                 }
-                if aero_button(ui, "Setup Wizard", BtnIcon::Wand, BtnTone::Blue, false, 102.0)
-                    .on_hover_text("Guided Discord / OBS virtual cable routing setup")
-                    .clicked()
-                {
-                    self.refresh_devices_and_follow_defaults(false);
-                    self.show_wizard = true;
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut self.config.auto_start, "Auto-start");
-                ui.checkbox(&mut self.config.auto_reconnect, "Auto-reconnect");
-            });
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Buffer:").color(th.text_muted));
-                let r = ui
-                    .add(egui::Slider::new(&mut self.config.buffer_ms, 10.0..=200.0).suffix(" ms").max_decimals(0))
-                    .on_hover_text("Extra latency used to absorb timing jitter. Double-click to reset (30 ms).");
-                if r.double_clicked() {
-                    self.config.buffer_ms = 30.0;
-                }
-            });
-
-            // Windows Mic Volume Lock (Anti-AGC Guard — off-thread WASAPI worker)
-            ui.add_space(4.0);
-            let live_vol = self.vol_worker.live_pct();
-            let vol_blocks = self.vol_worker.blocked_count();
-            ui.horizontal(|ui| {
-                let prev = self.config.mic_vol_lock_enabled;
-                ui.checkbox(&mut self.config.mic_vol_lock_enabled, RichText::new("Lock Win mic vol (Anti-AGC)").size(12.0))
-                    .on_hover_text("Prevents Discord, Steam, Chrome, or Zoom from silently moving your Windows microphone volume slider.");
-                if self.config.mic_vol_lock_enabled && !prev {
-                    if let Some(cur) = live_vol {
-                        self.config.mic_vol_lock_pct = cur.clamp(1.0, 100.0);
-                    }
-                    self.vol_worker.reset_blocks();
-                    self.vol_worker.sync(
-                        self.config.input_device.as_deref(),
-                        true,
-                        self.config.mic_vol_lock_pct,
-                        true,
-                    );
-                }
-            });
-            if self.config.mic_vol_lock_enabled {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Lock at:").color(th.text_muted).size(11.5));
-                    let r = ui.add(egui::Slider::new(&mut self.config.mic_vol_lock_pct, 1.0..=100.0).suffix("%").max_decimals(0));
-                    if r.changed() {
-                        self.vol_worker.sync(
-                            self.config.input_device.as_deref(),
-                            true,
-                            self.config.mic_vol_lock_pct,
-                            true,
-                        );
-                    }
-                });
-                let note = if vol_blocks > 0 {
-                    format!("Active · blocked {vol_blocks} external AGC change(s)")
-                } else if let Some(p) = live_vol {
-                    format!("Locked · Windows mic currently at {p:.0}%")
+                let p = ui.painter();
+                if active {
+                    let mid = rect.center().y;
+                    paint_vgrad(p, Rect::from_min_max(rect.min, pos2(rect.right(), mid)), th.row_sel_t1, th.row_sel_t2);
+                    paint_vgrad(p, Rect::from_min_max(pos2(rect.left(), mid), rect.max), th.row_sel_b1, th.row_sel_b2);
+                    p.rect_stroke(rect, CornerRadius::same(4), Stroke::new(1.1, th.accent), StrokeKind::Inside);
+                    p.rect_stroke(rect.shrink(1.0), CornerRadius::same(3), Stroke::new(1.0, th.row_sel_sheen), StrokeKind::Inside);
+                } else if resp.hovered() {
+                    paint_vgrad(p, rect, th.row_hover_t, th.row_hover_b);
+                    p.rect_stroke(rect, CornerRadius::same(4), Stroke::new(1.0, th.row_hover_border), StrokeKind::Inside);
                 } else {
-                    "Locked · watching Windows mic endpoint".to_string()
-                };
-                ui.label(RichText::new(note).color(th.ok_text).size(10.5));
-            } else if let Some(p) = live_vol {
-                ui.label(RichText::new(format!("Windows mic level: {p:.0}%")).color(th.text_muted).size(10.5));
-            }
-
-            if restart {
-                if prev_in_dev != self.config.input_device {
-                    self.vol_worker.reset_blocks();
-                    self.vol_worker.sync(
-                        self.config.input_device.as_deref(),
-                        self.config.mic_vol_lock_enabled,
-                        self.config.mic_vol_lock_pct,
-                        true,
-                    );
+                    paint_vgrad(p, rect, th.acc_top, th.acc_bot);
+                    p.rect_stroke(rect, CornerRadius::same(4), Stroke::new(1.0, th.border), StrokeKind::Inside);
                 }
-                self.restart_if_running();
+                let col = if active { th.text_sel } else { th.heading };
+                p.text(rect.center(), Align2::CENTER_CENTER, label, FontId::proportional(11.5), col);
+                if dot {
+                    p.circle_filled(pos2(rect.right() - 7.0, rect.top() + 7.0), 3.2, AERO_GREEN);
+                }
             }
+        });
+        ui.add_space(6.0);
 
-            ui.add_space(8.0);
-            win7_section(ui, "Filter Chain");
-            ui.label(RichText::new("Drag ≡ rows to reorder · keys 1–7 jump").color(th.text_muted).size(11.0));
-            ui.add_space(3.0);
-            self.chain_list(ui);
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            let compact = self.config.ui_density == UiDensity::Compact;
+            ui.spacing_mut().slider_width = if compact { 96.0 } else { 114.0 };
+            match self.sidebar_tab {
+                SidebarTab::Chain => {
+                    // Compact active device route pill with 1-click jump to Devices tab
+                    let in_name = self
+                        .resolved_input_entry()
+                        .map(|d| d.name.clone())
+                        .unwrap_or_else(|| "System default".into());
+                    let out_name = self
+                        .resolved_output_entry()
+                        .map(|d| d.name.clone())
+                        .unwrap_or_else(|| "System default".into());
+                    win7_card(ui, |ui| {
+                        ui.set_width((ui.available_width() - 4.0).max(160.0));
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Active Route").color(th.heading).strong().size(11.5));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("Change…").clicked() {
+                                    self.sidebar_tab = SidebarTab::Devices;
+                                }
+                            });
+                        });
+                        ui.label(RichText::new(format!("In: {in_name}")).color(th.text).size(11.0));
+                        ui.label(RichText::new(format!("Out: {out_name}")).color(th.text_muted).size(11.0));
+                    });
 
-            ui.add_space(8.0);
-            let presets_badge = if self.presets.is_empty() {
-                "Share".to_string()
-            } else {
-                format!("{} saved", self.presets.len())
-            };
-            let mut open = self.sec_presets_open;
-            win7_collapsible_section(ui, "sec_presets", "Save & Share Preset", &presets_badge, &mut open, |ui| {
-                self.presets_sidebar_ui(ui);
-            });
-            self.sec_presets_open = open;
+                    ui.add_space(7.0);
+                    win7_section(ui, "7-Stage Filter Chain");
+                    ui.label(RichText::new("Drag ≡ rows to reorder · keys 1–7 jump").color(th.text_muted).size(11.0));
+                    ui.add_space(3.0);
+                    self.chain_list(ui);
 
-            ui.add_space(5.0);
-            let tray_badge = if self.config.mute_hotkey != HotkeyChoice::None {
-                self.config.mute_hotkey.label()
-            } else {
-                "Tray".to_string()
-            };
-            let mut open = self.sec_tray_open;
-            win7_collapsible_section(ui, "sec_tray", "Tray & Hotkeys", &tray_badge, &mut open, |ui| {
-                self.tray_hotkeys_ui(ui);
-            });
-            self.sec_tray_open = open;
+                    ui.add_space(8.0);
+                    win7_section(ui, "Save & Share Preset");
+                    win7_card(ui, |ui| {
+                        ui.set_width((ui.available_width() - 4.0).max(160.0));
+                        self.presets_sidebar_ui(ui);
+                    });
+                }
+                SidebarTab::Devices => {
+                    let mut restart = false;
+                    let prev_in_dev = self.config.input_device.clone();
 
-            ui.add_space(5.0);
-            let app_badge = format!(
-                "{} · {} · {:.0}%",
-                if self.config.dark_mode { "Dark" } else { "Light" },
-                self.config.aero_tint.label(),
-                self.config.ui_zoom * 100.0
-            );
-            let mut open = self.sec_appearance_open;
-            win7_collapsible_section(ui, "sec_appear", "Appearance & Zoom", &app_badge, &mut open, |ui| {
-                self.window_glass_ui(ui);
-            });
-            self.sec_appearance_open = open;
+                    win7_section(ui, "Microphone Input");
+                    win7_card(ui, |ui| {
+                        ui.set_width((ui.available_width() - 4.0).max(160.0));
+                        ui.label(RichText::new("Physical microphone:").color(th.text_muted).size(11.5));
+                        restart |= device_combo(ui, "in_dev", &mut self.config.input_device, &self.inputs);
+                        let channels = self
+                            .resolved_input_entry()
+                            .map(|d| d.channels)
+                            .unwrap_or(0);
+                        if channels > 1 {
+                            ui.add_space(3.0);
+                            let before = self.config.input_channel;
+                            let text = match self.config.input_channel {
+                                None => "Mix all channels".to_string(),
+                                Some(c) => format!("Channel {}", c + 1),
+                            };
+                            egui::ComboBox::from_id_salt("in_ch").selected_text(text).width((ui.available_width() - 4.0).max(120.0)).show_ui(ui, |ui| {
+                                ui.selectable_value(&mut self.config.input_channel, None, "Mix all channels");
+                                for c in 0..channels {
+                                    ui.selectable_value(&mut self.config.input_channel, Some(c), format!("Channel {}", c + 1));
+                                }
+                            });
+                            restart |= before != self.config.input_channel;
+                        }
 
-            ui.add_space(5.0);
-            let bak_badge = if self.backups.is_empty() {
-                "Folder".to_string()
-            } else {
-                format!("{} backup(s)", self.backups.len())
-            };
-            let mut open = self.sec_backup_open;
-            win7_collapsible_section(ui, "sec_backup", "Backup & Reset", &bak_badge, &mut open, |ui| {
-                self.backup_reset_ui(ui);
-            });
-            self.sec_backup_open = open;
+                        // Windows Mic Volume Lock (Anti-AGC Guard — off-thread WASAPI worker)
+                        ui.add_space(5.0);
+                        let live_vol = self.vol_worker.live_pct();
+                        let vol_blocks = self.vol_worker.blocked_count();
+                        let prev = self.config.mic_vol_lock_enabled;
+                        ui.checkbox(&mut self.config.mic_vol_lock_enabled, RichText::new("Lock Win mic vol (Anti-AGC)").size(12.0))
+                            .on_hover_text("Prevents Discord, Steam, Chrome, or Zoom from silently moving your Windows microphone volume slider.");
+                        if self.config.mic_vol_lock_enabled && !prev {
+                            if let Some(cur) = live_vol {
+                                self.config.mic_vol_lock_pct = cur.clamp(1.0, 100.0);
+                            }
+                            self.vol_worker.reset_blocks();
+                            self.vol_worker.sync(
+                                self.config.input_device.as_deref(),
+                                true,
+                                self.config.mic_vol_lock_pct,
+                                true,
+                            );
+                        }
+                        if self.config.mic_vol_lock_enabled {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Lock at:").color(th.text_muted).size(11.5));
+                                let r = ui.add(egui::Slider::new(&mut self.config.mic_vol_lock_pct, 1.0..=100.0).suffix("%").max_decimals(0));
+                                if r.changed() {
+                                    self.vol_worker.sync(
+                                        self.config.input_device.as_deref(),
+                                        true,
+                                        self.config.mic_vol_lock_pct,
+                                        true,
+                                    );
+                                }
+                            });
+                            let note = if vol_blocks > 0 {
+                                format!("Active · blocked {vol_blocks} external AGC change(s)")
+                            } else if let Some(p) = live_vol {
+                                format!("Locked · Windows mic currently at {p:.0}%")
+                            } else {
+                                "Locked · watching Windows mic endpoint".to_string()
+                            };
+                            ui.label(RichText::new(note).color(th.ok_text).size(10.5));
+                        } else if let Some(p) = live_vol {
+                            ui.label(RichText::new(format!("Windows mic level: {p:.0}%")).color(th.text_muted).size(10.5));
+                        }
+                    });
 
-            ui.add_space(5.0);
-            let upd_badge = match self.updater.snapshot() {
-                UpdateState::Checking => "Checking…".to_string(),
-                UpdateState::Available(info) => format!("v{} new", info.version),
-                UpdateState::Downloading { downloaded, total, .. } => {
-                    if total > 0 {
-                        format!("DL {:.0}%", (downloaded as f32 / total as f32 * 100.0).clamp(0.0, 100.0))
-                    } else {
-                        "Downloading…".to_string()
+                    ui.add_space(7.0);
+                    win7_section(ui, "Output & Monitor");
+                    win7_card(ui, |ui| {
+                        ui.set_width((ui.available_width() - 4.0).max(160.0));
+                        ui.label(RichText::new("Target output (VB-Cable / speakers):").color(th.text_muted).size(11.5));
+                        restart |= device_combo(ui, "out_dev", &mut self.config.output_device, &self.outputs);
+
+                        ui.add_space(5.0);
+                        let before = self.config.monitor_enabled;
+                        ui.checkbox(&mut self.config.monitor_enabled, RichText::new("Monitor (headphones)").color(th.text).size(12.0));
+                        if before != self.config.monitor_enabled {
+                            self.sync_monitor_live();
+                        }
+                        let mon_changed = device_combo(ui, "mon_dev", &mut self.config.monitor_device, &self.outputs);
+                        if mon_changed && self.config.monitor_enabled {
+                            self.sync_monitor_live();
+                        }
+                        if self.config.monitor_enabled {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Volume:").color(th.text_muted).size(11.5));
+                                let r = ui.add(egui::Slider::new(&mut self.config.monitor_volume_db, -40.0..=12.0).suffix(" dB").max_decimals(1));
+                                if r.double_clicked() {
+                                    self.config.monitor_volume_db = 0.0;
+                                }
+                            });
+                        }
+                    });
+
+                    ui.add_space(7.0);
+                    win7_section(ui, "Engine & Tools");
+                    win7_card(ui, |ui| {
+                        ui.set_width((ui.available_width() - 4.0).max(160.0));
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Buffer:").color(th.text_muted));
+                            let r = ui
+                                .add(egui::Slider::new(&mut self.config.buffer_ms, 10.0..=200.0).suffix(" ms").max_decimals(0))
+                                .on_hover_text("Extra latency used to absorb timing jitter. Double-click to reset (30 ms).");
+                            if r.double_clicked() {
+                                self.config.buffer_ms = 30.0;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut self.config.auto_start, "Auto-start");
+                            ui.checkbox(&mut self.config.auto_reconnect, "Auto-reconnect");
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if aero_button(ui, "Refresh", BtnIcon::Refresh, BtnTone::Neutral, false, 78.0)
+                                .on_hover_text("Rescan audio devices")
+                                .clicked()
+                            {
+                                self.refresh_devices_and_follow_defaults(false);
+                            }
+                            if aero_button(ui, "Setup Wizard", BtnIcon::Wand, BtnTone::Blue, false, 106.0)
+                                .on_hover_text("Guided Discord / OBS virtual cable routing setup")
+                                .clicked()
+                            {
+                                self.refresh_devices_and_follow_defaults(false);
+                                self.wizard_mic = self.config.input_device.clone();
+                                self.wizard_mon = self.config.monitor_device.clone();
+                                self.show_wizard = true;
+                            }
+                        });
+                        ui.add_space(4.0);
+                        let diag_w = (ui.available_width() - 4.0).max(180.0);
+                        if aero_button(ui, "Run 1-Click Audio Diagnostics", BtnIcon::Shield, BtnTone::Green, false, diag_w)
+                            .on_hover_text("Check 48 kHz sample rates, Windows mic/VB-Cable mute & volume, and running app conflicts")
+                            .clicked()
+                        {
+                            self.run_diagnostics();
+                            self.show_diagnostics = true;
+                        }
+                    });
+
+                    if restart {
+                        self.diag_report = None;
+                        if prev_in_dev != self.config.input_device {
+                            self.clear_clip_warning();
+                            self.vol_worker.reset_blocks();
+                            self.vol_worker.sync(
+                                self.config.input_device.as_deref(),
+                                self.config.mic_vol_lock_enabled,
+                                self.config.mic_vol_lock_pct,
+                                true,
+                            );
+                        }
+                        self.restart_if_running();
                     }
                 }
-                UpdateState::Ready { info, .. } => format!("v{} ready!", info.version),
-                _ => format!("v{}", updater::CURRENT_VERSION),
-            };
-            let mut open = self.sec_updates_open;
-            win7_collapsible_section(ui, "sec_updates", "Updates", &upd_badge, &mut open, |ui| {
-                self.updates_sidebar_ui(ui);
-            });
-            self.sec_updates_open = open;
+                SidebarTab::Customize => {
+                    win7_section(ui, "Aero Glass & Studio Customization");
+                    win7_card(ui, |ui| {
+                        ui.set_width((ui.available_width() - 4.0).max(160.0));
+                        self.window_glass_ui(ui);
+                    });
+
+                    ui.add_space(7.0);
+                    win7_section(ui, "Tray, Startup & Hotkeys");
+                    win7_card(ui, |ui| {
+                        ui.set_width((ui.available_width() - 4.0).max(160.0));
+                        self.tray_hotkeys_ui(ui);
+                    });
+
+                    ui.add_space(7.0);
+                    win7_section(ui, "Updates");
+                    win7_card(ui, |ui| {
+                        ui.set_width((ui.available_width() - 4.0).max(160.0));
+                        self.updates_sidebar_ui(ui);
+                    });
+
+                    ui.add_space(7.0);
+                    win7_section(ui, "Backup & Data Folder");
+                    win7_card(ui, |ui| {
+                        ui.set_width((ui.available_width() - 4.0).max(160.0));
+                        self.backup_reset_ui(ui);
+                    });
+                }
+            }
             ui.add_space(4.0);
         });
     }
@@ -2698,21 +3323,20 @@ impl MicFilterApp {
         }
         let c = &self.config.chain;
         match kind {
-            ModuleKind::NoiseSuppression => {
-                let np = c.noise.noise_print_enabled && self.config.noise_profile.is_some();
-                let dr = c.noise.dereverb_enabled && c.noise.dereverb_amount > 0.005;
-                match (np, dr) {
-                    (true, true) => Some("NP+DR".into()),
-                    (true, false) => Some("NP".into()),
-                    (false, true) => Some("DR".into()),
-                    (false, false) => None,
+            ModuleKind::NoiseSuppression => Some(c.noise.engine.short_badge().into()),
+            ModuleKind::HighPass => {
+                if c.highpass.deplosive_enabled && self.engine.is_some() && self.meters.deplosive > 0.4 {
+                    Some(format!("-{:.0}dB", self.meters.deplosive))
+                } else if c.highpass.deplosive_enabled {
+                    Some("DePop".into())
+                } else {
+                    match c.highpass.hum_filter {
+                        HumFilter::Hz60 => Some("60Hz".into()),
+                        HumFilter::Hz50 => Some("50Hz".into()),
+                        HumFilter::Off => Some(format!("{:.0}Hz", c.highpass.freq)),
+                    }
                 }
             }
-            ModuleKind::HighPass => match c.highpass.hum_filter {
-                HumFilter::Hz60 => Some("60Hz".into()),
-                HumFilter::Hz50 => Some("50Hz".into()),
-                HumFilter::Off => Some(format!("{:.0}Hz", c.highpass.freq)),
-            },
             ModuleKind::Expander => {
                 if self.engine.is_some() && self.meters.expander > 0.3 {
                     Some(format!("-{:.0}dB", self.meters.expander))
@@ -2725,6 +3349,10 @@ impl MicFilterApp {
                     Some("SOLO".into())
                 } else if self.engine.is_some() && self.meters.deesser > 0.3 {
                     Some(format!("-{:.0}dB", self.meters.deesser))
+                } else if c.deesser.debreath_enabled && self.engine.is_some() && self.meters.debreath > 0.3 {
+                    Some(format!("Br-{:.0}", self.meters.debreath))
+                } else if c.deesser.debreath_enabled {
+                    Some("DeBr".into())
                 } else {
                     None
                 }
@@ -2895,17 +3523,21 @@ impl MicFilterApp {
     fn module_activity(&self, kind: ModuleKind) -> f32 {
         match kind {
             ModuleKind::NoiseSuppression => self.meters.vad,
+            ModuleKind::HighPass => (self.meters.deplosive / 14.0).clamp(0.0, 1.0),
             ModuleKind::Expander => (self.meters.expander / self.config.chain.expander.range_db.max(1.0)).clamp(0.0, 1.0),
-            ModuleKind::DeEsser => (self.meters.deesser / self.config.chain.deesser.max_reduction_db.max(1.0)).clamp(0.0, 1.0),
+            ModuleKind::DeEsser => (self.meters.deesser / self.config.chain.deesser.max_reduction_db.max(1.0))
+                .max(self.meters.debreath / 14.0)
+                .clamp(0.0, 1.0),
             ModuleKind::Compressor => (self.meters.compressor / 18.0).clamp(0.0, 1.0),
             ModuleKind::Limiter => (self.meters.limiter / 12.0).clamp(0.0, 1.0),
-            _ => 0.0,
+            ModuleKind::Eq => 0.0,
         }
     }
 
     fn presets_sidebar_ui(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut self.preset_name).hint_text("Save current chain as…").desired_width(158.0));
+            let edit_w = (ui.available_width() - 96.0).clamp(108.0, 165.0);
+            ui.add(egui::TextEdit::singleline(&mut self.preset_name).hint_text("Save current chain as…").desired_width(edit_w));
             if ui.add_enabled(!self.preset_name.trim().is_empty(), egui::Button::new("Save")).clicked() {
                 match save_preset(&self.preset_name, &self.config.chain) {
                     Ok(name) => {
@@ -3135,7 +3767,8 @@ impl MicFilterApp {
                         self.config.mic_vol_lock_pct,
                         true,
                     );
-                    self.input_clip_until = None;
+                    self.clear_clip_warning();
+                    self.diag_report = None;
                     self.error = None;
                     self.ab_is_b = false;
                     self.ab_other = self.config.chain;
@@ -3192,7 +3825,8 @@ impl MicFilterApp {
                                 self.config.mic_vol_lock_pct,
                                 true,
                             );
-                            self.input_clip_until = None;
+                            self.clear_clip_warning();
+                            self.diag_report = None;
                             self.sync_undo_baseline();
                             self.glass_reapply = 2;
                             self.restart_if_running();
@@ -3242,12 +3876,13 @@ impl MicFilterApp {
             }
         });
         ui.add_space(5.0);
+        ui.label(RichText::new("Aero glass tint (presets or custom color):").color(th.text_muted).size(11.0));
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
-            for tint in AeroTint::ALL {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            for tint in AeroTint::PRESETS {
                 let rgb = tint.rgb();
                 let selected = self.config.aero_tint == tint;
-                let (rect, resp) = ui.allocate_exact_size(vec2(30.0, 21.0), Sense::click());
+                let (rect, resp) = ui.allocate_exact_size(vec2(24.0, 20.0), Sense::click());
                 if resp.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
@@ -3272,26 +3907,105 @@ impl MicFilterApp {
                 p.rect_stroke(inner, CornerRadius::same(2), Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 165)), StrokeKind::Inside);
                 resp.on_hover_text(tint.label());
             }
+            // Custom RGB Aero glass tint color picker with active accent ring when selected
+            let mut rgb = self.config.custom_tint_rgb;
+            let pick = ui
+                .color_edit_button_srgb(&mut rgb)
+                .on_hover_text("Pick any custom Aero glass tint color (also updates taskbar orb)");
+            if self.config.aero_tint == AeroTint::Custom {
+                ui.painter().rect_stroke(pick.rect.expand(1.5), CornerRadius::same(3), Stroke::new(2.0, th.accent), StrokeKind::Outside);
+            }
+            if pick.changed() || (pick.clicked() && self.config.aero_tint != AeroTint::Custom) {
+                self.config.custom_tint_rgb = rgb;
+                self.config.aero_tint = AeroTint::Custom;
+            }
         });
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("See-through:").color(th.text_muted).size(12.0));
+
+        let combo_w = if self.config.ui_density == UiDensity::Compact { 124.0 } else { 142.0 };
+        ui.add_space(5.0);
+        egui::Grid::new("cust_grid").num_columns(2).spacing([6.0, 5.0]).show(ui, |ui| {
+            ui.label(RichText::new("See-through:").color(th.text_muted).size(11.5));
             let mut trans = (1.0 - self.config.aero_opacity.clamp(0.0, 1.0)) * 100.0;
             let r = ui
                 .add(egui::Slider::new(&mut trans, 0.0..=100.0).suffix(" %").max_decimals(0))
-                .on_hover_text("Adjust how clearly you can see text and windows behind the top glass bar (0% = solid, 100% = crystal clear). Double-click to reset (58%).");
+                .on_hover_text("Adjust how clearly you can see windows behind the top glass bar (0% = solid, 100% = crystal clear). Double-click to reset.");
             if r.changed() {
                 self.config.aero_opacity = (1.0 - trans / 100.0).clamp(0.0, 1.0);
             }
             if r.double_clicked() {
                 self.config.aero_opacity = 0.42;
             }
+            ui.end_row();
+
+            ui.label(RichText::new("Glass sheen:").color(th.text_muted).size(11.5));
+            let mut sh = self.config.glass_sheen.clamp(0.0, 1.0) * 100.0;
+            let rs = ui
+                .add(egui::Slider::new(&mut sh, 0.0..=100.0).suffix(" %").max_decimals(0))
+                .on_hover_text("Intensity of Windows 7 diagonal glass light reflections on the top frame. Double-click to reset (75%).");
+            if rs.changed() {
+                self.config.glass_sheen = (sh / 100.0).clamp(0.0, 1.0);
+            }
+            if rs.double_clicked() {
+                self.config.glass_sheen = 0.75;
+            }
+            ui.end_row();
+
+            ui.label(RichText::new("Analyzer theme:").color(th.text_muted).size(11.5));
+            egui::ComboBox::from_id_salt("analyzer_pal")
+                .selected_text(self.config.analyzer_palette.label())
+                .width(combo_w)
+                .show_ui(ui, |ui| {
+                    for p in AnalyzerPalette::ALL {
+                        ui.selectable_value(&mut self.config.analyzer_palette, p, p.label());
+                    }
+                });
+            ui.end_row();
+
+            ui.label(RichText::new("Meter style:").color(th.text_muted).size(11.5));
+            egui::ComboBox::from_id_salt("meter_sty")
+                .selected_text(self.config.meter_style.label())
+                .width(combo_w)
+                .show_ui(ui, |ui| {
+                    for m in MeterStyle::ALL {
+                        ui.selectable_value(&mut self.config.meter_style, m, m.label());
+                    }
+                });
+            ui.end_row();
+
+            ui.label(RichText::new("Meter decay:").color(th.text_muted).size(11.5));
+            egui::ComboBox::from_id_salt("meter_dec")
+                .selected_text(self.config.meter_decay.label())
+                .width(combo_w)
+                .show_ui(ui, |ui| {
+                    for d in MeterDecay::ALL {
+                        ui.selectable_value(&mut self.config.meter_decay, d, d.label());
+                    }
+                });
+            ui.end_row();
+
+            ui.label(RichText::new("Layout density:").color(th.text_muted).size(11.5));
+            egui::ComboBox::from_id_salt("ui_dens")
+                .selected_text(self.config.ui_density.label())
+                .width(combo_w)
+                .show_ui(ui, |ui| {
+                    for d in UiDensity::ALL {
+                        ui.selectable_value(&mut self.config.ui_density, d, d.label());
+                    }
+                });
+            ui.end_row();
         });
-        ui.checkbox(&mut self.config.aero_blur, "Frosted glass blur")
-            .on_hover_text("Unchecked = crystal-clear see-through glass (read text behind the top bar). Checked = Windows Aero frosted blur behind the top bar.");
+
+        ui.add_space(4.0);
+        ui.checkbox(&mut self.config.aero_blur, "Frosted glass blur behind top bar")
+            .on_hover_text("Unchecked = crystal-clear see-through glass (read text behind the top bar). Checked = Windows Aero frosted blur.");
+        ui.checkbox(&mut self.config.show_signal_flow, "Show bottom Signal Flow strip")
+            .on_hover_text("Uncheck to give extra vertical space to live spectrum analyzers and controls.");
+        ui.checkbox(&mut self.config.mini_always_on_top, "Keep Mini-Mode always on top")
+            .on_hover_text("When checked, compact Mini-Mode floats above games and other windows.");
+
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("UI zoom:").color(th.text_muted).size(12.0));
+            ui.label(RichText::new("UI zoom:").color(th.text_muted).size(11.5));
             let cur = self.config.ui_zoom;
             if ui.small_button(" − ").on_hover_text("Zoom out (Ctrl + -)").clicked() {
                 self.set_ui_zoom(ui.ctx(), cur - 0.10);
@@ -3536,7 +4250,9 @@ impl MicFilterApp {
     fn bottom_panel(&mut self, ui: &mut Ui) {
         let th = pal(ui);
         let full = ui.max_rect();
-        let (glass_rgb, glass_op) = self.glass_style();
+        let (glass_rgb, glass_op, _) = self.glass_style();
+        let mstyle = self.config.meter_style;
+        let compact = self.config.ui_density == UiDensity::Compact;
         let p = ui.painter();
         // 5px translucent Aero glass outer bottom & side rim
         paint_side_glass_rims(p, full, glass_rgb, glass_op, th.dark);
@@ -3549,7 +4265,12 @@ impl MicFilterApp {
         p.line_segment([pos2(inner_rect.left(), inner_rect.top() + 1.0), pos2(inner_rect.right(), inner_rect.top() + 1.0)], Stroke::new(1.0, th.bot_sheen));
 
         egui::Frame::new()
-            .inner_margin(egui::Margin { left: 16, right: 16, top: 8, bottom: 10 })
+            .inner_margin(egui::Margin {
+                left: if compact { 12 } else { 16 },
+                right: if compact { 12 } else { 16 },
+                top: if compact { 5 } else { 8 },
+                bottom: if compact { 7 } else { 10 },
+            })
             .show(ui, |ui| {
                 ui.columns(2, |cols| {
                     let ui = &mut cols[0];
@@ -3562,7 +4283,7 @@ impl MicFilterApp {
                             ui.label(RichText::new("Solid = RMS · Tick = Peak").color(th.text_muted).size(10.5));
                         });
                     });
-                    win7_dual_meter(ui, self.meters.input_rms_db, self.meters.input_peak_db, false, true);
+                    win7_dual_meter(ui, self.meters.input_rms_db, self.meters.input_peak_db, false, true, mstyle);
                     let r = ui
                         .add(egui::Slider::new(&mut self.config.chain.input_gain_db, -24.0..=24.0).suffix(" dB").text("Input gain").max_decimals(1))
                         .on_hover_text("Pre-chain microphone gain. Double-click to reset to 0.0 dB.");
@@ -3617,7 +4338,7 @@ impl MicFilterApp {
                             });
                         }
                     });
-                    win7_dual_meter(ui, self.meters.output_rms_db, self.meters.output_peak_db, true, true);
+                    win7_dual_meter(ui, self.meters.output_rms_db, self.meters.output_peak_db, true, true, mstyle);
                     let r = ui
                         .add(egui::Slider::new(&mut self.config.chain.output_gain_db, -24.0..=24.0).suffix(" dB").text("Output gain").max_decimals(1))
                         .on_hover_text("Master post-chain output trim. Double-click to reset to 0.0 dB.");
@@ -3635,16 +4356,22 @@ impl MicFilterApp {
         let th = pal(ui);
         let kind = self.selected;
         let defs = ChainSettings::default();
+        let compact = self.config.ui_density == UiDensity::Compact;
+        let card_gap = if compact { 5.0 } else { 8.0 };
+        let az_pal = self.config.analyzer_palette;
+        let az = AnalyzerTheme::get(az_pal);
+        let mstyle = self.config.meter_style;
+        let show_flow = self.config.show_signal_flow;
 
-        // Reserve bottom space for the live signal-chain overview strip
-        let flow_h = 68.0;
-        let main_h = (ui.available_height() - flow_h - 8.0).max(200.0);
+        // Reserve bottom space for the live signal-chain overview strip when enabled
+        let flow_h = if show_flow { if compact { 58.0 } else { 68.0 } } else { 0.0 };
+        let main_h = (ui.available_height() - if show_flow { flow_h + 8.0 } else { 0.0 }).max(200.0);
 
         ui.allocate_ui_with_layout(vec2(ui.available_width(), main_h), egui::Layout::top_down(egui::Align::LEFT), |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 // Header
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(title_case(kind)).font(FontId::proportional(22.0)).color(th.heading));
+                    ui.label(RichText::new(title_case(kind)).font(FontId::proportional(if compact { 19.5 } else { 22.0 })).color(th.heading));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if aero_button(ui, "Reset Defaults", BtnIcon::None, BtnTone::Neutral, false, 102.0).clicked() {
                             self.push_undo_checkpoint();
@@ -3675,13 +4402,13 @@ impl MicFilterApp {
                         );
                     });
                 });
-                ui.label(RichText::new(kind.description()).color(th.text_muted).size(12.5));
+                ui.label(RichText::new(kind.description()).color(th.text_muted).size(12.0));
                 let (sep, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
                 ui.painter().line_segment(
                     [pos2(sep.left(), sep.center().y), pos2(sep.right(), sep.center().y)],
                     Stroke::new(1.0, th.divider),
                 );
-                ui.add_space(8.0);
+                ui.add_space(card_gap);
 
                 let c = &mut self.config.chain;
                 let m = &self.meters;
@@ -3696,6 +4423,32 @@ impl MicFilterApp {
                         win7_card(ui, |ui| {
                             ui.set_width(ui.available_width());
                             params(ui, "ns", |ui| {
+                                row(ui, "AI denoiser engine", |ui| {
+                                    for eng in DenoiserEngine::ALL {
+                                        let sel = c.noise.engine == eng;
+                                        let tip = match eng {
+                                            DenoiserEngine::RnNoise => {
+                                                "Ultra-fast classic neural denoiser (~10 ms lookahead, minimal CPU). Best when lowest latency matters."
+                                            }
+                                            DenoiserEngine::DeepFilterNet3 => {
+                                                "Studio-grade DeepFilterNet3 AI denoiser (~30 ms lookahead). Much clearer voice at 10+ inches and far better on keyboard clicks & fans."
+                                            }
+                                        };
+                                        if aero_button(
+                                            ui,
+                                            eng.label(),
+                                            BtnIcon::None,
+                                            if sel { BtnTone::Blue } else { BtnTone::Neutral },
+                                            sel,
+                                            150.0,
+                                        )
+                                        .on_hover_text(tip)
+                                        .clicked()
+                                        {
+                                            c.noise.engine = eng;
+                                        }
+                                    }
+                                });
                                 slider_def(
                                     ui,
                                     "Max reduction",
@@ -3704,26 +4457,51 @@ impl MicFilterApp {
                                     " dB",
                                     false,
                                     defs.noise.max_reduction_db,
-                                    "Caps how many dB RNNoise can suppress (20–35 dB leaves a natural room floor with fewer warbly artifacts; 60 dB = full suppression).",
+                                    "Caps how many dB the AI denoiser can suppress (24–35 dB leaves a natural room floor; 60 dB = full suppression).",
                                 );
-                                pct_slider_def(ui, "Wet / dry blend", &mut c.noise.strength, defs.noise.strength, "Blend between raw mic (0%) and RNNoise neural denoising (100%). Double-click to reset.");
+                                pct_slider_def(
+                                    ui,
+                                    "Wet / dry blend",
+                                    &mut c.noise.strength,
+                                    defs.noise.strength,
+                                    "Blend between raw mic (0%) and AI neural denoising (100%). Double-click to reset.",
+                                );
                                 row(ui, "Voice activity gate", |ui| {
                                     ui.checkbox(&mut c.noise.vad_gate, "Mute when no voice is detected")
-                                        .on_hover_text("Automatically fades output to silence whenever RNNoise detects non-speech.");
+                                        .on_hover_text("Automatically fades output to silence whenever the AI denoiser detects non-speech.");
                                 });
                                 if c.noise.vad_gate {
-                                    pct_slider_def(ui, "Gate sensitivity", &mut c.noise.vad_threshold, defs.noise.vad_threshold, "Higher = stricter voice detection required to keep mic open.");
+                                    pct_slider_def(
+                                        ui,
+                                        "Gate sensitivity",
+                                        &mut c.noise.vad_threshold,
+                                        defs.noise.vad_threshold,
+                                        "Higher = stricter voice detection required to keep mic open.",
+                                    );
                                 }
                             });
-                            ui.add_space(8.0);
-                            win7_bar(ui, "Live voice probability", m.vad, 1.0, BtnTone::Green, format!("{:.0}%", m.vad * 100.0));
+                            ui.add_space(6.0);
+                            win7_bar(ui, "Live voice probability", m.vad, 1.0, BtnTone::Green, format!("{:.0}%", m.vad * 100.0), mstyle);
                         });
-                        ui.add_space(8.0);
+                        ui.add_space(card_gap);
                         win7_card(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.label(RichText::new("Spectral Noise-Print & Room De-Reverb").color(th.heading).strong().size(12.5));
+                            ui.label(RichText::new("De-Click, Spectral Noise-Print & Room De-Reverb").color(th.heading).strong().size(12.5));
                             ui.add_space(4.0);
                             params(ui, "ns_spec", |ui| {
+                                row(ui, "De-Click softener", |ui| {
+                                    ui.checkbox(&mut c.noise.declick_enabled, "Soften mouth clicks, lip smacks & sharp key ticks")
+                                        .on_hover_text("0 ms latency transient suppressor that targets brief high-frequency clicks (< 5 ms) without muffling speech or 's'/'t' consonants.");
+                                });
+                                if c.noise.declick_enabled {
+                                    pct_slider_def(
+                                        ui,
+                                        "De-Click strength",
+                                        &mut c.noise.declick_amount,
+                                        defs.noise.declick_amount,
+                                        "How aggressively sharp mouth/key click transients are softened (45–65% is transparent).",
+                                    );
+                                }
                                 row(ui, "Spectral Noise-Print", |ui| {
                                     ui.checkbox(&mut c.noise.noise_print_enabled, "Subtract learned static room noise")
                                         .on_hover_text("ReaFIR-style static noise fingerprint subtraction — ideal for steady fan, AC, or GPU coil whine without AI warble.");
@@ -3785,11 +4563,15 @@ impl MicFilterApp {
                                     );
                                 }
                             });
+                            if c.noise.declick_enabled {
+                                ui.add_space(6.0);
+                                win7_bar(ui, "De-Click attenuation", m.declick, 12.0, BtnTone::Amber, format!("-{:.1} dB", m.declick), mstyle);
+                            }
                         });
-                        ui.add_space(10.0);
-                        waveform_compare_plot(ui, &self.history.pre_db, &self.history.post_db);
-                        ui.add_space(8.0);
-                        vad_timeline_plot(ui, &self.history.vad, c.noise.vad_gate.then_some(c.noise.vad_threshold));
+                        ui.add_space(card_gap + 2.0);
+                        waveform_compare_plot(ui, &self.history.pre_db, &self.history.post_db, az);
+                        ui.add_space(card_gap);
+                        vad_timeline_plot(ui, &self.history.vad, c.noise.vad_gate.then_some(c.noise.vad_threshold), c.noise.engine, az);
                     }
                     ModuleKind::HighPass => {
                         win7_card(ui, |ui| {
@@ -3820,12 +4602,37 @@ impl MicFilterApp {
                                 }
                             });
                         });
-                        ui.add_space(8.0);
+                        ui.add_space(card_gap);
+                        win7_card(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(RichText::new("Dynamic De-Plosive (P / B Pop Catcher)").color(th.heading).strong().size(12.5));
+                            ui.add_space(4.0);
+                            params(ui, "hp_pop", |ui| {
+                                row(ui, "De-Plosive", |ui| {
+                                    ui.checkbox(&mut c.highpass.deplosive_enabled, "Catch sudden P / B / T air-blast pops dynamically")
+                                        .on_hover_text("0 ms latency dynamic low-end catcher: ducks 20–160 Hz ONLY when a sudden sub-bass air burst hits without vocal mid-range energy, keeping normal speech warm.");
+                                });
+                                if c.highpass.deplosive_enabled {
+                                    pct_slider_def(
+                                        ui,
+                                        "De-Plosive strength",
+                                        &mut c.highpass.deplosive_amount,
+                                        defs.highpass.deplosive_amount,
+                                        "How strongly sudden low-end plosive thumps are attenuated (45–70% is natural).",
+                                    );
+                                }
+                            });
+                            if c.highpass.deplosive_enabled {
+                                ui.add_space(6.0);
+                                win7_bar(ui, "De-Plosive reduction", m.deplosive, 16.0, BtnTone::Amber, format!("-{:.1} dB", m.deplosive), mstyle);
+                            }
+                        });
+                        ui.add_space(card_gap);
                         analyzer_mode_bar(ui, &mut self.show_spectrogram);
                         if self.show_spectrogram {
-                            spectrogram_plot(ui, &self.spec_cols, &mut self.spec_pixels, &mut self.spec_dirty, &mut self.spec_tex, 260.0);
+                            spectrogram_plot(ui, &self.spec_cols, &mut self.spec_pixels, &mut self.spec_dirty, &mut self.spec_tex, az_pal, 236.0);
                         } else {
-                            response_plot(ui, c, &self.pre_spec, &self.post_spec, &mut self.dragging_eq, false, 260.0);
+                            response_plot(ui, c, &self.pre_spec, &self.post_spec, &mut self.dragging_eq, false, az, 236.0);
                         }
                     }
                     ModuleKind::Expander => {
@@ -3845,7 +4652,7 @@ impl MicFilterApp {
                                         slider_def(ui, "Release", &mut c.expander.release_ms, 10.0..=2000.0, " ms", true, defs.expander.release_ms, "How smoothly the mic fades down after you stop speaking.");
                                     });
                                     ui.add_space(6.0);
-                                    win7_gr_bar(ui, m.expander, c.expander.range_db.max(1.0));
+                                    win7_gr_bar(ui, m.expander, c.expander.range_db.max(1.0), mstyle);
                                 });
                                 ui.add_space(18.0);
                                 transfer_plot_dual(
@@ -3854,11 +4661,12 @@ impl MicFilterApp {
                                     m.expander_in_db,
                                     |db| dsp::expander_transfer_db(db, &c.expander),
                                     (c.expander.hysteresis_db > 0.1).then_some(|db: f32| dsp::expander_transfer_closed_db(db, &c.expander)),
+                                    az,
                                 );
                             });
                         });
-                        ui.add_space(10.0);
-                        gr_history_plot(ui, "Expander Gain Reduction History (last 6s)", &self.history.expander_gr, c.expander.range_db.max(12.0));
+                        ui.add_space(card_gap + 2.0);
+                        gr_history_plot(ui, "Expander Gain Reduction History (last 6s)", &self.history.expander_gr, c.expander.range_db.max(12.0), az);
                     }
                     ModuleKind::DeEsser => {
                         win7_card(ui, |ui| {
@@ -3899,23 +4707,48 @@ impl MicFilterApp {
                                         .size(11.0),
                                 );
                             }
-                            ui.add_space(8.0);
-                            win7_gr_bar(ui, m.deesser, c.deesser.max_reduction_db.max(1.0));
+                            ui.add_space(6.0);
+                            win7_gr_bar(ui, m.deesser, c.deesser.max_reduction_db.max(1.0), mstyle);
                         });
-                        ui.add_space(8.0);
+                        ui.add_space(card_gap);
+                        win7_card(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(RichText::new("Smart De-Breath Attenuator").color(th.heading).strong().size(12.5));
+                            ui.add_space(4.0);
+                            params(ui, "de_br", |ui| {
+                                row(ui, "De-Breath", |ui| {
+                                    ui.checkbox(&mut c.deesser.debreath_enabled, "Soften loud inhales between phrases")
+                                        .on_hover_text("Detects sustained unvoiced breath air (~1.5–4 kHz without voiced chest fundamentals) and smoothly softens loud inhales without chopping words or quick consonants.");
+                                });
+                                if c.deesser.debreath_enabled {
+                                    pct_slider_def(
+                                        ui,
+                                        "De-Breath strength",
+                                        &mut c.deesser.debreath_amount,
+                                        defs.deesser.debreath_amount,
+                                        "How much loud inhales are attenuated (45–65% keeps natural human phrasing without distracting gasps).",
+                                    );
+                                }
+                            });
+                            if c.deesser.debreath_enabled {
+                                ui.add_space(6.0);
+                                win7_bar(ui, "De-Breath reduction", m.debreath, 14.0, BtnTone::Blue, format!("-{:.1} dB", m.debreath), mstyle);
+                            }
+                        });
+                        ui.add_space(card_gap);
                         analyzer_mode_bar(ui, &mut self.show_spectrogram);
                         if self.show_spectrogram {
-                            spectrogram_plot(ui, &self.spec_cols, &mut self.spec_pixels, &mut self.spec_dirty, &mut self.spec_tex, 210.0);
+                            spectrogram_plot(ui, &self.spec_cols, &mut self.spec_pixels, &mut self.spec_dirty, &mut self.spec_tex, az_pal, 196.0);
                         } else {
-                            deesser_spectrum_plot(ui, &mut c.deesser, &self.pre_spec, &self.post_spec);
+                            deesser_spectrum_plot(ui, &mut c.deesser, &self.pre_spec, &self.post_spec, az);
                         }
                     }
                     ModuleKind::Eq => {
                         analyzer_mode_bar(ui, &mut self.show_spectrogram);
                         if self.show_spectrogram {
-                            spectrogram_plot(ui, &self.spec_cols, &mut self.spec_pixels, &mut self.spec_dirty, &mut self.spec_tex, 218.0);
+                            spectrogram_plot(ui, &self.spec_cols, &mut self.spec_pixels, &mut self.spec_dirty, &mut self.spec_tex, az_pal, 218.0);
                         } else {
-                            response_plot(ui, c, &self.pre_spec, &self.post_spec, &mut self.dragging_eq, true, 218.0);
+                            response_plot(ui, c, &self.pre_spec, &self.post_spec, &mut self.dragging_eq, true, az, 218.0);
                         }
                         ui.label(
                             RichText::new("Tip: drag numbered glass orbs on the graph · scroll wheel adjusts Q · click S to solo a band · double-click resets gain")
@@ -3981,10 +4814,10 @@ impl MicFilterApp {
                                 });
                                 ui.add_space(4.0);
                                 let bar_span = c.compressor.leveler_max_boost_db.max(c.compressor.leveler_max_cut_db).max(18.0);
-                                win7_bipolar_bar(ui, "Auto-leveler gain", live_leveler_db, bar_span);
+                                win7_bipolar_bar(ui, "Auto-leveler gain", live_leveler_db, bar_span, mstyle);
                             }
                         });
-                        ui.add_space(8.0);
+                        ui.add_space(card_gap);
                         win7_card(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal_top(|ui| {
@@ -3999,7 +4832,7 @@ impl MicFilterApp {
                                         slider_def(ui, "Makeup gain", &mut c.compressor.makeup_db, 0.0..=24.0, " dB", false, defs.compressor.makeup_db, "Boosts the compressed signal back up to a healthy speaking loudness.");
                                     });
                                     ui.add_space(8.0);
-                                    win7_gr_bar(ui, m.compressor, 24.0);
+                                    win7_gr_bar(ui, m.compressor, 24.0, mstyle);
                                 });
                                 ui.add_space(18.0);
                                 transfer_plot_dual(
@@ -4008,11 +4841,12 @@ impl MicFilterApp {
                                     m.compressor_in_db,
                                     |db| dsp::compressor_transfer_db(db, &c.compressor),
                                     None::<fn(f32) -> f32>,
+                                    az,
                                 );
                             });
                         });
-                        ui.add_space(10.0);
-                        gr_history_plot(ui, "Compressor Gain Reduction History (last 6s)", &self.history.compressor_gr, 24.0);
+                        ui.add_space(card_gap + 2.0);
+                        gr_history_plot(ui, "Compressor Gain Reduction History (last 6s)", &self.history.compressor_gr, 24.0, az);
                     }
                     ModuleKind::Limiter => {
                         win7_card(ui, |ui| {
@@ -4022,14 +4856,14 @@ impl MicFilterApp {
                                 slider_def(ui, "Release", &mut c.limiter.release_ms, 10.0..=500.0, " ms", true, defs.limiter.release_ms, "How quickly the limiter recovers after catching a shout or peak.");
                             });
                             ui.add_space(8.0);
-                            win7_gr_bar(ui, m.limiter, 12.0);
+                            win7_gr_bar(ui, m.limiter, 12.0, mstyle);
                         });
-                        ui.add_space(10.0);
-                        limiter_scope_plot(ui, &self.history.post_db, &self.history.limiter_gr, c.limiter.ceiling_db);
+                        ui.add_space(card_gap + 2.0);
+                        limiter_scope_plot(ui, &self.history.post_db, &self.history.limiter_gr, c.limiter.ceiling_db, az);
                     }
                 }
                 if start_np_learn {
-                    self.calib = CalibState::Idle;
+                    self.cancel_calibration();
                     self.shared.stop_loop();
                     if self.engine.is_none() {
                         self.start();
@@ -4051,8 +4885,10 @@ impl MicFilterApp {
             });
         });
 
-        ui.add_space(6.0);
-        self.signal_flow_strip(ui, flow_h);
+        if show_flow {
+            ui.add_space(6.0);
+            self.signal_flow_strip(ui, flow_h);
+        }
     }
 
     /// Always-visible horizontal signal chain strip pinned at the bottom of the central pane.
@@ -4123,6 +4959,7 @@ impl MicFilterApp {
             if on {
                 let act = self.module_activity(kind);
                 let fill_col = match kind {
+                    ModuleKind::HighPass if self.config.chain.highpass.deplosive_enabled && act > 0.04 => AERO_AMBER,
                     ModuleKind::NoiseSuppression | ModuleKind::HighPass | ModuleKind::Eq => AERO_GREEN,
                     _ => AERO_AMBER,
                 };
@@ -4145,7 +4982,8 @@ impl MicFilterApp {
         let th = pal(ui);
         let dark = th.dark;
         let running = self.engine.is_some();
-        let (glass_rgb, glass_op) = self.glass_style();
+        let (glass_rgb, glass_op, glass_sheen) = self.glass_style();
+        let mstyle = self.config.meter_style;
 
         egui::Panel::top("mini_top")
             .frame(egui::Frame::new().fill(Color32::TRANSPARENT).inner_margin(0))
@@ -4154,7 +4992,7 @@ impl MicFilterApp {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let title_h = 30.0;
                 let (title_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), title_h), Sense::hover());
-                paint_translucent_aero_glass(ui.painter(), title_rect, glass_rgb, glass_op, dark);
+                paint_translucent_aero_glass(ui.painter(), title_rect, glass_rgb, glass_op, glass_sheen, dark);
 
                 let cap_right = title_rect.right() - 7.0;
                 let close_w = 44.0;
@@ -4316,11 +5154,11 @@ impl MicFilterApp {
                 // Row 2: Compact dual Input + Output Win7 meters
                 ui.horizontal(|ui| {
                     ui.add_sized(vec2(28.0, 20.0), egui::Label::new(RichText::new("IN").color(th.heading).strong().size(11.0)));
-                    win7_dual_meter(ui, self.meters.input_rms_db, self.meters.input_peak_db, false, false);
+                    win7_dual_meter(ui, self.meters.input_rms_db, self.meters.input_peak_db, false, false, mstyle);
                 });
                 ui.horizontal(|ui| {
                     ui.add_sized(vec2(28.0, 20.0), egui::Label::new(RichText::new("OUT").color(th.heading).strong().size(11.0)));
-                    win7_dual_meter(ui, self.meters.output_rms_db, self.meters.output_peak_db, true, false);
+                    win7_dual_meter(ui, self.meters.output_rms_db, self.meters.output_peak_db, true, false, mstyle);
                 });
             });
     }
@@ -4433,6 +5271,684 @@ impl MicFilterApp {
             self.show_wizard = false;
         }
     }
+
+    // -----------------------------------------------------------------------
+    // 1-Click Audio Health Diagnostics & Conflict Checker Modal
+    // -----------------------------------------------------------------------
+    fn diagnostics_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_diagnostics {
+            return;
+        }
+        if self.diag_report.is_none() {
+            self.run_diagnostics();
+        }
+        let th = ThemePalette::get(self.config.dark_mode);
+        let report = match self.diag_report.clone() {
+            Some(r) => r,
+            None => return,
+        };
+        let mut open = self.show_diagnostics;
+        let mut close_now = false;
+        let mut clicked_action = DiagAction::None;
+        let mut do_rescan = false;
+        let mut open_win_sound = false;
+        let mut open_classic_sound = false;
+
+        let errs = report.items.iter().filter(|i| i.severity == DiagSeverity::Error).count();
+        let warns = report.items.iter().filter(|i| i.severity == DiagSeverity::Warn).count();
+
+        egui::Window::new("Audio Health & Diagnostics")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .fixed_size(vec2(540.0, 410.0))
+            .show(ctx, |ui| {
+                // Summary header banner
+                let (s_bg, s_bdr, s_col, s_txt) = if errs > 0 {
+                    (
+                        th.banner_err_bg,
+                        th.banner_err_border,
+                        th.err_text,
+                        format!("⚠ {errs} critical issue(s) found — use the 1-click fixes below."),
+                    )
+                } else if warns > 0 {
+                    (
+                        th.banner_warn_bg,
+                        th.banner_warn_border,
+                        th.warn_text,
+                        format!("ℹ {warns} recommendation(s) found to optimize latency & clarity."),
+                    )
+                } else {
+                    (
+                        th.banner_ok_bg,
+                        th.banner_ok_border,
+                        th.ok_text,
+                        "✓ All audio routing, sample-rate, volume, and DSP checks passed!".into(),
+                    )
+                };
+                egui::Frame::new()
+                    .fill(s_bg)
+                    .stroke(Stroke::new(1.0, s_bdr))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.set_width((ui.available_width() - 4.0).max(200.0));
+                        ui.label(RichText::new(s_txt).color(s_col).strong().size(12.0));
+                        if !report.running_apps.is_empty() {
+                            ui.label(
+                                RichText::new(format!("Active audio apps: {}", report.running_apps.join(" · ")))
+                                    .color(th.text_muted)
+                                    .size(10.5),
+                            );
+                        }
+                    });
+
+                ui.add_space(8.0);
+                egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+                    for item in &report.items {
+                        let (badge_txt, b_bg, b_bdr, b_col) = match item.severity {
+                            DiagSeverity::Ok => ("OK", th.banner_ok_bg, th.banner_ok_border, th.ok_text),
+                            DiagSeverity::Warn => ("CHECK", th.banner_warn_bg, th.banner_warn_border, th.warn_text),
+                            DiagSeverity::Error => ("ISSUE", th.banner_err_bg, th.banner_err_border, th.err_text),
+                        };
+                        win7_card(ui, |ui| {
+                            ui.set_width((ui.available_width() - 4.0).max(200.0));
+                            ui.horizontal(|ui| {
+                                paint_pill_badge(ui, badge_txt, b_bg, b_bdr, b_col, None);
+                                ui.label(RichText::new(&item.title).color(th.text).strong().size(12.0));
+                                if item.action != DiagAction::None {
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        let tone = match item.severity {
+                                            DiagSeverity::Error => BtnTone::Green,
+                                            DiagSeverity::Warn => BtnTone::Blue,
+                                            DiagSeverity::Ok => BtnTone::Neutral,
+                                        };
+                                        if aero_button(ui, &item.action_label, BtnIcon::None, tone, item.severity == DiagSeverity::Error, 108.0).clicked() {
+                                            clicked_action = item.action;
+                                        }
+                                    });
+                                }
+                            });
+                            ui.add_space(2.0);
+                            ui.label(RichText::new(&item.detail).color(th.text_muted).size(11.0));
+                        });
+                        ui.add_space(5.0);
+                    }
+                });
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if aero_button(ui, "Rescan", BtnIcon::Refresh, BtnTone::Blue, false, 84.0).clicked() {
+                        do_rescan = true;
+                    }
+                    if aero_button(ui, "Windows Sound", BtnIcon::None, BtnTone::Neutral, false, 108.0)
+                        .on_hover_text("Open Windows Sound Settings")
+                        .clicked()
+                    {
+                        open_win_sound = true;
+                    }
+                    if aero_button(ui, "Sound Panel (mmsys.cpl)", BtnIcon::None, BtnTone::Neutral, false, 154.0)
+                        .on_hover_text("Open classic Windows Sound Control Panel to verify 48000 Hz sample rate")
+                        .clicked()
+                    {
+                        open_classic_sound = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if aero_button(ui, "Close", BtnIcon::None, BtnTone::Neutral, false, 68.0).clicked() {
+                            close_now = true;
+                        }
+                    });
+                });
+            });
+
+        self.show_diagnostics = open && !close_now;
+
+        if open_win_sound {
+            sys_win::open_windows_sound_settings();
+        }
+        if open_classic_sound {
+            sys_win::open_classic_sound_panel();
+        }
+        match clicked_action {
+            DiagAction::None => {}
+            DiagAction::UnmuteMic => match self.apply_os_mic_level(85.0) {
+                Ok(pct) => {
+                    self.show_notice(format!("Unmuted Windows microphone and set level to {pct:.0}%."));
+                    do_rescan = true;
+                }
+                Err(e) => self.error = Some(e),
+            },
+            DiagAction::SetMicVol(target) => match self.apply_os_mic_level(target as f32) {
+                Ok(pct) => {
+                    let extra = if self.config.mic_vol_lock_enabled {
+                        " (Anti-AGC Lock updated)"
+                    } else {
+                        ""
+                    };
+                    self.show_notice(format!("Set Windows microphone level to {pct:.0}%{extra}."));
+                    do_rescan = true;
+                }
+                Err(e) => self.error = Some(e),
+            },
+            DiagAction::FixOutputVol => {
+                match sys_win::fix_endpoint_volume(self.config.output_device.as_deref(), false, Some(100.0)) {
+                    Ok(()) => {
+                        self.show_notice("Unmuted VB-Audio Virtual Cable and set output to 100%.");
+                        do_rescan = true;
+                    }
+                    Err(e) => self.error = Some(e),
+                }
+            }
+            DiagAction::EnableAntiAgc => {
+                let target = sys_win::get_endpoint_volume_info(self.config.input_device.as_deref(), true)
+                    .map(|v| v.volume_pct.clamp(70.0, 95.0).round())
+                    .unwrap_or(85.0);
+                self.config.mic_vol_lock_pct = target;
+                self.config.mic_vol_lock_enabled = true;
+                self.vol_worker.sync(self.config.input_device.as_deref(), true, target, true);
+                self.show_notice(format!("Enabled Anti-AGC Volume Lock at {target:.0}%."));
+                do_rescan = true;
+            }
+            DiagAction::BumpBuffer => {
+                self.config.buffer_ms = (self.config.buffer_ms + 10.0).min(120.0);
+                self.shared.buffer_ms.store(self.config.buffer_ms);
+                self.show_notice(format!("Increased output buffer to {:.0} ms.", self.config.buffer_ms));
+                do_rescan = true;
+            }
+            DiagAction::SwitchRnNoise => {
+                self.push_undo_checkpoint();
+                self.config.chain.noise.engine = DenoiserEngine::RnNoise;
+                self.sync_undo_baseline();
+                self.show_notice("Switched AI denoiser to RNNoise (Fast · 10 ms).");
+                do_rescan = true;
+            }
+            DiagAction::OpenWizard => {
+                self.show_diagnostics = false;
+                self.wizard_mic = self.config.input_device.clone();
+                self.wizard_mon = self.config.monitor_device.clone();
+                self.show_wizard = true;
+            }
+            DiagAction::OpenClassicSound => {
+                sys_win::open_classic_sound_panel();
+            }
+        }
+        if do_rescan {
+            self.refresh_devices_and_follow_defaults(false);
+            self.run_diagnostics();
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Smart Auto-Calibrate 2.0: Pre-Check & Results / Selective Apply Modal
+    // -----------------------------------------------------------------------
+    fn calibration_modal(&mut self, ctx: &egui::Context) {
+        let th = ThemePalette::get(self.config.dark_mode);
+        match &mut self.calib {
+            CalibState::PreCheck { muted, volume_pct, clipping } => {
+                let is_muted = *muted;
+                let vol = *volume_pct;
+                let is_clip = *clipping;
+                let clip_advice = is_clip.then(|| {
+                    audio::recommend_mic_level_for_clip(
+                        Some(vol),
+                        self.input_clip_rms_db,
+                        self.input_clip_events.max(1),
+                    )
+                });
+                let mut open = true;
+                let mut fix_target: Option<f32> = None;
+                let mut open_sound_panel = false;
+                let mut continue_anyway = false;
+                let mut cancel_now = false;
+
+                egui::Window::new("Pre-Calibration Microphone Check")
+                    .open(&mut open)
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+                    .fixed_size(vec2(470.0, 224.0))
+                    .show(ctx, |ui| {
+                        let (title, body, target_pct, btn_lbl): (&str, String, Option<f32>, String) = if is_muted {
+                            (
+                                "Your microphone is currently muted in Windows",
+                                "Auto-Calibrate cannot hear your mic while Windows Sound Settings has it muted. Unmute and set it to 85% before calibrating?".into(),
+                                Some(85.0),
+                                "Unmute & Set 85%, Then Start".into(),
+                            )
+                        } else if let Some(ref adv) = clip_advice {
+                            let lbl = match adv.suggested_os_pct {
+                                Some(t) => format!("Lower to {t:.0}% & Start"),
+                                None => "Open Sound Panel".into(),
+                            };
+                            (
+                                "Microphone input is clipping (0 dBFS)",
+                                adv.summary.clone(),
+                                adv.suggested_os_pct,
+                                lbl,
+                            )
+                        } else {
+                            (
+                                "Windows microphone level is very low",
+                                "A low Windows slider can starve AI noise suppression and distant speech (unless your mic has a high physical gain dial). Raise it to 85% before calibrating?".into(),
+                                Some(85.0),
+                                "Set Mic to 85% & Start".into(),
+                            )
+                        };
+                        egui::Frame::new()
+                            .fill(if is_muted { th.banner_err_bg } else { th.banner_warn_bg })
+                            .stroke(Stroke::new(1.0, if is_muted { th.banner_err_border } else { th.banner_warn_border }))
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(egui::Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.set_width((ui.available_width() - 4.0).max(200.0));
+                                ui.label(
+                                    RichText::new(format!("{title} (currently {vol:.0}%)"))
+                                        .color(if is_muted { th.err_text } else { th.warn_text })
+                                        .strong()
+                                        .size(12.5),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(RichText::new(body).color(th.text).size(11.5));
+                            });
+
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            if aero_button(ui, "Cancel", BtnIcon::None, BtnTone::Neutral, false, 68.0).clicked() {
+                                cancel_now = true;
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if let Some(t) = target_pct {
+                                    if aero_button(ui, &btn_lbl, BtnIcon::Wand, BtnTone::Green, true, 168.0).clicked() {
+                                        fix_target = Some(t);
+                                    }
+                                } else if aero_button(ui, &btn_lbl, BtnIcon::None, BtnTone::Blue, true, 136.0).clicked() {
+                                    open_sound_panel = true;
+                                }
+                                if !is_muted
+                                    && aero_button(ui, "Continue Anyway", BtnIcon::None, BtnTone::Neutral, false, 118.0).clicked()
+                                {
+                                    continue_anyway = true;
+                                }
+                            });
+                        });
+                    });
+
+                if open_sound_panel {
+                    sys_win::open_classic_sound_panel();
+                } else if let Some(target) = fix_target {
+                    match self.apply_os_mic_level(target) {
+                        Ok(_) => self.begin_calibration_capture(),
+                        Err(e) => {
+                            self.error = Some(e);
+                            self.calib = CalibState::Idle;
+                        }
+                    }
+                } else if continue_anyway {
+                    self.begin_calibration_capture();
+                } else if cancel_now || !open {
+                    self.calib = CalibState::Idle;
+                }
+            }
+            CalibState::Review {
+                prev_chain,
+                analysis,
+                sel,
+                save_to_slot_b,
+                lock_anti_agc,
+                win_mic_pct,
+            } => {
+                let mut open = true;
+                let mut do_apply = false;
+                let mut do_recalib = false;
+                let mut do_cancel = false;
+                let mut do_lower_win_mic: Option<f32> = None;
+                let mut do_open_sound_panel = false;
+                let prev = *prev_chain;
+                let prop = analysis.proposed;
+                let clipped = analysis.hardware_clipped;
+                let cur_win_pct = *win_mic_pct;
+                let review_clip_advice = clipped.then(|| {
+                    audio::recommend_mic_level_for_clip(cur_win_pct, analysis.voice_db, 2)
+                });
+
+                egui::Window::new("Smart Auto-Calibrate Results")
+                    .open(&mut open)
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+                    .fixed_size(vec2(560.0, 468.0))
+                    .show(ctx, |ui| {
+                        // 1. Measured Room & Voice Profile Summary
+                        win7_card(ui, |ui| {
+                            ui.set_width((ui.available_width() - 4.0).max(200.0));
+                            ui.label(RichText::new("Measured Room & Voice Profile").color(th.heading).strong().size(12.5));
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
+                                paint_pill_badge(
+                                    ui,
+                                    &format!("Noise {:.0} dB", analysis.noise_db),
+                                    th.pill_bg,
+                                    th.pill_border,
+                                    th.text,
+                                    Some("Settled quiet room floor (first 300 ms mouse click ignored)"),
+                                );
+                                paint_pill_badge(
+                                    ui,
+                                    &format!("Voice {:.0} dB", analysis.voice_db),
+                                    th.banner_info_bg,
+                                    th.banner_info_border,
+                                    th.heading,
+                                    Some("75th-percentile active speech RMS"),
+                                );
+                                paint_pill_badge(
+                                    ui,
+                                    &format!("Peak {:.1} dB", analysis.peak_db),
+                                    if clipped { th.banner_err_bg } else { th.pill_bg },
+                                    if clipped { th.banner_err_border } else { th.pill_border },
+                                    if clipped { th.err_text } else { th.text },
+                                    Some("98th-percentile active speech peak"),
+                                );
+                                let (snr_bg, snr_bdr, snr_col) = if analysis.snr_db >= 24.0 {
+                                    (th.banner_ok_bg, th.banner_ok_border, th.ok_text)
+                                } else if analysis.snr_db >= 16.0 {
+                                    (th.banner_info_bg, th.banner_info_border, th.heading)
+                                } else {
+                                    (th.banner_warn_bg, th.banner_warn_border, th.warn_text)
+                                };
+                                paint_pill_badge(
+                                    ui,
+                                    &format!("SNR +{:.0} dB", analysis.snr_db),
+                                    snr_bg,
+                                    snr_bdr,
+                                    snr_col,
+                                    Some("Voice-to-noise ratio"),
+                                );
+                                paint_pill_badge(
+                                    ui,
+                                    analysis.distance.label(),
+                                    th.pill_bg,
+                                    th.pill_border,
+                                    th.heading,
+                                    Some("Estimated speaking distance from raw mic level"),
+                                );
+                            });
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
+                                let hum_txt = match analysis.detected_hum {
+                                    HumFilter::Off => "Hum: Clean".to_string(),
+                                    HumFilter::Hz60 => format!("Hum: 60 Hz ({}h)", analysis.detected_hum_harmonics),
+                                    HumFilter::Hz50 => format!("Hum: 50 Hz ({}h)", analysis.detected_hum_harmonics),
+                                };
+                                paint_pill_badge(
+                                    ui,
+                                    &hum_txt,
+                                    if analysis.detected_hum == HumFilter::Off { th.banner_ok_bg } else { th.banner_warn_bg },
+                                    if analysis.detected_hum == HumFilter::Off { th.banner_ok_border } else { th.banner_warn_border },
+                                    if analysis.detected_hum == HumFilter::Off { th.ok_text } else { th.warn_text },
+                                    Some("16,384-pt FFT electrical power-hum scan"),
+                                );
+                                if let Some(f0) = analysis.voice_f0_hz {
+                                    paint_pill_badge(
+                                        ui,
+                                        &format!("Voice Low ~{f0:.0} Hz"),
+                                        th.pill_bg,
+                                        th.pill_border,
+                                        th.text,
+                                        Some("Lowest measured vocal fundamental used to place High-Pass safely below your voice"),
+                                    );
+                                }
+                                let sib_txt = match analysis.sibilance_hz {
+                                    Some(hz) => format!("Sibilance {:.1} kHz", hz / 1000.0),
+                                    None => "Sibilance: Natural".to_string(),
+                                };
+                                paint_pill_badge(
+                                    ui,
+                                    &sib_txt,
+                                    th.pill_bg,
+                                    th.pill_border,
+                                    th.text,
+                                    Some("Energy-weighted 's'/'sh' sibilance peak frequency"),
+                                );
+                                paint_pill_badge(
+                                    ui,
+                                    if analysis.plosives_detected { "Plosives: Detected" } else { "Plosives: Clean" },
+                                    if analysis.plosives_detected { th.banner_warn_bg } else { th.banner_ok_bg },
+                                    if analysis.plosives_detected { th.banner_warn_border } else { th.banner_ok_border },
+                                    if analysis.plosives_detected { th.warn_text } else { th.ok_text },
+                                    Some("Sub-150 Hz P/B air-blast burst scan"),
+                                );
+                                if analysis.mud_ratio_db > 10.0 {
+                                    paint_pill_badge(
+                                        ui,
+                                        &format!("Room Mud +{:.0} dB", analysis.mud_ratio_db),
+                                        th.banner_warn_bg,
+                                        th.banner_warn_border,
+                                        th.warn_text,
+                                        Some("220–450 Hz boxy room resonance exceeded 2–4.5 kHz clarity — Vocal Clarity recommended"),
+                                    );
+                                }
+                            });
+                            if let Some(ref adv) = review_clip_advice {
+                                ui.add_space(5.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("⚠ {}", adv.summary))
+                                            .color(th.err_text)
+                                            .strong()
+                                            .size(11.0),
+                                    );
+                                    if let Some(target) = adv.suggested_os_pct {
+                                        let lbl = format!("Set OS Mic {target:.0}%");
+                                        if aero_button(ui, &lbl, BtnIcon::None, BtnTone::Amber, false, 112.0).clicked() {
+                                            do_lower_win_mic = Some(target);
+                                        }
+                                    }
+                                    if (adv.likely_hardware_gain || adv.suggested_os_pct.is_none())
+                                        && aero_button(ui, "Sound Panel", BtnIcon::None, BtnTone::Neutral, false, 88.0).clicked()
+                                    {
+                                        do_open_sound_panel = true;
+                                    }
+                                });
+                            }
+                        });
+
+                        ui.add_space(7.0);
+                        // 2. Selective Apply Checkboxes (Before -> After summary for each category)
+                        win7_card(ui, |ui| {
+                            ui.set_width((ui.available_width() - 4.0).max(200.0));
+                            ui.label(RichText::new("Recommended Changes (uncheck any group to keep your current tuning)").color(th.heading).strong().size(12.0));
+                            ui.add_space(4.0);
+
+                            // Group 1: Gain & Dynamics
+                            ui.checkbox(&mut sel.gain_dynamics, RichText::new("Gain, Expander & Compressor").strong().color(th.text));
+                            let lev_note = if prop.compressor.leveler_enabled {
+                                format!(" · Auto-Leveler ON (+{:.0} dB)", prop.compressor.leveler_max_boost_db)
+                            } else {
+                                " · Auto-Leveler OFF".to_string()
+                            };
+                            ui.label(
+                                RichText::new(format!(
+                                    "   Input {:+.1} → {:+.1} dB · Expander {:.0} → {:.0} dB · Comp {:.0} → {:.0} dB{lev_note}",
+                                    prev.input_gain_db, prop.input_gain_db,
+                                    prev.expander.threshold_db, prop.expander.threshold_db,
+                                    prev.compressor.threshold_db, prop.compressor.threshold_db,
+                                ))
+                                .color(th.text_muted)
+                                .size(11.0),
+                            );
+
+                            ui.add_space(3.0);
+                            // Group 2: AI Denoiser & Room Cleanup
+                            ui.checkbox(&mut sel.noise_cleanup, RichText::new("AI Denoiser, De-Click, De-Reverb & Noise-Print").strong().color(th.text));
+                            let np_note = if analysis.recommend_noise_print {
+                                " · 2s Noise-Print ON"
+                            } else if analysis.noise_profile.is_some() {
+                                " · 2s Noise-Print saved (Off)"
+                            } else {
+                                ""
+                            };
+                            let dr_note = if prop.noise.dereverb_enabled { " · De-Reverb ON" } else { "" };
+                            let dc_note = if prop.noise.declick_enabled { " · De-Click ON" } else { "" };
+                            ui.label(
+                                RichText::new(format!(
+                                    "   {} → {} · Max {:.0} dB{dc_note}{dr_note}{np_note}",
+                                    prev.noise.engine.short_badge(),
+                                    prop.noise.engine.label(),
+                                    prop.noise.max_reduction_db,
+                                ))
+                                .color(th.text_muted)
+                                .size(11.0),
+                            );
+
+                            ui.add_space(3.0);
+                            // Group 3: High-Pass, Hum & De-Plosive
+                            ui.checkbox(&mut sel.hpf_hum_plosive, RichText::new("High-Pass Filter, Power-Hum Notch & De-Plosive").strong().color(th.text));
+                            let hum_s = match prop.highpass.hum_filter {
+                                HumFilter::Off => "Hum Off".to_string(),
+                                HumFilter::Hz60 => format!("60 Hz ({}h)", prop.highpass.hum_harmonics),
+                                HumFilter::Hz50 => format!("50 Hz ({}h)", prop.highpass.hum_harmonics),
+                            };
+                            let pop_s = if prop.highpass.deplosive_enabled {
+                                format!("De-Plosive ON ({:.0}%)", prop.highpass.deplosive_amount * 100.0)
+                            } else {
+                                "De-Plosive Off".to_string()
+                            };
+                            ui.label(
+                                RichText::new(format!(
+                                    "   HPF {:.0} → {:.0} Hz (24 dB/oct) · {hum_s} · {pop_s}",
+                                    prev.highpass.freq, prop.highpass.freq
+                                ))
+                                .color(th.text_muted)
+                                .size(11.0),
+                            );
+
+                            ui.add_space(3.0);
+                            // Group 4: De-Esser, De-Breath & Vocal Clarity
+                            ui.checkbox(&mut sel.deesser_clarity, RichText::new("De-Esser, Smart De-Breath & Vocal Clarity").strong().color(th.text));
+                            let clr_s = if prop.eq.clarity_enabled {
+                                format!("Vocal Clarity ON ({:.0}%)", prop.eq.clarity * 100.0)
+                            } else {
+                                "Vocal Clarity Off".to_string()
+                            };
+                            let br_s = if prop.deesser.debreath_enabled { "De-Breath ON" } else { "De-Breath Off" };
+                            ui.label(
+                                RichText::new(format!(
+                                    "   De-Esser {:.1} → {:.1} kHz (thresh {:.0} dB) · {br_s} · {clr_s}",
+                                    prev.deesser.freq / 1000.0,
+                                    prop.deesser.freq / 1000.0,
+                                    prop.deesser.threshold_db,
+                                ))
+                                .color(th.text_muted)
+                                .size(11.0),
+                            );
+                        });
+
+                        ui.add_space(6.0);
+                        // 3. Compare & Protect Options
+                        ui.horizontal(|ui| {
+                            ui.checkbox(save_to_slot_b, "Save previous chain into Slot B (instant A / B compare)");
+                        });
+                        if let Some(pct) = cur_win_pct {
+                            ui.checkbox(
+                                lock_anti_agc,
+                                format!("Lock Windows mic volume at {pct:.0}% (Anti-AGC Guard)"),
+                            )
+                            .on_hover_text("Prevents Discord, Chrome, or Steam from silently moving your Windows mic slider after calibration.");
+                        }
+
+                        ui.add_space(8.0);
+                        let any_sel = sel.gain_dynamics || sel.noise_cleanup || sel.hpf_hum_plosive || sel.deesser_clarity;
+                        ui.horizontal(|ui| {
+                            if aero_button(ui, "Recalibrate", BtnIcon::Refresh, BtnTone::Neutral, false, 96.0).clicked() {
+                                do_recalib = true;
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui
+                                    .add_enabled_ui(any_sel, |ui| {
+                                        aero_button(ui, "Apply Selected", BtnIcon::Wand, BtnTone::Green, true, 122.0)
+                                    })
+                                    .inner
+                                    .clicked()
+                                {
+                                    do_apply = true;
+                                }
+                                if aero_button(ui, "Cancel", BtnIcon::None, BtnTone::Neutral, false, 68.0).clicked() {
+                                    do_cancel = true;
+                                }
+                            });
+                        });
+                    });
+
+                if do_open_sound_panel {
+                    sys_win::open_classic_sound_panel();
+                } else if let Some(target) = do_lower_win_mic {
+                    match self.apply_os_mic_level(target) {
+                        Ok(pct) => {
+                            if let CalibState::Review { win_mic_pct, analysis, .. } = &mut self.calib {
+                                *win_mic_pct = Some(pct);
+                                analysis.hardware_clipped = false;
+                            }
+                            self.show_notice(format!("Lowered Windows microphone volume to {pct:.0}%."));
+                        }
+                        Err(e) => self.error = Some(e),
+                    }
+                } else if do_apply {
+                    if let CalibState::Review {
+                        prev_chain,
+                        analysis,
+                        sel,
+                        save_to_slot_b,
+                        lock_anti_agc,
+                        win_mic_pct,
+                    } = std::mem::replace(&mut self.calib, CalibState::Idle)
+                    {
+                        self.push_undo_snap(prev_chain);
+                        self.redo_stack.clear();
+                        if save_to_slot_b {
+                            // Ensure Slot A holds the new calibrated chain and Slot B holds the previous chain
+                            self.ab_is_b = false;
+                            self.ab_other = Self::norm_undo_snap(prev_chain);
+                        }
+                        let muted = self.config.chain.muted;
+                        analysis.apply_selected(&mut self.config.chain, sel);
+                        self.config.chain.muted = muted;
+                        if sel.noise_cleanup {
+                            if let Some(prof) = analysis.noise_profile {
+                                self.config.noise_profile = Some(prof.clone());
+                                self.config.noise_profile_gain_db = Some(0.0);
+                                self.shared.publish_noise_profile(Some(prof), Some(0.0));
+                            }
+                        }
+                        if lock_anti_agc {
+                            if let Some(pct) = win_mic_pct {
+                                let target = pct.clamp(1.0, 100.0);
+                                self.config.mic_vol_lock_pct = target;
+                                self.config.mic_vol_lock_enabled = true;
+                                self.vol_worker.sync(self.config.input_device.as_deref(), true, target, true);
+                            }
+                        }
+                        self.diag_report = None;
+                        self.preset_sel.clear();
+                        self.sync_undo_baseline();
+                        self.show_notice(if save_to_slot_b {
+                            "Calibration applied! Click A / B in the toolbar to compare before vs. after live."
+                        } else {
+                            "Calibration applied! Press Ctrl+Z anytime to undo."
+                        });
+                    }
+                } else if do_recalib {
+                    self.calib = CalibState::Idle;
+                    self.start_calibration();
+                } else if do_cancel || !open {
+                    self.calib = CalibState::Idle;
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 impl eframe::App for MicFilterApp {
@@ -4446,15 +5962,26 @@ impl eframe::App for MicFilterApp {
             self.last_dark_mode = self.config.dark_mode;
             apply_win7_theme(ctx, self.config.dark_mode);
         }
-        // Live-update taskbar & Alt+Tab Aero orb icon whenever the user changes Aero glass tint
-        if self.config.aero_tint != self.last_icon_tint {
-            self.last_icon_tint = self.config.aero_tint;
+        // Live-update taskbar & Alt+Tab Aero orb icon whenever the user changes Aero glass tint (preset or custom RGB)
+        let cur_rgb = self.config.effective_tint_rgb();
+        if cur_rgb != self.last_icon_rgb {
+            self.last_icon_rgb = cur_rgb;
             let icon = egui::IconData {
-                rgba: sys_win::generate_aero_orb_rgba(64, self.config.aero_tint.rgb()),
+                rgba: sys_win::generate_aero_orb_rgba(64, cur_rgb),
                 width: 64,
                 height: 64,
             };
             ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(Arc::new(icon))));
+        }
+        // Live-sync Mini-Mode Always-on-Top toggle if changed while in Mini-Mode
+        if self.mini_mode && self.config.mini_always_on_top != self.last_mini_aot {
+            self.last_mini_aot = self.config.mini_always_on_top;
+            let lvl = if self.config.mini_always_on_top {
+                egui::WindowLevel::AlwaysOnTop
+            } else {
+                egui::WindowLevel::Normal
+            };
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(lvl));
         }
 
         // Poll custom hotkey recorder when active (cancel if window loses focus so other apps don't hijack capture)
@@ -4578,6 +6105,8 @@ impl eframe::App for MicFilterApp {
         if !ui.ctx().egui_wants_keyboard_input()
             && self.recording_hotkey.is_none()
             && !self.show_wizard
+            && !self.show_diagnostics
+            && !matches!(self.calib, CalibState::PreCheck { .. } | CalibState::Review { .. })
             && self.show_release_notes.is_none()
         {
             let (do_undo, do_redo, zoom_delta, zoom_reset, quick_mod, quick_mute, quick_bypass) = ui.ctx().input(|i| {
@@ -4658,7 +6187,8 @@ impl eframe::App for MicFilterApp {
 
         let th = pal(ui);
         let dark = th.dark;
-        let (glass_rgb, glass_op) = self.glass_style();
+        let (glass_rgb, glass_op, _) = self.glass_style();
+        let compact = self.config.ui_density == UiDensity::Compact;
         if self.mini_mode {
             self.mini_ui(ui);
         } else {
@@ -4686,16 +6216,18 @@ impl eframe::App for MicFilterApp {
                 .show(ui, |ui| paint_rim_glass(ui.painter(), ui.max_rect(), glass_rgb, glass_op, dark));
 
             egui::Panel::left("left")
-                .exact_size(326.0)
-                .frame(egui::Frame::new().fill(th.sidebar_bg).inner_margin(10))
+                .exact_size(if compact { 306.0 } else { 326.0 })
+                .frame(egui::Frame::new().fill(th.sidebar_bg).inner_margin(if compact { 7 } else { 10 }))
                 .show_separator_line(true)
                 .show(ui, |ui| self.left_panel(ui));
 
             egui::CentralPanel::default()
-                .frame(egui::Frame::new().fill(th.panel_bg).inner_margin(16))
+                .frame(egui::Frame::new().fill(th.panel_bg).inner_margin(if compact { 11 } else { 16 }))
                 .show(ui, |ui| self.editor(ui));
 
             self.setup_wizard_modal(ui.ctx());
+            self.diagnostics_modal(ui.ctx());
+            self.calibration_modal(ui.ctx());
             self.release_notes_modal(ui.ctx());
         }
 
@@ -4830,7 +6362,7 @@ fn title_case(k: ModuleKind) -> &'static str {
         ModuleKind::NoiseSuppression => "Noise Suppression",
         ModuleKind::HighPass => "High-Pass Filter",
         ModuleKind::Expander => "Downward Expander",
-        ModuleKind::DeEsser => "De-Esser",
+        ModuleKind::DeEsser => "De-Esser & De-Breath",
         ModuleKind::Eq => "Parametric Equalizer (EQ)",
         ModuleKind::Compressor => "Compressor",
         ModuleKind::Limiter => "Safety Limiter",
@@ -5067,10 +6599,11 @@ fn handle_window_resize(ui: &mut Ui, mini_mode: bool) {
     }
 }
 
-fn paint_translucent_aero_glass(p: &egui::Painter, rect: Rect, rgb: [u8; 3], opacity: f32, dark: bool) {
+fn paint_translucent_aero_glass(p: &egui::Painter, rect: Rect, rgb: [u8; 3], opacity: f32, sheen_amt: f32, dark: bool) {
     // Translucent Windows 7 Aero Glass overlay — scales smoothly from crystal-clear see-through
-    // glass (opacity = 0.0) to rich solid Aero tint (opacity = 1.0).
+    // glass (opacity = 0.0) to rich solid Aero tint (opacity = 1.0), with adjustable diagonal sheen.
     let op = opacity.clamp(0.0, 1.0);
+    let sh_mul = sheen_amt.clamp(0.0, 1.0);
     let (c1, c2, c3, c4, edge, a1, a2, a3, a4, sheen_a, top_hi_a) = if dark {
         let base = mix_rgb(rgb, [10, 17, 28], 0.68);
         let c1 = mix_rgb(base, [130, 185, 240], 0.24);
@@ -5082,7 +6615,7 @@ fn paint_translucent_aero_glass(p: &egui::Painter, rect: Rect, rgb: [u8; 3], opa
         let a2 = (op * 242.0).round().clamp(0.0, 246.0) as u8;
         let a3 = (op * 250.0).round().clamp(0.0, 252.0) as u8;
         let a4 = (op * 246.0).round().clamp(0.0, 250.0) as u8;
-        let sh = (8.0 + op * 32.0).round().clamp(6.0, 44.0) as u8;
+        let sh = ((8.0 + op * 36.0) * sh_mul).round().clamp(0.0, 56.0) as u8;
         let hi = (34.0 + op * 64.0).round().clamp(30.0, 108.0) as u8;
         (c1, c2, c3, c4, edge, a1, a2, a3, a4, sh, hi)
     } else {
@@ -5095,7 +6628,7 @@ fn paint_translucent_aero_glass(p: &egui::Painter, rect: Rect, rgb: [u8; 3], opa
         let a2 = (op * 224.0).round().clamp(0.0, 232.0) as u8;
         let a3 = (op * 238.0).round().clamp(0.0, 244.0) as u8;
         let a4 = (op * 248.0).round().clamp(0.0, 250.0) as u8;
-        let sh = (16.0 + op * 60.0).round().clamp(14.0, 80.0) as u8;
+        let sh = ((16.0 + op * 64.0) * sh_mul).round().clamp(0.0, 92.0) as u8;
         let hi = (72.0 + op * 135.0).round().clamp(68.0, 210.0) as u8;
         (c1, c2, c3, c4, edge, a1, a2, a3, a4, sh, hi)
     };
@@ -5114,17 +6647,19 @@ fn paint_translucent_aero_glass(p: &egui::Painter, rect: Rect, rgb: [u8; 3], opa
         Color32::from_rgba_unmultiplied(c4[0], c4[1], c4[2], a4),
     );
 
-    // Signature Windows 7 Aero diagonal light reflection streaks
-    let clip = p.with_clip_rect(rect);
-    let sheen = Color32::from_rgba_unmultiplied(220, 242, 255, sheen_a);
-    for (x0, w) in [(rect.left() + 72.0, 68.0), (rect.left() + 166.0, 22.0), (rect.right() - 290.0, 82.0)] {
-        let poly = vec![
-            pos2(x0 + 36.0, rect.top()),
-            pos2(x0 + 36.0 + w, rect.top()),
-            pos2(x0 + w, rect.bottom()),
-            pos2(x0, rect.bottom()),
-        ];
-        clip.add(Shape::convex_polygon(poly, sheen, Stroke::NONE));
+    // Signature Windows 7 Aero diagonal light reflection streaks (user-adjustable sheen)
+    if sheen_a >= 2 {
+        let clip = p.with_clip_rect(rect);
+        let sheen = Color32::from_rgba_unmultiplied(220, 242, 255, sheen_a);
+        for (x0, w) in [(rect.left() + 72.0, 68.0), (rect.left() + 166.0, 22.0), (rect.right() - 290.0, 82.0)] {
+            let poly = vec![
+                pos2(x0 + 36.0, rect.top()),
+                pos2(x0 + 36.0 + w, rect.top()),
+                pos2(x0 + w, rect.bottom()),
+                pos2(x0, rect.bottom()),
+            ];
+            clip.add(Shape::convex_polygon(poly, sheen, Stroke::NONE));
+        }
     }
 
     // Crisp top specular gleam + bottom bevel border
@@ -5198,6 +6733,20 @@ fn paint_btn_icon(p: &egui::Painter, icon: BtnIcon, center: Pos2, col: Color32) 
             p.line_segment([center + vec2(-4.5, 4.5), center + vec2(2.5, -2.5)], Stroke::new(1.8, col));
             p.circle_filled(center + vec2(3.5, -3.5), 2.0, AERO_CYAN);
             p.circle_filled(center + vec2(-1.0, -4.5), 1.1, AERO_AMBER);
+        }
+        BtnIcon::Shield => {
+            let pts = vec![
+                center + vec2(0.0, -5.2),
+                center + vec2(4.4, -3.4),
+                center + vec2(3.8, 1.4),
+                center + vec2(0.0, 5.2),
+                center + vec2(-3.8, 1.4),
+                center + vec2(-4.4, -3.4),
+                center + vec2(0.0, -5.2),
+            ];
+            p.add(Shape::line(pts, Stroke::new(1.3, col)));
+            p.line_segment([center + vec2(-2.0, 0.2), center + vec2(-0.4, 2.0)], Stroke::new(1.4, col));
+            p.line_segment([center + vec2(-0.4, 2.0), center + vec2(2.4, -1.6)], Stroke::new(1.4, col));
         }
     }
 }
@@ -5447,54 +6996,6 @@ fn win7_section(ui: &mut Ui, title: &str) {
     ui.add_space(2.0);
 }
 
-/// Sleek collapsible Aero glass accordion section header for secondary sidebar controls.
-fn win7_collapsible_section(ui: &mut Ui, id: &str, title: &str, badge: &str, open: &mut bool, add: impl FnOnce(&mut Ui)) {
-    let th = pal(ui);
-    let w = (ui.available_width() - 4.0).max(160.0);
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    if resp.clicked() {
-        *open = !*open;
-    }
-    let p = ui.painter();
-    let (t, b) = if resp.hovered() {
-        (th.acc_hover_t, th.acc_hover_b)
-    } else {
-        (th.acc_top, th.acc_bot)
-    };
-    paint_vgrad(p, rect, t, b);
-    p.rect_stroke(
-        rect,
-        CornerRadius::same(3),
-        Stroke::new(1.0, if resp.hovered() || *open { th.row_hover_border } else { th.border }),
-        StrokeKind::Inside,
-    );
-    p.line_segment(
-        [pos2(rect.left() + 2.0, rect.top() + 1.5), pos2(rect.right() - 2.0, rect.top() + 1.5)],
-        Stroke::new(1.0, th.card_sheen),
-    );
-    let arrow = if *open { "▾" } else { "▸" };
-    p.text(pos2(rect.left() + 8.0, rect.center().y), Align2::LEFT_CENTER, arrow, FontId::proportional(11.5), th.accent);
-    p.text(pos2(rect.left() + 22.0, rect.center().y), Align2::LEFT_CENTER, title, FontId::proportional(12.5), th.heading);
-    if !badge.is_empty() {
-        p.text(pos2(rect.right() - 8.0, rect.center().y), Align2::RIGHT_CENTER, badge, FontId::proportional(10.5), th.text_muted);
-    }
-    if *open {
-        ui.add_space(4.0);
-        egui::Frame::new()
-            .fill(th.card_bg)
-            .stroke(Stroke::new(1.0, th.border))
-            .corner_radius(CornerRadius::same(4))
-            .inner_margin(egui::Margin::symmetric(8, 7))
-            .show(ui, |ui| {
-                ui.set_width((w - 18.0).max(140.0));
-                ui.push_id(id, add);
-            });
-    }
-}
-
 fn win7_card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     let th = pal(ui);
     let resp = egui::Frame::new()
@@ -5602,39 +7103,107 @@ fn pct_slider_def(ui: &mut Ui, label: &str, v: &mut f32, default_val: f32, tip: 
     ui.end_row();
 }
 
-fn paint_win7_bar_fill(p: &egui::Painter, rect: Rect, tone: BtnTone) {
+/// Render segmented studio LED bars in ONE indexed GPU mesh (zero per-segment allocations).
+fn paint_led_segments(p: &egui::Painter, rect: Rect, color_at: impl Fn(f32) -> Color32) {
+    if rect.width() <= 1.5 || rect.height() <= 2.0 {
+        return;
+    }
+    let seg_w = 4.0f32;
+    let gap = 2.0f32;
+    let est = ((rect.width() / (seg_w + gap)).ceil() as usize).max(1);
+    let mut mesh = Mesh::default();
+    mesh.vertices.reserve(est * 8);
+    mesh.indices.reserve(est * 12);
+    let sheen = Color32::from_rgba_unmultiplied(255, 255, 255, 110);
+    let y0 = rect.top() + 1.0;
+    let y1 = (rect.bottom() - 1.0).max(y0 + 1.0);
+    let y_hi = (y0 + 1.5).min(y1);
+    let mut push_quad = |x0: f32, x1: f32, top: f32, bot: f32, col: Color32| {
+        let base = mesh.vertices.len() as u32;
+        mesh.colored_vertex(pos2(x0, top), col);
+        mesh.colored_vertex(pos2(x1, top), col);
+        mesh.colored_vertex(pos2(x1, bot), col);
+        mesh.colored_vertex(pos2(x0, bot), col);
+        mesh.add_triangle(base, base + 1, base + 2);
+        mesh.add_triangle(base, base + 2, base + 3);
+    };
+    let mut x = rect.left();
+    while x + 1.5 < rect.right() {
+        let x1 = (x + seg_w).min(rect.right());
+        let col = color_at(x);
+        push_quad(x, x1, y0, y1, col);
+        push_quad(x, x1, y0, y_hi, sheen);
+        x += seg_w + gap;
+    }
+    if !mesh.indices.is_empty() {
+        p.add(Shape::mesh(mesh));
+    }
+}
+
+fn paint_win7_bar_fill(p: &egui::Painter, rect: Rect, tone: BtnTone, style: MeterStyle) {
     if rect.width() <= 1.0 {
         return;
     }
-    let (t1, t2, b1, b2) = match tone {
+    let (t1, t2, b1, b2, solid) = match tone {
         BtnTone::Green => (
             Color32::from_rgb(154, 246, 158),
             Color32::from_rgb(98, 228, 104),
             Color32::from_rgb(24, 198, 36),
             Color32::from_rgb(64, 226, 74),
+            Color32::from_rgb(48, 204, 76),
         ),
         BtnTone::Amber => (
             Color32::from_rgb(255, 226, 134),
             Color32::from_rgb(248, 194, 62),
             Color32::from_rgb(228, 146, 8),
             Color32::from_rgb(248, 186, 48),
+            Color32::from_rgb(240, 172, 34),
         ),
         BtnTone::Red => (
             Color32::from_rgb(255, 162, 162),
             Color32::from_rgb(242, 92, 92),
             Color32::from_rgb(212, 30, 30),
             Color32::from_rgb(236, 72, 72),
+            Color32::from_rgb(226, 62, 62),
         ),
         _ => (
             Color32::from_rgb(164, 224, 255),
             Color32::from_rgb(98, 192, 246),
             Color32::from_rgb(38, 148, 226),
             Color32::from_rgb(78, 184, 242),
+            Color32::from_rgb(56, 174, 240),
         ),
     };
-    let mid = rect.top() + rect.height() * 0.48;
-    paint_vgrad(p, Rect::from_min_max(rect.min, pos2(rect.right(), mid)), t1, t2);
-    paint_vgrad(p, Rect::from_min_max(pos2(rect.left(), mid), rect.max), b1, b2);
+    match style {
+        MeterStyle::AeroGloss => {
+            let mid = rect.top() + rect.height() * 0.48;
+            paint_vgrad(p, Rect::from_min_max(rect.min, pos2(rect.right(), mid)), t1, t2);
+            paint_vgrad(p, Rect::from_min_max(pos2(rect.left(), mid), rect.max), b1, b2);
+        }
+        MeterStyle::SegmentedLed => {
+            paint_led_segments(p, rect, |_| solid);
+        }
+        MeterStyle::MinimalFlat => {
+            p.rect_filled(rect, CornerRadius::same(1), solid);
+            p.line_segment(
+                [pos2(rect.left(), rect.top() + 0.5), pos2(rect.right(), rect.top() + 0.5)],
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 75)),
+            );
+        }
+    }
+}
+
+fn paint_bar_readout(p: &egui::Painter, rect: Rect, text: String, th: &ThemePalette) {
+    let txt_col = if th.dark { Color32::from_rgb(240, 248, 255) } else { th.text };
+    if th.dark {
+        let g = p.layout_no_wrap(text.clone(), FontId::proportional(11.0), txt_col);
+        let bg = Rect::from_min_size(
+            pos2(rect.right() - g.size().x - 10.0, rect.center().y - g.size().y * 0.5 - 1.0),
+            g.size() + vec2(8.0, 2.0),
+        );
+        p.rect_filled(bg, CornerRadius::same(2), Color32::from_rgba_unmultiplied(12, 18, 28, 170));
+    }
+    p.text(rect.right_center() - vec2(6.0, 0.0), Align2::RIGHT_CENTER, text, FontId::proportional(11.0), txt_col);
 }
 
 fn win7_mini_progress(ui: &mut Ui, frac: f32, tone: BtnTone, width: f32) {
@@ -5644,11 +7213,11 @@ fn win7_mini_progress(ui: &mut Ui, frac: f32, tone: BtnTone, width: f32) {
     paint_vgrad(p, rect, th.track_top, th.track_bot);
     let mut fill = rect.shrink(1.0);
     fill.set_width(fill.width() * frac.clamp(0.0, 1.0));
-    paint_win7_bar_fill(p, fill, tone);
+    paint_win7_bar_fill(p, fill, tone, MeterStyle::AeroGloss);
     p.rect_stroke(rect, CornerRadius::same(2), Stroke::new(1.0, th.track_border), StrokeKind::Inside);
 }
 
-fn win7_bar(ui: &mut Ui, label: &str, value: f32, max: f32, tone: BtnTone, text: String) {
+fn win7_bar(ui: &mut Ui, label: &str, value: f32, max: f32, tone: BtnTone, text: String, style: MeterStyle) {
     let th = pal(ui);
     ui.label(RichText::new(label).color(th.text_muted).size(12.0));
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width().min(420.0), 17.0), Sense::hover());
@@ -5658,18 +7227,17 @@ fn win7_bar(ui: &mut Ui, label: &str, value: f32, max: f32, tone: BtnTone, text:
     let inner = rect.shrink(1.0);
     let mut fill = inner;
     fill.set_width(inner.width() * frac);
-    paint_win7_bar_fill(p, fill, tone);
+    paint_win7_bar_fill(p, fill, tone, style);
     p.rect_stroke(rect, CornerRadius::same(2), Stroke::new(1.0, th.track_border), StrokeKind::Inside);
-    let txt_col = if th.dark && frac > 0.72 { Color32::from_rgb(16, 24, 34) } else { th.text };
-    p.text(rect.right_center() - vec2(6.0, 0.0), Align2::RIGHT_CENTER, text, FontId::proportional(11.0), txt_col);
+    paint_bar_readout(p, rect, text, th);
 }
 
-fn win7_gr_bar(ui: &mut Ui, reduction_db: f32, max_db: f32) {
-    win7_bar(ui, "Gain reduction", reduction_db, max_db, BtnTone::Amber, format!("-{:.1} dB", reduction_db));
+fn win7_gr_bar(ui: &mut Ui, reduction_db: f32, max_db: f32, style: MeterStyle) {
+    win7_bar(ui, "Gain reduction", reduction_db, max_db, BtnTone::Amber, format!("-{:.1} dB", reduction_db), style);
 }
 
 /// Center-zero bidirectional Win7 bar used for Auto-Leveler boost (+green) / cut (-amber).
-fn win7_bipolar_bar(ui: &mut Ui, label: &str, db: f32, max_abs_db: f32) {
+fn win7_bipolar_bar(ui: &mut Ui, label: &str, db: f32, max_abs_db: f32, style: MeterStyle) {
     let th = pal(ui);
     ui.label(RichText::new(label).color(th.text_muted).size(12.0));
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width().min(420.0), 17.0), Sense::hover());
@@ -5680,19 +7248,18 @@ fn win7_bipolar_bar(ui: &mut Ui, label: &str, db: f32, max_abs_db: f32) {
     let frac = (db / max_abs_db.max(1.0)).clamp(-1.0, 1.0);
     if frac > 0.005 {
         let fill = Rect::from_min_max(pos2(cx, inner.top()), pos2(cx + inner.width() * 0.5 * frac, inner.bottom()));
-        paint_win7_bar_fill(p, fill, BtnTone::Green);
+        paint_win7_bar_fill(p, fill, BtnTone::Green, style);
     } else if frac < -0.005 {
         let fill = Rect::from_min_max(pos2(cx + inner.width() * 0.5 * frac, inner.top()), pos2(cx, inner.bottom()));
-        paint_win7_bar_fill(p, fill, BtnTone::Amber);
+        paint_win7_bar_fill(p, fill, BtnTone::Amber, style);
     }
     p.line_segment([pos2(cx, inner.top()), pos2(cx, inner.bottom())], Stroke::new(1.0, th.border_strong));
     p.rect_stroke(rect, CornerRadius::same(2), Stroke::new(1.0, th.track_border), StrokeKind::Inside);
-    let txt_col = if th.dark && frac > 0.55 { Color32::from_rgb(16, 24, 34) } else { th.text };
-    p.text(rect.right_center() - vec2(6.0, 0.0), Align2::RIGHT_CENTER, format!("{db:+.1} dB"), FontId::proportional(11.0), txt_col);
+    paint_bar_readout(p, rect, format!("{db:+.1} dB"), th);
 }
 
-/// Dual Peak + RMS Windows 7 glossy progress-bar level meter with optional dB scale legend.
-fn win7_dual_meter(ui: &mut Ui, rms_db: f32, peak_db: f32, show_target_zone: bool, show_scale: bool) {
+/// Dual Peak + RMS Windows 7 level meter supporting Aero Gloss, Studio LED, and Minimal Flat styles.
+fn win7_dual_meter(ui: &mut Ui, rms_db: f32, peak_db: f32, show_target_zone: bool, show_scale: bool, style: MeterStyle) {
     let th = pal(ui);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
     let p = ui.painter();
@@ -5728,18 +7295,34 @@ fn win7_dual_meter(ui: &mut Ui, rms_db: f32, peak_db: f32, show_target_zone: boo
         p.rect_filled(pr, CornerRadius::ZERO, pcol);
     }
 
-    // Solid glossy Windows 7 RMS loudness bar (clamped <= peak so it never visually overshoots the peak tick)
+    // Solid RMS loudness bar (clamped <= peak so it never visually overshoots the peak tick)
     let mut rms_r = inner;
     let rms_frac = frac(rms_db.min(peak_db));
     rms_r.set_width(inner.width() * rms_frac);
-    let tone = if rms_db > -6.0 {
-        BtnTone::Red
-    } else if rms_db > -12.0 {
-        BtnTone::Amber
+    if style == MeterStyle::SegmentedLed {
+        // Multi-zone hardware VU LED segments in ONE GPU mesh: green -> amber (-12..-6 dB) -> red (> -6 dB)
+        let inv_w = 1.0 / inner.width().max(1.0);
+        paint_led_segments(p, rms_r, |x| {
+            let pos_frac = ((x - inner.left()) * inv_w).clamp(0.0, 1.0);
+            let seg_db = min + pos_frac * -min;
+            if seg_db > -6.0 {
+                Color32::from_rgb(236, 62, 62)
+            } else if seg_db > -12.0 {
+                Color32::from_rgb(246, 182, 34)
+            } else {
+                Color32::from_rgb(46, 214, 78)
+            }
+        });
     } else {
-        BtnTone::Green
-    };
-    paint_win7_bar_fill(p, rms_r, tone);
+        let tone = if rms_db > -6.0 {
+            BtnTone::Red
+        } else if rms_db > -12.0 {
+            BtnTone::Amber
+        } else {
+            BtnTone::Green
+        };
+        paint_win7_bar_fill(p, rms_r, tone, style);
+    }
 
     // Bright peak hold tick line
     if peak_db > min + 0.5 {
@@ -5818,10 +7401,10 @@ fn paint_pill_badge(ui: &mut Ui, text: &str, fill: Color32, border: Color32, tex
 }
 
 // ---------------------------------------------------------------------------
-// Dedicated Full-Panel Visualizers (Sapphire Windows 7 Glass Analyzer Style)
+// Dedicated Full-Panel Visualizers (Customizable Studio Glass Analyzer Themes)
 // ---------------------------------------------------------------------------
-fn paint_analyzer_bg(p: &egui::Painter, rect: Rect) {
-    paint_vgrad(p, rect, Color32::from_rgb(14, 34, 56), Color32::from_rgb(24, 52, 82));
+fn paint_analyzer_bg(p: &egui::Painter, rect: Rect, az: AnalyzerTheme) {
+    paint_vgrad(p, rect, az.bg_top, az.bg_bot);
     let gloss_rect = Rect::from_min_max(rect.min, pos2(rect.right(), rect.top() + 24.0));
     paint_vgrad(p, gloss_rect, Color32::from_rgba_unmultiplied(255, 255, 255, 26), Color32::from_rgba_unmultiplied(255, 255, 255, 0));
 }
@@ -5852,26 +7435,26 @@ fn paint_area_fill(p: &egui::Painter, pts: &[Pos2], baseline_y: f32, fill: Color
 }
 
 /// Noise Suppression: Live Pre (raw) vs Post (denoised) scrolling level scope.
-fn waveform_compare_plot(ui: &mut Ui, pre: &VecDeque<f32>, post: &VecDeque<f32>) {
+fn waveform_compare_plot(ui: &mut Ui, pre: &VecDeque<f32>, post: &VecDeque<f32>, az: AnalyzerTheme) {
     let th = pal(ui);
     ui.horizontal(|ui| {
         ui.label(RichText::new("Live Pre vs. Post Noise Floor (last 6s)").color(th.heading).strong().size(12.0));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(RichText::new("■ Cleaned output").color(if th.dark { AERO_CYAN } else { Color32::from_rgb(20, 148, 198) }).size(11.0));
-            ui.label(RichText::new("■ Raw mic input").color(if th.dark { Color32::from_rgb(248, 184, 72) } else { Color32::from_rgb(204, 134, 36) }).size(11.0));
+            ui.label(RichText::new("■ Cleaned output").color(if th.dark { az.primary } else { Color32::from_rgb(20, 148, 198) }).size(11.0));
+            ui.label(RichText::new("■ Raw mic input").color(if th.dark { az.secondary } else { Color32::from_rgb(204, 134, 36) }).size(11.0));
         });
     });
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 150.0), Sense::hover());
     let p = ui.painter_at(rect);
-    paint_analyzer_bg(&p, rect);
+    paint_analyzer_bg(&p, rect, az);
 
     let min_db = -72.0f32;
     let y_of = |db: f32| {
         let f = ((db - min_db) / -min_db).clamp(0.0, 1.0);
         rect.bottom() - 8.0 - f * (rect.height() - 18.0)
     };
-    let grid = Stroke::new(1.0, Color32::from_rgba_unmultiplied(130, 172, 214, 48));
-    let lbl = Color32::from_rgb(156, 192, 224);
+    let grid = Stroke::new(1.0, az.grid);
+    let lbl = az.label;
     for db in [-60.0, -48.0, -36.0, -24.0, -12.0] {
         let y = y_of(db);
         p.line_segment([pos2(rect.left(), y), pos2(rect.right(), y)], grid);
@@ -5892,21 +7475,25 @@ fn waveform_compare_plot(ui: &mut Ui, pre: &VecDeque<f32>, post: &VecDeque<f32>)
         p.add(Shape::line(pts, stroke));
     };
 
-    draw_trace(pre, Stroke::new(1.3, Color32::from_rgba_unmultiplied(248, 184, 72, 165)), Color32::from_rgba_unmultiplied(248, 184, 72, 24));
-    draw_trace(post, Stroke::new(2.0, Color32::from_rgb(108, 228, 255)), Color32::from_rgba_unmultiplied(64, 206, 255, 42));
+    draw_trace(pre, Stroke::new(1.3, az.secondary), az.secondary_fill);
+    draw_trace(post, Stroke::new(2.0, az.primary), az.primary_fill);
     p.rect_stroke(rect, CornerRadius::same(4), Stroke::new(1.0, th.plot_border), StrokeKind::Inside);
 }
 
-/// Noise Suppression: Scrolling RNNoise Voice Activity probability timeline.
-fn vad_timeline_plot(ui: &mut Ui, vad: &VecDeque<f32>, gate_thresh: Option<f32>) {
+/// Noise Suppression: Scrolling AI Voice Activity probability timeline.
+fn vad_timeline_plot(ui: &mut Ui, vad: &VecDeque<f32>, gate_thresh: Option<f32>, engine: DenoiserEngine, az: AnalyzerTheme) {
     let th = pal(ui);
-    ui.label(RichText::new("Voice Activity Timeline (RNNoise Speech Detector)").color(th.heading).strong().size(12.0));
+    let label = match engine {
+        DenoiserEngine::RnNoise => "Voice Activity Timeline (RNNoise Speech Detector)",
+        DenoiserEngine::DeepFilterNet3 => "Voice Activity Timeline (DeepFilterNet3 Speech Detector)",
+    };
+    ui.label(RichText::new(label).color(th.heading).strong().size(12.0));
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 92.0), Sense::hover());
     let p = ui.painter_at(rect);
-    paint_analyzer_bg(&p, rect);
+    paint_analyzer_bg(&p, rect, az);
 
     let y_of = |v: f32| rect.bottom() - 6.0 - v.clamp(0.0, 1.0) * (rect.height() - 14.0);
-    let grid = Stroke::new(1.0, Color32::from_rgba_unmultiplied(130, 172, 214, 48));
+    let grid = Stroke::new(1.0, az.grid);
     for v in [0.25, 0.5, 0.75] {
         let y = y_of(v);
         p.line_segment([pos2(rect.left(), y), pos2(rect.right(), y)], grid);
@@ -5918,29 +7505,29 @@ fn vad_timeline_plot(ui: &mut Ui, vad: &VecDeque<f32>, gate_thresh: Option<f32>)
         .enumerate()
         .map(|(i, &v)| pos2(rect.left() + rect.width() * (i as f32 / (n - 1) as f32), y_of(v)))
         .collect();
-    paint_area_fill(&p, &pts, rect.bottom(), Color32::from_rgba_unmultiplied(74, 234, 118, 42));
-    p.add(Shape::line(pts, Stroke::new(2.0, Color32::from_rgb(104, 244, 134))));
+    paint_area_fill(&p, &pts, rect.bottom(), az.vad_fill);
+    p.add(Shape::line(pts, Stroke::new(2.0, az.vad_line)));
 
-    if let Some(th) = gate_thresh {
-        let y = y_of(th);
-        p.line_segment([pos2(rect.left(), y), pos2(rect.right(), y)], Stroke::new(1.5, Color32::from_rgb(255, 206, 84)));
-        p.text(pos2(rect.right() - 6.0, y - 2.0), Align2::RIGHT_BOTTOM, format!("Gate {:.0}%", th * 100.0), FontId::proportional(10.0), Color32::from_rgb(255, 214, 108));
+    if let Some(gt) = gate_thresh {
+        let y = y_of(gt);
+        p.line_segment([pos2(rect.left(), y), pos2(rect.right(), y)], Stroke::new(1.5, az.gr_line));
+        p.text(pos2(rect.right() - 6.0, y - 2.0), Align2::RIGHT_BOTTOM, format!("Gate {:.0}%", gt * 100.0), FontId::proportional(10.0), az.gr_line);
     }
     p.rect_stroke(rect, CornerRadius::same(4), Stroke::new(1.0, th.plot_border), StrokeKind::Inside);
 }
 
 /// Scrolling Gain Reduction History (Expander & Compressor).
-fn gr_history_plot(ui: &mut Ui, title: &str, hist: &VecDeque<f32>, max_db: f32) {
+fn gr_history_plot(ui: &mut Ui, title: &str, hist: &VecDeque<f32>, max_db: f32, az: AnalyzerTheme) {
     let th = pal(ui);
     ui.label(RichText::new(title).color(th.heading).strong().size(12.0));
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 140.0), Sense::hover());
     let p = ui.painter_at(rect);
-    paint_analyzer_bg(&p, rect);
+    paint_analyzer_bg(&p, rect, az);
 
     // 0 dB at top, -max_db at bottom (classic studio GR trace hangs down from 0 dB)
     let y_of = |gr: f32| rect.top() + 8.0 + (gr / max_db).clamp(0.0, 1.0) * (rect.height() - 16.0);
-    let grid = Stroke::new(1.0, Color32::from_rgba_unmultiplied(130, 172, 214, 48));
-    let lbl = Color32::from_rgb(156, 192, 224);
+    let grid = Stroke::new(1.0, az.grid);
+    let lbl = az.label;
     for frac in [0.0, 0.25, 0.5, 0.75, 1.0] {
         let db = max_db * frac;
         let y = y_of(db);
@@ -5955,20 +7542,20 @@ fn gr_history_plot(ui: &mut Ui, title: &str, hist: &VecDeque<f32>, max_db: f32) 
         .enumerate()
         .map(|(i, &gr)| pos2(rect.left() + rect.width() * (i as f32 / (n - 1) as f32), y_of(gr)))
         .collect();
-    paint_area_fill(&p, &pts, top_y, Color32::from_rgba_unmultiplied(248, 178, 44, 52));
-    p.add(Shape::line(pts, Stroke::new(2.0, Color32::from_rgb(255, 202, 74))));
+    paint_area_fill(&p, &pts, top_y, az.gr_fill);
+    p.add(Shape::line(pts, Stroke::new(2.0, az.gr_line)));
     p.rect_stroke(rect, CornerRadius::same(4), Stroke::new(1.0, th.plot_border), StrokeKind::Inside);
 }
 
 /// De-Esser: Live FFT Spectrum with interactive amber sibilance band highlight + threshold line.
-fn deesser_spectrum_plot(ui: &mut Ui, de: &mut DeEsserSettings, pre_spec: &SpectrumAnalyzer, post_spec: &SpectrumAnalyzer) {
+fn deesser_spectrum_plot(ui: &mut Ui, de: &mut DeEsserSettings, pre_spec: &SpectrumAnalyzer, post_spec: &SpectrumAnalyzer, az: AnalyzerTheme) {
     let th = pal(ui);
     ui.horizontal(|ui| {
         ui.label(RichText::new("Live Sibilance Spectrum (drag amber line to tune center frequency)").color(th.heading).strong().size(12.0));
     });
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 220.0), Sense::click_and_drag());
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 205.0), Sense::click_and_drag());
     let p = ui.painter_at(rect);
-    paint_analyzer_bg(&p, rect);
+    paint_analyzer_bg(&p, rect, az);
 
     let (fmin, fmax) = (500.0f32, 16_000.0f32);
     let ln_ratio = (fmax / fmin).ln();
@@ -5994,11 +7581,11 @@ fn deesser_spectrum_plot(ui: &mut Ui, de: &mut DeEsserSettings, pre_spec: &Spect
     // Highlight active surgical sibilance reduction band (~freq/1.28 to freq*1.28)
     let bx0 = x_of((de.freq / 1.28).max(fmin));
     let bx1 = x_of((de.freq * 1.28).min(fmax));
-    p.rect_filled(Rect::from_min_max(pos2(bx0, rect.top()), pos2(bx1, rect.bottom())), CornerRadius::ZERO, Color32::from_rgba_unmultiplied(248, 178, 44, 34));
+    p.rect_filled(Rect::from_min_max(pos2(bx0, rect.top()), pos2(bx1, rect.bottom())), CornerRadius::ZERO, az.gr_fill.gamma_multiply(0.7));
 
     // Grid
-    let grid = Stroke::new(1.0, Color32::from_rgba_unmultiplied(130, 172, 214, 48));
-    let lbl = Color32::from_rgb(156, 192, 224);
+    let grid = Stroke::new(1.0, az.grid);
+    let lbl = az.label;
     for f in [1000.0, 2000.0, 4000.0, 6000.0, 8000.0, 10000.0, 12000.0] {
         let x = x_of(f);
         p.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], grid);
@@ -6035,52 +7622,52 @@ fn deesser_spectrum_plot(ui: &mut Ui, de: &mut DeEsserSettings, pre_spec: &Spect
         }
         p.add(Shape::line(pts, stroke));
     };
-    draw_spec(pre_spec, Stroke::new(1.2, Color32::from_rgba_unmultiplied(248, 192, 92, 140)), None);
-    draw_spec(post_spec, Stroke::new(1.8, Color32::from_rgb(104, 226, 255)), Some(Color32::from_rgba_unmultiplied(64, 198, 248, 36)));
+    draw_spec(pre_spec, Stroke::new(1.2, az.secondary), None);
+    draw_spec(post_spec, Stroke::new(1.8, az.primary), Some(az.primary_fill));
 
     // Center frequency vertical marker + Threshold horizontal marker (flip to left near right edge so labels never clip)
     let fx = x_of(de.freq);
-    p.line_segment([pos2(fx, rect.top()), pos2(fx, rect.bottom())], Stroke::new(2.0, Color32::from_rgb(255, 202, 74)));
+    p.line_segment([pos2(fx, rect.top()), pos2(fx, rect.bottom())], Stroke::new(2.0, az.gr_line));
     let (fx_pos, fx_align) = if fx > rect.right() - 62.0 {
         (pos2(fx - 5.0, rect.top() + 6.0), Align2::RIGHT_TOP)
     } else {
         (pos2(fx + 5.0, rect.top() + 6.0), Align2::LEFT_TOP)
     };
-    p.text(fx_pos, fx_align, format!("{:.1} kHz", de.freq / 1000.0), FontId::proportional(11.0), Color32::from_rgb(255, 218, 118));
+    p.text(fx_pos, fx_align, format!("{:.1} kHz", de.freq / 1000.0), FontId::proportional(11.0), az.gr_line);
 
     let ty = y_of(de.threshold_db);
-    p.line_segment([pos2(bx0, ty), pos2(bx1, ty)], Stroke::new(1.8, Color32::from_rgb(255, 118, 118)));
+    p.line_segment([pos2(bx0, ty), pos2(bx1, ty)], Stroke::new(1.8, az.limit_line));
     let (th_pos, th_align) = if bx1 > rect.right() - 82.0 {
         (pos2(bx0 - 4.0, ty), Align2::RIGHT_CENTER)
     } else {
         (pos2(bx1 + 4.0, ty), Align2::LEFT_CENTER)
     };
-    p.text(th_pos, th_align, format!("Thresh {:.0} dB", de.threshold_db), FontId::proportional(10.0), Color32::from_rgb(255, 162, 162));
+    p.text(th_pos, th_align, format!("Thresh {:.0} dB", de.threshold_db), FontId::proportional(10.0), az.limit_line);
 
     p.rect_stroke(rect, CornerRadius::same(4), Stroke::new(1.0, th.plot_border), StrokeKind::Inside);
 }
 
 /// Limiter: Output Peak Scope with red brick-wall Ceiling Line + Gain Reduction trace.
-fn limiter_scope_plot(ui: &mut Ui, post_db: &VecDeque<f32>, lim_gr: &VecDeque<f32>, ceiling_db: f32) {
+fn limiter_scope_plot(ui: &mut Ui, post_db: &VecDeque<f32>, lim_gr: &VecDeque<f32>, ceiling_db: f32, az: AnalyzerTheme) {
     let th = pal(ui);
     ui.horizontal(|ui| {
         ui.label(RichText::new("Live Output Level vs. Brick-Wall Ceiling (last 6s)").color(th.heading).strong().size(12.0));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(RichText::new("■ Limiting applied").color(if th.dark { Color32::from_rgb(255, 114, 114) } else { AERO_RED }).size(11.0));
-            ui.label(RichText::new("■ Output peak").color(if th.dark { AERO_CYAN } else { Color32::from_rgb(20, 148, 198) }).size(11.0));
+            ui.label(RichText::new("■ Limiting applied").color(if th.dark { az.limit_line } else { AERO_RED }).size(11.0));
+            ui.label(RichText::new("■ Output peak").color(if th.dark { az.primary } else { Color32::from_rgb(20, 148, 198) }).size(11.0));
         });
     });
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 220.0), Sense::hover());
     let p = ui.painter_at(rect);
-    paint_analyzer_bg(&p, rect);
+    paint_analyzer_bg(&p, rect, az);
 
     let min_db = -48.0f32;
     let y_of = |db: f32| {
         let frac = ((db - min_db) / (2.0 - min_db)).clamp(0.0, 1.0);
         rect.bottom() - 8.0 - frac * (rect.height() - 18.0)
     };
-    let grid = Stroke::new(1.0, Color32::from_rgba_unmultiplied(130, 172, 214, 48));
-    let lbl = Color32::from_rgb(156, 192, 224);
+    let grid = Stroke::new(1.0, az.grid);
+    let lbl = az.label;
     for db in [-36.0, -24.0, -12.0, -6.0, 0.0] {
         let y = y_of(db);
         p.line_segment([pos2(rect.left(), y), pos2(rect.right(), y)], grid);
@@ -6094,20 +7681,20 @@ fn limiter_scope_plot(ui: &mut Ui, post_db: &VecDeque<f32>, lim_gr: &VecDeque<f3
         .enumerate()
         .map(|(i, &db)| pos2(rect.left() + rect.width() * (i as f32 / (n - 1) as f32), y_of(db)))
         .collect();
-    paint_area_fill(&p, &pts, rect.bottom(), Color32::from_rgba_unmultiplied(64, 206, 255, 38));
-    p.add(Shape::line(pts, Stroke::new(2.0, Color32::from_rgb(108, 228, 255))));
+    paint_area_fill(&p, &pts, rect.bottom(), az.primary_fill);
+    p.add(Shape::line(pts, Stroke::new(2.0, az.primary)));
 
     // Brick-wall ceiling line + red limiting spikes hanging down from ceiling
     let cy = y_of(ceiling_db);
-    p.rect_filled(Rect::from_min_max(rect.min, pos2(rect.right(), cy)), CornerRadius::ZERO, Color32::from_rgba_unmultiplied(235, 60, 60, 26));
+    p.rect_filled(Rect::from_min_max(rect.min, pos2(rect.right(), cy)), CornerRadius::ZERO, az.limit_fill.gamma_multiply(0.38));
     let gr_pts: Vec<Pos2> = lim_gr
         .iter()
         .enumerate()
         .map(|(i, &gr)| pos2(rect.left() + rect.width() * (i as f32 / (n - 1) as f32), y_of(ceiling_db - gr)))
         .collect();
-    paint_area_fill(&p, &gr_pts, cy, Color32::from_rgba_unmultiplied(255, 84, 84, 72));
-    p.line_segment([pos2(rect.left(), cy), pos2(rect.right(), cy)], Stroke::new(2.0, Color32::from_rgb(255, 102, 102)));
-    p.text(pos2(rect.right() - 6.0, cy - 2.0), Align2::RIGHT_BOTTOM, format!("Ceiling {:.1} dB", ceiling_db), FontId::proportional(10.5), Color32::from_rgb(255, 162, 162));
+    paint_area_fill(&p, &gr_pts, cy, az.limit_fill);
+    p.line_segment([pos2(rect.left(), cy), pos2(rect.right(), cy)], Stroke::new(2.0, az.limit_line));
+    p.text(pos2(rect.right() - 6.0, cy - 2.0), Align2::RIGHT_BOTTOM, format!("Ceiling {:.1} dB", ceiling_db), FontId::proportional(10.5), az.limit_line);
 
     p.rect_stroke(rect, CornerRadius::same(4), Stroke::new(1.0, th.plot_border), StrokeKind::Inside);
 }
@@ -6115,6 +7702,7 @@ fn limiter_scope_plot(ui: &mut Ui, post_db: &VecDeque<f32>, lim_gr: &VecDeque<f3
 // ---------------------------------------------------------------------------
 // Full-Width Interactive EQ + High-Pass Plot with Live Pre/Post FFT Spectrum
 // ---------------------------------------------------------------------------
+#[allow(clippy::too_many_arguments)]
 fn response_plot(
     ui: &mut Ui,
     c: &mut ChainSettings,
@@ -6122,13 +7710,14 @@ fn response_plot(
     post_spec: &SpectrumAnalyzer,
     dragging_eq: &mut Option<usize>,
     interactive_eq: bool,
+    az: AnalyzerTheme,
     height: f32,
 ) {
     let th = pal(ui);
     let w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(vec2(w, height), Sense::click_and_drag());
     let p = ui.painter_at(rect);
-    paint_analyzer_bg(&p, rect);
+    paint_analyzer_bg(&p, rect, az);
 
     let (fmin, fmax) = (20f32, 20_000f32);
     let db_range = 18.0;
@@ -6166,11 +7755,11 @@ fn response_plot(
         }
         p.add(Shape::line(pts, stroke));
     };
-    draw_spec(pre_spec, Stroke::new(1.0, Color32::from_rgba_unmultiplied(185, 215, 240, 60)), None);
-    draw_spec(post_spec, Stroke::new(1.2, Color32::from_rgba_unmultiplied(84, 218, 255, 135)), Some(Color32::from_rgba_unmultiplied(64, 198, 248, 32)));
+    draw_spec(pre_spec, Stroke::new(1.0, az.secondary.gamma_multiply(0.55)), None);
+    draw_spec(post_spec, Stroke::new(1.2, az.primary.gamma_multiply(0.65)), Some(az.primary_fill.gamma_multiply(0.8)));
 
-    let grid = Stroke::new(1.0, Color32::from_rgba_unmultiplied(130, 172, 214, 48));
-    let lbl_col = Color32::from_rgb(156, 192, 224);
+    let grid = Stroke::new(1.0, az.grid);
+    let lbl_col = az.label;
     for f in [50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0] {
         let x = x_of(f);
         p.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], grid);
@@ -6181,7 +7770,7 @@ fn response_plot(
         let y = y_of(db);
         p.line_segment(
             [pos2(rect.left(), y), pos2(rect.right(), y)],
-            if db == 0.0 { Stroke::new(1.0, Color32::from_rgba_unmultiplied(170, 210, 245, 95)) } else { grid },
+            if db == 0.0 { Stroke::new(1.0, az.label.gamma_multiply(0.55)) } else { grid },
         );
         p.text(pos2(rect.left() + 4.0, y - 1.0), Align2::LEFT_BOTTOM, format!("{db:+}"), FontId::proportional(9.5), lbl_col);
     }
@@ -6232,11 +7821,6 @@ fn response_plot(
         *dragging_eq = None;
     }
 
-    let mut hp = dsp::HighPass::default();
-    hp.configure(&c.highpass);
-    let mut eq = dsp::Equalizer::default();
-    eq.configure(&c.eq);
-
     // Highlight soloed EQ band frequency region behind the EQ curve if Band Solo is active
     if let Some(sidx) = c.eq.solo {
         if let Some(sb) = c.eq.bands.get(sidx as usize) {
@@ -6246,29 +7830,71 @@ fn response_plot(
             p.rect_filled(
                 Rect::from_min_max(pos2(sx0, rect.top()), pos2(sx1, rect.bottom())),
                 CornerRadius::ZERO,
-                Color32::from_rgba_unmultiplied(248, 178, 44, 34),
+                az.gr_fill.gamma_multiply(0.7),
             );
         }
     }
 
-    let n = 220;
-    let step = (fmax / fmin).powf(1.0 / n as f32);
-    let dx = rect.width() / n as f32;
-    let mut pts = Vec::with_capacity(n + 1);
-    let mut f = fmin;
-    for i in 0..=n {
-        let mut db = 0.0;
-        if c.highpass.enabled {
-            db += hp.response_db(f);
-        }
-        if c.eq.enabled {
-            db += eq.response_db(&c.eq, f);
-        }
-        pts.push(pos2(rect.left() + dx * i as f32, y_of(db)));
-        f *= step;
+    // Cache the 221-point combined HPF + EQ frequency response curve so steady 60 fps redraws
+    // perform zero biquad/trig/log evaluations unless HPF or EQ parameters actually change.
+    const CURVE_N: usize = 220;
+    #[derive(PartialEq)]
+    struct ResponseCurveKey {
+        hp_on: bool,
+        hp_freq: f32,
+        hp_steep: bool,
+        hp_hum: HumFilter,
+        hp_harm: u8,
+        eq: EqSettings,
     }
-    p.add(Shape::line(pts.clone(), Stroke::new(5.0, Color32::from_rgba_unmultiplied(64, 212, 255, 55))));
-    p.add(Shape::line(pts, Stroke::new(2.0, Color32::from_rgb(122, 232, 255))));
+    thread_local! {
+        static CURVE_CACHE: std::cell::RefCell<Option<(ResponseCurveKey, [f32; CURVE_N + 1])>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let key = ResponseCurveKey {
+        hp_on: c.highpass.enabled,
+        hp_freq: c.highpass.freq,
+        hp_steep: c.highpass.steep,
+        hp_hum: c.highpass.hum_filter,
+        hp_harm: c.highpass.hum_harmonics,
+        eq: c.eq,
+    };
+    let dx = rect.width() / CURVE_N as f32;
+    let pts: Vec<Pos2> = CURVE_CACHE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let needs_recompute = match guard.as_ref() {
+            Some((k, _)) => *k != key,
+            None => true,
+        };
+        if needs_recompute {
+            let mut hp = dsp::HighPass::default();
+            hp.configure(&c.highpass);
+            let mut eq = dsp::Equalizer::default();
+            eq.configure(&c.eq);
+            let step = (fmax / fmin).powf(1.0 / CURVE_N as f32);
+            let mut dbs = [0.0f32; CURVE_N + 1];
+            let mut f = fmin;
+            for slot in &mut dbs {
+                let mut db = 0.0;
+                if c.highpass.enabled {
+                    db += hp.response_db(f);
+                }
+                if c.eq.enabled {
+                    db += eq.response_db(&c.eq, f);
+                }
+                *slot = db;
+                f *= step;
+            }
+            *guard = Some((key, dbs));
+        }
+        let dbs = &guard.as_ref().unwrap().1;
+        dbs.iter()
+            .enumerate()
+            .map(|(i, &db)| pos2(rect.left() + dx * i as f32, y_of(db)))
+            .collect()
+    });
+    p.add(Shape::line(pts.clone(), Stroke::new(5.0, az.primary_fill.gamma_multiply(1.35))));
+    p.add(Shape::line(pts, Stroke::new(2.0, az.primary)));
 
     if c.eq.enabled {
         let active_idx = dragging_eq.or(hovered_band);
@@ -6276,7 +7902,7 @@ fn response_plot(
             let pt = pos2(x_of(b.freq), y_of(b.gain_db));
             let is_active = active_idx == Some(i);
             let rad = if is_active { 10.5 } else { 8.5 };
-            let orb_col = if is_active { AERO_CYAN } else { Color32::from_rgb(28, 132, 214) };
+            let orb_col = if is_active { az.primary } else { Color32::from_rgb(28, 132, 214) };
             p.circle(pt, rad, orb_col, Stroke::new(1.5, WIN_WHITE));
             p.circle_filled(pt - vec2(0.0, rad * 0.32), rad * 0.45, Color32::from_rgba_unmultiplied(255, 255, 255, 115));
             p.text(pt, Align2::CENTER_CENTER, format!("{}", i + 1), FontId::proportional(10.0), WIN_WHITE);
@@ -6289,7 +7915,7 @@ fn response_plot(
                 format!("{:.0} Hz", b.freq)
             };
             let hud = format!("Band {} ({})  ·  {}  ·  {:+.1} dB  ·  Q {:.2}", idx + 1, b.kind.label(), freq_txt, b.gain_db, b.q);
-            p.text(pos2(rect.right() - 10.0, rect.top() + 8.0), Align2::RIGHT_TOP, hud, FontId::proportional(11.5), Color32::from_rgb(210, 242, 255));
+            p.text(pos2(rect.right() - 10.0, rect.top() + 8.0), Align2::RIGHT_TOP, hud, FontId::proportional(11.5), az.primary);
         }
     }
 
@@ -6302,6 +7928,7 @@ fn transfer_plot_dual<F1, F2>(
     live_in_db: f32,
     transfer: F1,
     secondary: Option<F2>,
+    az: AnalyzerTheme,
 ) where
     F1: Fn(f32) -> f32,
     F2: Fn(f32) -> f32,
@@ -6312,7 +7939,7 @@ fn transfer_plot_dual<F1, F2>(
         let size = 192.0;
         let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
         let p = ui.painter_at(rect);
-        paint_analyzer_bg(&p, rect);
+        paint_analyzer_bg(&p, rect, az);
 
         let min_db = -80.0f32;
         let max_db = 0.0f32;
@@ -6323,12 +7950,12 @@ fn transfer_plot_dual<F1, F2>(
             pos2(inner.left() + fx * inner.width(), inner.bottom() - fy * inner.height())
         };
 
-        let grid = Stroke::new(1.0, Color32::from_rgba_unmultiplied(130, 172, 214, 48));
+        let grid = Stroke::new(1.0, az.grid);
         for db in [-60.0, -40.0, -20.0, 0.0] {
             p.line_segment([to_pt(db, min_db), to_pt(db, max_db)], grid);
             p.line_segment([to_pt(min_db, db), to_pt(max_db, db)], grid);
         }
-        p.line_segment([to_pt(min_db, min_db), to_pt(max_db, max_db)], Stroke::new(1.0, Color32::from_rgba_unmultiplied(176, 210, 240, 96)));
+        p.line_segment([to_pt(min_db, min_db), to_pt(max_db, max_db)], Stroke::new(1.0, az.label.gamma_multiply(0.5)));
 
         let steps = 80;
         if let Some(sec) = secondary {
@@ -6339,7 +7966,7 @@ fn transfer_plot_dual<F1, F2>(
                     to_pt(x, y)
                 })
                 .collect();
-            p.add(Shape::line(pts2, Stroke::new(1.4, Color32::from_rgba_unmultiplied(255, 196, 82, 185))));
+            p.add(Shape::line(pts2, Stroke::new(1.4, az.gr_line)));
         }
 
         let pts: Vec<Pos2> = (0..=steps)
@@ -6349,17 +7976,17 @@ fn transfer_plot_dual<F1, F2>(
                 to_pt(x, y)
             })
             .collect();
-        p.add(Shape::line(pts.clone(), Stroke::new(4.5, Color32::from_rgba_unmultiplied(64, 212, 255, 55))));
-        p.add(Shape::line(pts, Stroke::new(2.0, Color32::from_rgb(122, 232, 255))));
+        p.add(Shape::line(pts.clone(), Stroke::new(4.5, az.primary_fill.gamma_multiply(1.35))));
+        p.add(Shape::line(pts, Stroke::new(2.0, az.primary)));
 
         if live_in_db > min_db + 1.0 {
             let out_db = transfer(live_in_db).clamp(min_db, max_db);
             let dot = to_pt(live_in_db, out_db);
-            p.circle_filled(dot, 8.0, Color32::from_rgba_unmultiplied(112, 246, 130, 68));
-            p.circle(dot, 4.2, Color32::from_rgb(112, 246, 130), Stroke::new(1.0, WIN_WHITE));
+            p.circle_filled(dot, 8.0, az.vad_fill.gamma_multiply(1.4));
+            p.circle(dot, 4.2, az.vad_line, Stroke::new(1.0, WIN_WHITE));
         }
 
-        let lbl = Color32::from_rgb(164, 198, 228);
+        let lbl = az.label;
         p.text(pos2(rect.right() - 5.0, rect.bottom() - 3.0), Align2::RIGHT_BOTTOM, "IN dB", FontId::proportional(9.0), lbl);
         p.text(pos2(rect.left() + 5.0, rect.top() + 3.0), Align2::LEFT_TOP, "OUT dB", FontId::proportional(9.0), lbl);
         p.rect_stroke(rect, CornerRadius::same(4), Stroke::new(1.0, th.plot_border), StrokeKind::Inside);
@@ -6386,40 +8013,102 @@ fn analyzer_mode_bar(ui: &mut Ui, show_spectrogram: &mut bool) {
     ui.add_space(4.0);
 }
 
-static SPEC_LUT: std::sync::LazyLock<[Color32; 256]> = std::sync::LazyLock::new(|| {
+fn build_spec_lut(stops: [(f32, [f32; 3]); 5]) -> [Color32; 256] {
     let mut lut = [Color32::BLACK; 256];
     for (i, slot) in lut.iter_mut().enumerate() {
         let t = i as f32 / 255.0;
-        // Deep Aero sapphire -> cyan -> emerald -> amber -> white
-        let (r, g, b) = if t < 0.25 {
-            let u = t / 0.25;
-            (14.0 + u * 10.0, 32.0 + u * 44.0, 56.0 + u * 86.0)
-        } else if t < 0.55 {
-            let u = (t - 0.25) / 0.30;
-            (24.0 + u * 18.0, 76.0 + u * 124.0, 142.0 + u * 96.0)
-        } else if t < 0.80 {
-            let u = (t - 0.55) / 0.25;
-            (42.0 + u * 204.0, 200.0 + u * 18.0, 238.0 - u * 182.0)
-        } else {
-            let u = (t - 0.80) / 0.20;
-            (246.0 + u * 9.0, 218.0 + u * 37.0, 56.0 + u * 199.0)
-        };
-        *slot = Color32::from_rgb(r.clamp(0.0, 255.0) as u8, g.clamp(0.0, 255.0) as u8, b.clamp(0.0, 255.0) as u8);
+        let mut rgb = stops[4].1;
+        for w in stops.windows(2) {
+            let (t0, c0) = w[0];
+            let (t1, c1) = w[1];
+            if t <= t1 {
+                let u = ((t - t0) / (t1 - t0).max(1e-6)).clamp(0.0, 1.0);
+                rgb = [
+                    c0[0] + (c1[0] - c0[0]) * u,
+                    c0[1] + (c1[1] - c0[1]) * u,
+                    c0[2] + (c1[2] - c0[2]) * u,
+                ];
+                break;
+            }
+        }
+        *slot = Color32::from_rgb(
+            rgb[0].clamp(0.0, 255.0) as u8,
+            rgb[1].clamp(0.0, 255.0) as u8,
+            rgb[2].clamp(0.0, 255.0) as u8,
+        );
     }
     lut
+}
+
+static SPEC_LUTS: std::sync::LazyLock<[[Color32; 256]; 5]> = std::sync::LazyLock::new(|| {
+    [
+        // AeroSapphire: deep sapphire -> cyan -> emerald -> amber -> white
+        build_spec_lut([
+            (0.00, [14.0, 32.0, 56.0]),
+            (0.25, [24.0, 76.0, 142.0]),
+            (0.55, [42.0, 200.0, 238.0]),
+            (0.80, [246.0, 218.0, 56.0]),
+            (1.00, [255.0, 255.0, 255.0]),
+        ]),
+        // EmeraldStudio: dark pine -> emerald -> neon mint -> gold -> white
+        build_spec_lut([
+            (0.00, [10.0, 30.0, 24.0]),
+            (0.25, [16.0, 92.0, 68.0]),
+            (0.55, [54.0, 224.0, 148.0]),
+            (0.80, [238.0, 224.0, 78.0]),
+            (1.00, [255.0, 255.0, 248.0]),
+        ]),
+        // MidnightObsidian: obsidian -> slate -> crisp ice blue -> silver -> white
+        build_spec_lut([
+            (0.00, [12.0, 15.0, 21.0]),
+            (0.25, [38.0, 56.0, 82.0]),
+            (0.55, [86.0, 178.0, 246.0]),
+            (0.80, [206.0, 230.0, 252.0]),
+            (1.00, [255.0, 255.0, 255.0]),
+        ]),
+        // AmberBroadcast: dark wood -> copper -> warm amber -> bright gold -> cream
+        build_spec_lut([
+            (0.00, [28.0, 20.0, 14.0]),
+            (0.25, [104.0, 52.0, 22.0]),
+            (0.55, [218.0, 128.0, 34.0]),
+            (0.80, [254.0, 214.0, 88.0]),
+            (1.00, [255.0, 252.0, 236.0]),
+        ]),
+        // SunsetNeon: deep violet -> magenta -> hot coral -> electric cyan -> white
+        build_spec_lut([
+            (0.00, [22.0, 14.0, 42.0]),
+            (0.25, [102.0, 30.0, 126.0]),
+            (0.55, [238.0, 82.0, 168.0]),
+            (0.80, [106.0, 234.0, 255.0]),
+            (1.00, [255.0, 255.0, 255.0]),
+        ]),
+    ]
 });
 
+fn spec_lut_for(palette: AnalyzerPalette) -> &'static [Color32; 256] {
+    let idx = match palette {
+        AnalyzerPalette::AeroSapphire => 0,
+        AnalyzerPalette::EmeraldStudio => 1,
+        AnalyzerPalette::MidnightObsidian => 2,
+        AnalyzerPalette::AmberBroadcast => 3,
+        AnalyzerPalette::SunsetNeon => 4,
+    };
+    &SPEC_LUTS[idx]
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spectrogram_plot(
     ui: &mut Ui,
     cols: &VecDeque<[u8; SPEC_BINS]>,
     pixels: &mut Vec<Color32>,
     dirty: &mut bool,
     tex_slot: &mut Option<egui::TextureHandle>,
+    palette: AnalyzerPalette,
     height: f32,
 ) {
     let w = cols.len().max(1);
     let tex = if *dirty || tex_slot.is_none() {
-        let lut = &*SPEC_LUT;
+        let lut = spec_lut_for(palette);
         pixels.resize(w * SPEC_BINS, lut[0]);
         for (x, col) in cols.iter().enumerate() {
             for (y, &val) in col.iter().enumerate() {

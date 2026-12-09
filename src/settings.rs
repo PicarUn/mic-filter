@@ -54,14 +54,35 @@ impl ModuleKind {
     pub fn description(self) -> &'static str {
         match self {
             ModuleKind::NoiseSuppression => {
-                "RNNoise neural denoising with automatic distant-mic level adaptation, Spectral Noise-Print subtraction, and frequency-weighted Room De-Reverb."
+                "Dual AI denoising (RNNoise Fast 10 ms or DeepFilterNet3 High Clarity 30 ms), De-Click mouth/keyboard softener, Spectral Noise-Print, and Room De-Reverb."
             }
-            ModuleKind::HighPass => "Removes low rumble, desk bumps, plosives, and 50/60 Hz power-line ground-loop hum.",
+            ModuleKind::HighPass => "Removes low rumble, desk bumps, 50/60 Hz power hum, and dynamic P/B plosive air blasts.",
             ModuleKind::Expander => "Look-ahead downward expander with open/close hysteresis and sidechain high-pass to reject rumble while preserving distant speech.",
-            ModuleKind::DeEsser => "Tames harsh 's', 'sh' and 't' sounds by ducking only the sibilant band.",
+            ModuleKind::DeEsser => "Voice-aware smart De-Esser for harsh 's'/'sh' sibilance plus a Smart De-Breath attenuator for loud inhales.",
             ModuleKind::Eq => "5-band parametric EQ with per-band Solo, Vocal Clarity (de-mud + presence), and broadcast Vocal Warmth saturation.",
             ModuleKind::Compressor => "VAD-gated Auto-Leveler (vocal rider) and soft-knee compressor with sidechain high-pass.",
             ModuleKind::Limiter => "Brick-wall safety limiter so the output never clips.",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DenoiserEngine {
+    RnNoise,
+    DeepFilterNet3,
+}
+impl DenoiserEngine {
+    pub const ALL: [DenoiserEngine; 2] = [DenoiserEngine::RnNoise, DenoiserEngine::DeepFilterNet3];
+    pub fn label(self) -> &'static str {
+        match self {
+            DenoiserEngine::RnNoise => "RNNoise (Fast · 10 ms)",
+            DenoiserEngine::DeepFilterNet3 => "DeepFilterNet3 (High Clarity · 30 ms)",
+        }
+    }
+    pub fn short_badge(self) -> &'static str {
+        match self {
+            DenoiserEngine::RnNoise => "RN",
+            DenoiserEngine::DeepFilterNet3 => "DFN3",
         }
     }
 }
@@ -70,12 +91,17 @@ impl ModuleKind {
 #[serde(default)]
 pub struct NoiseSettings {
     pub enabled: bool,
+    /// Neural denoiser backend: RNNoise (10 ms ultra-low latency) or DeepFilterNet3 (30 ms studio clarity).
+    pub engine: DenoiserEngine,
     /// 0 = dry, 1 = fully denoised
     pub strength: f32,
-    /// Maximum noise attenuation in dB (0..=60 dB; 60 dB = full RNNoise, 20–30 dB = natural floor).
+    /// Maximum noise attenuation in dB (0..=60 dB; 60 dB = full suppression, 20–30 dB = natural floor).
     pub max_reduction_db: f32,
     pub vad_gate: bool,
     pub vad_threshold: f32,
+    /// Short-window transient softener for wet mouth clicks, lip smacks, and sharp mechanical key ticks (0 ms latency).
+    pub declick_enabled: bool,
+    pub declick_amount: f32,
     /// Spectral Noise-Print ("Learn Room Noise") subtraction (ReaFIR-style)
     pub noise_print_enabled: bool,
     pub noise_print_amount: f32,
@@ -88,10 +114,13 @@ impl Default for NoiseSettings {
     fn default() -> Self {
         Self {
             enabled: true,
+            engine: DenoiserEngine::RnNoise,
             strength: 1.0,
             max_reduction_db: 60.0,
             vad_gate: false,
             vad_threshold: 0.5,
+            declick_enabled: false,
+            declick_amount: 0.50,
             noise_print_enabled: false,
             noise_print_amount: 0.75,
             dereverb_enabled: false,
@@ -135,10 +164,21 @@ pub struct HighPassSettings {
     /// Optional narrow notch filter at 50/60 Hz + harmonics to remove electrical ground-loop hum
     pub hum_filter: HumFilter,
     pub hum_harmonics: u8,
+    /// Dynamic P/B plosive air-blast catcher (ducks 20-160 Hz ONLY on sudden low-end thumps)
+    pub deplosive_enabled: bool,
+    pub deplosive_amount: f32,
 }
 impl Default for HighPassSettings {
     fn default() -> Self {
-        Self { enabled: true, freq: 80.0, steep: true, hum_filter: HumFilter::Off, hum_harmonics: 3 }
+        Self {
+            enabled: true,
+            freq: 80.0,
+            steep: true,
+            hum_filter: HumFilter::Off,
+            hum_harmonics: 3,
+            deplosive_enabled: false,
+            deplosive_amount: 0.55,
+        }
     }
 }
 
@@ -187,6 +227,9 @@ pub struct DeEsserSettings {
     pub max_reduction_db: f32,
     /// Compares sibilance energy against low-mid vocal body so normal voiced speech is never cut.
     pub smart_detect: bool,
+    /// Smoothly attenuates loud unvoiced breath inhales between phrases without chopping words.
+    pub debreath_enabled: bool,
+    pub debreath_amount: f32,
     /// Temporary audition mode: outputs only the detected sibilance band. Never saved to disk.
     #[serde(skip)]
     pub audition: bool,
@@ -199,6 +242,8 @@ impl Default for DeEsserSettings {
             threshold_db: -30.0,
             max_reduction_db: 8.0,
             smart_detect: true,
+            debreath_enabled: false,
+            debreath_amount: 0.55,
             audition: false,
         }
     }
@@ -417,12 +462,14 @@ impl ChainSettings {
         self.noise.strength = clean_f32(self.noise.strength, d.noise.strength, 0.0, 1.0);
         self.noise.max_reduction_db = clean_f32(self.noise.max_reduction_db, d.noise.max_reduction_db, 0.0, 60.0);
         self.noise.vad_threshold = clean_f32(self.noise.vad_threshold, d.noise.vad_threshold, 0.0, 1.0);
+        self.noise.declick_amount = clean_f32(self.noise.declick_amount, d.noise.declick_amount, 0.0, 1.0);
         self.noise.noise_print_amount = clean_f32(self.noise.noise_print_amount, d.noise.noise_print_amount, 0.0, 1.0);
         self.noise.dereverb_amount = clean_f32(self.noise.dereverb_amount, d.noise.dereverb_amount, 0.0, 1.0);
         self.noise.dereverb_decay_ms = clean_f32(self.noise.dereverb_decay_ms, d.noise.dereverb_decay_ms, 100.0, 800.0);
 
         self.highpass.freq = clean_f32(self.highpass.freq, d.highpass.freq, 20.0, 400.0);
         self.highpass.hum_harmonics = self.highpass.hum_harmonics.clamp(1, 3);
+        self.highpass.deplosive_amount = clean_f32(self.highpass.deplosive_amount, d.highpass.deplosive_amount, 0.0, 1.0);
 
         self.expander.threshold_db = clean_f32(self.expander.threshold_db, d.expander.threshold_db, -90.0, -10.0);
         self.expander.hysteresis_db = clean_f32(self.expander.hysteresis_db, d.expander.hysteresis_db, 0.0, 18.0);
@@ -442,6 +489,7 @@ impl ChainSettings {
         self.deesser.freq = clean_f32(self.deesser.freq, d.deesser.freq, 2000.0, 12000.0);
         self.deesser.threshold_db = clean_f32(self.deesser.threshold_db, d.deesser.threshold_db, -60.0, 0.0);
         self.deesser.max_reduction_db = clean_f32(self.deesser.max_reduction_db, d.deesser.max_reduction_db, 0.0, 24.0);
+        self.deesser.debreath_amount = clean_f32(self.deesser.debreath_amount, d.deesser.debreath_amount, 0.0, 1.0);
 
         for (b, db) in self.eq.bands.iter_mut().zip(d.eq.bands.iter()) {
             b.freq = clean_f32(b.freq, db.freq, 20.0, 20000.0);
@@ -495,9 +543,10 @@ pub enum AeroTint {
     Violet,
     Amber,
     Ruby,
+    Custom,
 }
 impl AeroTint {
-    pub const ALL: [AeroTint; 7] = [
+    pub const PRESETS: [AeroTint; 7] = [
         AeroTint::Sky,
         AeroTint::Frost,
         AeroTint::Emerald,
@@ -515,9 +564,10 @@ impl AeroTint {
             AeroTint::Violet => "Violet",
             AeroTint::Amber => "Amber",
             AeroTint::Ruby => "Ruby",
+            AeroTint::Custom => "Custom",
         }
     }
-    /// Base RGB color used for the Aero glass tint & DWM Acrylic backdrop.
+    /// Base RGB color used for the Aero glass tint & taskbar orb.
     pub fn rgb(self) -> [u8; 3] {
         match self {
             AeroTint::Sky => [86, 178, 246],
@@ -527,6 +577,94 @@ impl AeroTint {
             AeroTint::Violet => [156, 114, 232],
             AeroTint::Amber => [242, 178, 62],
             AeroTint::Ruby => [228, 86, 98],
+            AeroTint::Custom => [86, 178, 246],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AnalyzerPalette {
+    AeroSapphire,
+    EmeraldStudio,
+    MidnightObsidian,
+    AmberBroadcast,
+    SunsetNeon,
+}
+impl AnalyzerPalette {
+    pub const ALL: [AnalyzerPalette; 5] = [
+        AnalyzerPalette::AeroSapphire,
+        AnalyzerPalette::EmeraldStudio,
+        AnalyzerPalette::MidnightObsidian,
+        AnalyzerPalette::AmberBroadcast,
+        AnalyzerPalette::SunsetNeon,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            AnalyzerPalette::AeroSapphire => "Aero Sapphire",
+            AnalyzerPalette::EmeraldStudio => "Emerald Studio",
+            AnalyzerPalette::MidnightObsidian => "Midnight Obsidian",
+            AnalyzerPalette::AmberBroadcast => "Amber Broadcast",
+            AnalyzerPalette::SunsetNeon => "Sunset Neon",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MeterStyle {
+    AeroGloss,
+    SegmentedLed,
+    MinimalFlat,
+}
+impl MeterStyle {
+    pub const ALL: [MeterStyle; 3] = [
+        MeterStyle::AeroGloss,
+        MeterStyle::SegmentedLed,
+        MeterStyle::MinimalFlat,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            MeterStyle::AeroGloss => "Aero Gloss",
+            MeterStyle::SegmentedLed => "Studio LED",
+            MeterStyle::MinimalFlat => "Minimal Flat",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UiDensity {
+    Comfortable,
+    Compact,
+}
+impl UiDensity {
+    pub const ALL: [UiDensity; 2] = [UiDensity::Comfortable, UiDensity::Compact];
+    pub fn label(self) -> &'static str {
+        match self {
+            UiDensity::Comfortable => "Comfortable",
+            UiDensity::Compact => "Compact",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MeterDecay {
+    Fast,
+    Normal,
+    Slow,
+}
+impl MeterDecay {
+    pub const ALL: [MeterDecay; 3] = [MeterDecay::Fast, MeterDecay::Normal, MeterDecay::Slow];
+    pub fn label(self) -> &'static str {
+        match self {
+            MeterDecay::Fast => "Fast",
+            MeterDecay::Normal => "Normal",
+            MeterDecay::Slow => "Slow",
+        }
+    }
+    pub fn peak_db_per_sec(self) -> f32 {
+        match self {
+            MeterDecay::Fast => 42.0,
+            MeterDecay::Normal => 26.0,
+            MeterDecay::Slow => 14.0,
         }
     }
 }
@@ -659,7 +797,7 @@ pub fn built_in_presets() -> Vec<(&'static str, ChainSettings)> {
         noise: NoiseSettings { enabled: true, strength: 1.0, max_reduction_db: 36.0, vad_gate: false, vad_threshold: 0.45, ..Default::default() },
         highpass: HighPassSettings { enabled: true, freq: 85.0, steep: true, ..Default::default() },
         expander: ExpanderSettings { enabled: true, threshold_db: -52.0, ratio: 2.0, attack_ms: 2.0, release_ms: 150.0, range_db: 18.0, hold_ms: 80.0, ..Default::default() },
-        deesser: DeEsserSettings { enabled: true, freq: 6500.0, threshold_db: -28.0, max_reduction_db: 7.0, smart_detect: true, audition: false },
+        deesser: DeEsserSettings { enabled: true, freq: 6500.0, threshold_db: -28.0, max_reduction_db: 7.0, smart_detect: true, debreath_enabled: false, debreath_amount: 0.45, audition: false },
         eq: EqSettings {
             enabled: true,
             warmth_enabled: false,
@@ -681,10 +819,10 @@ pub fn built_in_presets() -> Vec<(&'static str, ChainSettings)> {
     };
 
     let broadcast_warm = ChainSettings {
-        noise: NoiseSettings { enabled: true, strength: 1.0, max_reduction_db: 24.0, vad_gate: false, vad_threshold: 0.4, ..Default::default() },
-        highpass: HighPassSettings { enabled: true, freq: 70.0, steep: true, ..Default::default() },
+        noise: NoiseSettings { enabled: true, engine: DenoiserEngine::RnNoise, strength: 1.0, max_reduction_db: 24.0, vad_gate: false, vad_threshold: 0.4, ..Default::default() },
+        highpass: HighPassSettings { enabled: true, freq: 70.0, steep: true, deplosive_enabled: true, deplosive_amount: 0.55, ..Default::default() },
         expander: ExpanderSettings { enabled: true, threshold_db: -54.0, ratio: 2.2, attack_ms: 2.0, release_ms: 180.0, range_db: 16.0, hold_ms: 100.0, ..Default::default() },
-        deesser: DeEsserSettings { enabled: true, freq: 6200.0, threshold_db: -26.0, max_reduction_db: 9.0, smart_detect: true, audition: false },
+        deesser: DeEsserSettings { enabled: true, freq: 6200.0, threshold_db: -26.0, max_reduction_db: 9.0, smart_detect: true, debreath_enabled: true, debreath_amount: 0.50, audition: false },
         eq: EqSettings {
             enabled: true,
             warmth_enabled: true,
@@ -706,10 +844,22 @@ pub fn built_in_presets() -> Vec<(&'static str, ChainSettings)> {
     };
 
     let noisy_room = ChainSettings {
-        noise: NoiseSettings { enabled: true, strength: 1.0, max_reduction_db: 60.0, vad_gate: true, vad_threshold: 0.45, dereverb_enabled: true, dereverb_amount: 0.40, ..Default::default() },
-        highpass: HighPassSettings { enabled: true, freq: 105.0, steep: true, ..Default::default() },
-        expander: ExpanderSettings { enabled: true, threshold_db: -44.0, ratio: 3.2, attack_ms: 1.5, release_ms: 140.0, range_db: 30.0, hold_ms: 60.0, ..Default::default() },
-        deesser: DeEsserSettings { enabled: true, freq: 6800.0, threshold_db: -28.0, max_reduction_db: 8.0, smart_detect: true, audition: false },
+        noise: NoiseSettings {
+            enabled: true,
+            engine: DenoiserEngine::DeepFilterNet3,
+            strength: 1.0,
+            max_reduction_db: 60.0,
+            vad_gate: false,
+            vad_threshold: 0.40,
+            declick_enabled: true,
+            declick_amount: 0.55,
+            dereverb_enabled: true,
+            dereverb_amount: 0.40,
+            ..Default::default()
+        },
+        highpass: HighPassSettings { enabled: true, freq: 105.0, steep: true, deplosive_enabled: true, deplosive_amount: 0.55, ..Default::default() },
+        expander: ExpanderSettings { enabled: true, threshold_db: -46.0, ratio: 3.0, attack_ms: 1.5, release_ms: 140.0, range_db: 28.0, hold_ms: 80.0, ..Default::default() },
+        deesser: DeEsserSettings { enabled: true, freq: 6800.0, threshold_db: -28.0, max_reduction_db: 8.0, smart_detect: true, debreath_enabled: true, debreath_amount: 0.55, audition: false },
         eq: EqSettings {
             enabled: true,
             warmth_enabled: false,
@@ -758,16 +908,19 @@ pub fn built_in_presets() -> Vec<(&'static str, ChainSettings)> {
     let relaxed_distance = ChainSettings {
         noise: NoiseSettings {
             enabled: true,
+            engine: DenoiserEngine::DeepFilterNet3,
             strength: 1.0,
-            max_reduction_db: 32.0,
+            max_reduction_db: 36.0,
             vad_gate: false,
             vad_threshold: 0.30,
+            declick_enabled: true,
+            declick_amount: 0.45,
             dereverb_enabled: true,
             dereverb_amount: 0.45,
             dereverb_decay_ms: 280.0,
             ..Default::default()
         },
-        highpass: HighPassSettings { enabled: true, freq: 85.0, steep: true, ..Default::default() },
+        highpass: HighPassSettings { enabled: true, freq: 85.0, steep: true, deplosive_enabled: true, deplosive_amount: 0.50, ..Default::default() },
         expander: ExpanderSettings {
             enabled: true,
             threshold_db: -56.0,
@@ -786,6 +939,8 @@ pub fn built_in_presets() -> Vec<(&'static str, ChainSettings)> {
             threshold_db: -28.0,
             max_reduction_db: 7.0,
             smart_detect: true,
+            debreath_enabled: true,
+            debreath_amount: 0.55,
             audition: false,
         },
         eq: EqSettings {
@@ -874,9 +1029,19 @@ pub struct AppConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub noise_profile_gain_db: Option<f32>,
     pub aero_tint: AeroTint,
+    /// Custom RGB tint used when `aero_tint == AeroTint::Custom`
+    pub custom_tint_rgb: [u8; 3],
     pub aero_opacity: f32,
     pub aero_blur: bool,
+    /// Intensity of Windows 7 diagonal glass light reflection streaks (0.0..=1.0)
+    pub glass_sheen: f32,
     pub dark_mode: bool,
+    pub analyzer_palette: AnalyzerPalette,
+    pub meter_style: MeterStyle,
+    pub meter_decay: MeterDecay,
+    pub ui_density: UiDensity,
+    pub show_signal_flow: bool,
+    pub mini_always_on_top: bool,
     pub ui_zoom: f32,
     /// Built-in GitHub Releases auto-updater preferences
     pub auto_check_updates: bool,
@@ -918,9 +1083,17 @@ impl Default for AppConfig {
             noise_profile: None,
             noise_profile_gain_db: None,
             aero_tint: AeroTint::Sky,
+            custom_tint_rgb: [72, 168, 245],
             aero_opacity: 0.42,
             aero_blur: false,
+            glass_sheen: 0.75,
             dark_mode: false,
+            analyzer_palette: AnalyzerPalette::AeroSapphire,
+            meter_style: MeterStyle::AeroGloss,
+            meter_decay: MeterDecay::Normal,
+            ui_density: UiDensity::Comfortable,
+            show_signal_flow: true,
+            mini_always_on_top: true,
             ui_zoom: 1.0,
             auto_check_updates: true,
             auto_download_updates: true,
@@ -988,13 +1161,40 @@ pub fn next_numbered_path(dir: &std::path::Path, prefix: &str, suffix: &str) -> 
     dir.join(format!("{prefix}_overflow{suffix}"))
 }
 
+/// Strip a UTF-8 BOM (`\u{feff}`) if a user edited a JSON file in Windows Notepad or PowerShell.
+fn strip_bom(s: &str) -> &str {
+    s.trim_start_matches('\u{feff}')
+}
+
+/// Atomically write `contents` to `path` via a sibling `.tmp` file so a crash or power
+/// loss mid-save can never leave a zero-byte or half-written JSON settings file.
+fn atomic_write(path: &std::path::Path, contents: &str) -> Result<(), String> {
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(".tmp");
+    let tmp_path = PathBuf::from(tmp);
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp_path).map_err(|e| e.to_string())?;
+        f.write_all(contents.as_bytes()).map_err(|e| e.to_string())?;
+        let _ = f.sync_all();
+    }
+    if std::fs::rename(&tmp_path, path).is_err() {
+        std::fs::copy(&tmp_path, path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            e.to_string()
+        })?;
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    Ok(())
+}
+
 /// Write the full app configuration (devices, hotkeys, chain, appearance) to `backups\`.
 pub fn export_settings_backup(cfg: &AppConfig) -> Result<PathBuf, String> {
     let dir = backups_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = next_numbered_path(&dir, "MicFilter_Settings", ".json");
     let s = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
-    std::fs::write(&path, s).map_err(|e| e.to_string())?;
+    atomic_write(&path, &s)?;
     Ok(path)
 }
 
@@ -1023,12 +1223,21 @@ pub fn load_settings_backup(file_name: &str) -> Result<AppConfig, String> {
         return Err("Invalid backup name".into());
     }
     let s = std::fs::read_to_string(backups_dir().join(file_name)).map_err(|e| e.to_string())?;
-    let mut c: AppConfig = serde_json::from_str(&s).map_err(|e| format!("Not a valid Mic Filter settings file: {e}"))?;
+    let mut c: AppConfig =
+        serde_json::from_str(strip_bom(&s)).map_err(|e| format!("Not a valid Mic Filter settings file: {e}"))?;
     c.sanitize();
     Ok(c)
 }
 
 impl AppConfig {
+    pub fn effective_tint_rgb(&self) -> [u8; 3] {
+        if self.aero_tint == AeroTint::Custom {
+            self.custom_tint_rgb
+        } else {
+            self.aero_tint.rgb()
+        }
+    }
+
     pub fn sanitize(&mut self) {
         let d = AppConfig::default();
         self.chain.sanitize();
@@ -1036,6 +1245,7 @@ impl AppConfig {
         self.buffer_ms = clean_f32(self.buffer_ms, d.buffer_ms, 10.0, 200.0);
         self.ptt_release_ms = clean_f32(self.ptt_release_ms, d.ptt_release_ms, 0.0, 600.0);
         self.aero_opacity = clean_f32(self.aero_opacity, d.aero_opacity, 0.0, 1.0);
+        self.glass_sheen = clean_f32(self.glass_sheen, d.glass_sheen, 0.0, 1.0);
         self.mic_vol_lock_pct = clean_f32(self.mic_vol_lock_pct, d.mic_vol_lock_pct, 1.0, 100.0);
         self.ui_zoom = clean_f32(self.ui_zoom, d.ui_zoom, 0.80, 1.50);
         if let Some(ref mut prof) = self.noise_profile {
@@ -1093,7 +1303,7 @@ impl AppConfig {
     pub fn load() -> Self {
         let mut c: AppConfig = std::fs::read_to_string(config_path())
             .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
+            .and_then(|s| serde_json::from_str(strip_bom(&s)).ok())
             .unwrap_or_default();
         c.sanitize();
         c
@@ -1102,7 +1312,7 @@ impl AppConfig {
         let dir = data_dir();
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let s = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(dir.join("mic_filter_config.json"), s).map_err(|e| e.to_string())
+        atomic_write(&dir.join("mic_filter_config.json"), &s)
     }
 }
 
@@ -1139,14 +1349,14 @@ pub fn save_preset(name: &str, chain: &ChainSettings) -> Result<String, String> 
     }
     std::fs::create_dir_all(presets_dir()).map_err(|e| e.to_string())?;
     let s = serde_json::to_string_pretty(chain).map_err(|e| e.to_string())?;
-    std::fs::write(presets_dir().join(format!("{name}.json")), s).map_err(|e| e.to_string())?;
+    atomic_write(&presets_dir().join(format!("{name}.json")), &s)?;
     Ok(name)
 }
 
 pub fn load_preset(name: &str) -> Result<ChainSettings, String> {
     let s = std::fs::read_to_string(presets_dir().join(format!("{}.json", safe_name(name))))
         .map_err(|e| e.to_string())?;
-    let mut c: ChainSettings = serde_json::from_str(&s).map_err(|e| e.to_string())?;
+    let mut c: ChainSettings = serde_json::from_str(strip_bom(&s)).map_err(|e| e.to_string())?;
     c.sanitize();
     Ok(c)
 }
@@ -1165,7 +1375,7 @@ pub fn encode_shareable_preset(chain: &ChainSettings) -> Result<String, String> 
 
 /// Decode a preset string from clipboard (supports `MICFILTER1:<json>` or raw JSON).
 pub fn decode_shareable_preset(text: &str) -> Result<ChainSettings, String> {
-    let trimmed = text.trim();
+    let trimmed = strip_bom(text).trim();
     let raw = trimmed.strip_prefix(CLIPBOARD_PREFIX).unwrap_or(trimmed);
     let mut c: ChainSettings = serde_json::from_str(raw).map_err(|_| "Clipboard does not contain a valid Mic Filter preset".to_string())?;
     c.sanitize();
@@ -1208,6 +1418,24 @@ mod tests {
         assert_eq!(bad_cfg.mini_pos, None);
         assert_eq!(bad_cfg.mute_hotkey, HotkeyChoice::None);
         assert_eq!(bad_cfg.bypass_hotkey, HotkeyChoice::Custom { mods: 0x0F, vk: b'K' as u16 });
+    }
+
+    #[test]
+    fn bom_json_and_atomic_write_work() {
+        let bom_json = "\u{feff}{\"buffer_ms\":45.0,\"minimize_to_tray\":false}";
+        let parsed: AppConfig = serde_json::from_str(strip_bom(bom_json)).expect("BOM JSON should parse");
+        assert!((parsed.buffer_ms - 45.0).abs() < 1e-4);
+        assert!(!parsed.minimize_to_tray);
+
+        let tmp_path = std::env::temp_dir().join(format!("mic_filter_atomic_test_{}.json", std::process::id()));
+        atomic_write(&tmp_path, "{\"ok\":1}").expect("first atomic write");
+        atomic_write(&tmp_path, "{\"ok\":2}").expect("second atomic write overwrite");
+        let got = std::fs::read_to_string(&tmp_path).expect("read back");
+        assert_eq!(got, "{\"ok\":2}");
+        let mut sibling_tmp = tmp_path.as_os_str().to_os_string();
+        sibling_tmp.push(".tmp");
+        assert!(!PathBuf::from(sibling_tmp).exists(), "temp file must not be left behind");
+        let _ = std::fs::remove_file(&tmp_path);
     }
 
     #[test]
@@ -1257,5 +1485,46 @@ mod tests {
         assert_eq!(cfg.mute_hotkey, HotkeyChoice::CtrlShiftM);
         assert_eq!(cfg.bypass_hotkey, HotkeyChoice::None);
         assert_eq!(HotkeyChoice::Custom { mods: HK_MOD_ALT, vk: 0x70 }.label(), "Alt + F1");
+    }
+
+    #[test]
+    fn new_dsp_and_customization_settings_round_trip_and_sanitize() {
+        let mut cfg = AppConfig {
+            aero_tint: AeroTint::Custom,
+            custom_tint_rgb: [42, 180, 210],
+            glass_sheen: 0.40,
+            analyzer_palette: AnalyzerPalette::SunsetNeon,
+            meter_style: MeterStyle::SegmentedLed,
+            meter_decay: MeterDecay::Slow,
+            ui_density: UiDensity::Compact,
+            show_signal_flow: false,
+            mini_always_on_top: false,
+            ..Default::default()
+        };
+        cfg.chain.noise.engine = DenoiserEngine::DeepFilterNet3;
+        cfg.chain.noise.declick_enabled = true;
+        cfg.chain.noise.declick_amount = 0.65;
+        cfg.chain.highpass.deplosive_enabled = true;
+        cfg.chain.highpass.deplosive_amount = 0.70;
+        cfg.chain.deesser.debreath_enabled = true;
+        cfg.chain.deesser.debreath_amount = 0.60;
+
+        assert_eq!(cfg.effective_tint_rgb(), [42, 180, 210]);
+        let json = serde_json::to_string(&cfg).unwrap();
+        let parsed: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(cfg, parsed);
+
+        let mut bad = AppConfig {
+            glass_sheen: f32::NAN,
+            ..Default::default()
+        };
+        bad.chain.noise.declick_amount = 4.2;
+        bad.chain.highpass.deplosive_amount = -1.0;
+        bad.chain.deesser.debreath_amount = f32::INFINITY;
+        bad.sanitize();
+        assert_eq!(bad.glass_sheen, 0.75);
+        assert_eq!(bad.chain.noise.declick_amount, 1.0);
+        assert_eq!(bad.chain.highpass.deplosive_amount, 0.0);
+        assert_eq!(bad.chain.deesser.debreath_amount, 0.55);
     }
 }

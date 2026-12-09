@@ -7,6 +7,7 @@ use nnnoiseless::DenoiseState;
 
 pub const SAMPLE_RATE: f32 = 48_000.0;
 pub const BLOCK: usize = DenoiseState::FRAME_SIZE; // 480
+pub const DFN3_DELAY: usize = dfn3_rs::ALGORITHM_DELAY; // 1440 (30 ms @ 48 kHz)
 pub const FFT_SIZE: usize = 2048;
 
 #[inline]
@@ -170,32 +171,48 @@ pub fn configure_eq_band(bq: &mut Biquad, band: &EqBand) {
 }
 
 // ---------------------------------------------------------------------------
-// Noise suppression (RNNoise via nnnoiseless)
+// Noise suppression: Dual AI Engine (RNNoise Fast 10 ms + DeepFilterNet3 30 ms)
 // ---------------------------------------------------------------------------
 pub struct NoiseSuppressor {
     state: Box<DenoiseState<'static>>,
+    dfn: Box<dfn3_rs::Denoiser>,
+    active_engine: DenoiserEngine,
+    last_dfn_atten_db: f32,
     scratch_in: [f32; BLOCK],
     scratch_out: [f32; BLOCK],
-    /// Dry signal delayed by one frame so it lines up with the denoised output.
+    /// Dry signal delayed by one frame so it lines up with RNNoise output.
     dry_delay: [f32; BLOCK],
-    /// Smooth internal pre-RNNoise gain normalizer (1.0..=4.0, unity net gain) so quiet
-    /// 10-inch distant speech enters RNNoise in its neural sweet spot without warbling.
+    /// Smooth internal pre-denoiser gain normalizer (1.0..=4.0, unity net gain) so quiet
+    /// 10-inch distant speech enters RNNoise / DeepFilterNet3 in their neural sweet spot.
     norm_gain: f32,
     prev_norm_gain: f32,
+    /// 1-frame delayed gain history aligned to RNNoise's 10 ms (480-sample) delay.
+    rn_prev_out_gain: f32,
+    rn_delayed_gain: f32,
+    /// 3-frame history of `norm_gain` aligned to DeepFilterNet3's 30 ms (1440-sample) delay.
+    dfn_norm_hist: [f32; 3],
+    dfn_prev_out_gain: f32,
     gate_gain: f32,
     vad_hold_blocks: usize,
     pub vad: f32,
 }
 
 impl NoiseSuppressor {
-    pub fn new() -> Self {
+    pub fn new(initial_engine: DenoiserEngine) -> Self {
         Self {
             state: DenoiseState::new(),
+            dfn: Box::new(dfn3_rs::Denoiser::new()),
+            active_engine: initial_engine,
+            last_dfn_atten_db: -1.0,
             scratch_in: [0.0; BLOCK],
             scratch_out: [0.0; BLOCK],
             dry_delay: [0.0; BLOCK],
             norm_gain: 1.0,
             prev_norm_gain: 1.0,
+            rn_prev_out_gain: 1.0,
+            rn_delayed_gain: 1.0,
+            dfn_norm_hist: [1.0; 3],
+            dfn_prev_out_gain: 1.0,
             gate_gain: 1.0,
             vad_hold_blocks: 0,
             vad: 0.0,
@@ -204,20 +221,34 @@ impl NoiseSuppressor {
 
     pub fn reset_buffers(&mut self) {
         self.dry_delay.fill(0.0);
+        self.dfn.reset();
+        self.last_dfn_atten_db = -1.0;
         self.norm_gain = 1.0;
         self.prev_norm_gain = 1.0;
+        self.rn_prev_out_gain = 1.0;
+        self.rn_delayed_gain = 1.0;
+        self.dfn_norm_hist = [1.0; 3];
+        self.dfn_prev_out_gain = 1.0;
         self.gate_gain = 1.0;
         self.vad_hold_blocks = 0;
     }
 
     pub fn process(&mut self, block: &mut [f32; BLOCK], s: &NoiseSettings) {
-        // Pre-RNNoise adaptive gain normalization (unity net gain):
-        // Quiet distant voices (-44 to -28 dBFS) get lifted up to +12 dB into RNNoise's
-        // training sweet spot and scaled right back down after denoising. Close/loud voices
-        // (peak >= 0.24) stay at 1.0x unchanged, and sudden peaks never clip RNNoise.
+        let switched = s.engine != self.active_engine;
+        let pre_switch = if switched {
+            self.active_engine = s.engine;
+            self.reset_buffers();
+            Some(*block)
+        } else {
+            None
+        };
+
+        // Pre-denoiser adaptive gain normalization (exact sample-matched unity net gain):
+        // Quiet distant voices (-44 to -28 dBFS) get lifted up to +12 dB into the neural
+        // sweet spot and scaled right back down at the exact neural latency offset.
+        // Close/loud voices (peak >= 0.24) stay at 1.0x unchanged, and sudden peaks never clip.
         let block_peak = block.iter().fold(0.0f32, |a, &x| a.max(x.abs()));
         if block_peak < 1e-4 {
-            // Pure digital silence: relax back to 1.0x without amplifying quantization floor
             self.norm_gain = 1.0 + (self.norm_gain - 1.0) * 0.96;
         } else {
             let safe_cap = (0.85 / block_peak).clamp(1.0, 4.0);
@@ -232,17 +263,59 @@ impl NoiseSuppressor {
         let g_curr = self.norm_gain;
         self.prev_norm_gain = g_curr;
 
-        // nnnoiseless expects 16-bit sample scale.
-        let scale_in = g_curr * 32768.0;
-        for (d, x) in self.scratch_in.iter_mut().zip(block.iter()) {
-            *d = *x * scale_in;
-        }
-        self.vad = self.state.process_frame(&mut self.scratch_out, &self.scratch_in);
-        // Max attenuation cap in dB: mixing `floor * dry + (1 - floor) * wet` guarantees
-        // at most `max_reduction_db` attenuation on noise while keeping speech at 0 dB loss.
+        // Max attenuation cap in dB combined with wet/dry blend
         let floor = if s.max_reduction_db >= 59.5 { 0.0 } else { db_to_lin(-s.max_reduction_db.clamp(0.0, 60.0)) };
         let wet_amt = s.strength.clamp(0.0, 1.0) * (1.0 - floor);
         let dry_amt = 1.0 - wet_amt;
+        let inv_blk = 1.0 / BLOCK as f32;
+
+        let (g_out_start, g_out_end) = match s.engine {
+            DenoiserEngine::RnNoise => {
+                // nnnoiseless expects 16-bit sample scale; ramp input gain smoothly g_prev -> g_curr
+                // so the 1-frame-delayed output ramp matches sample-for-sample with zero gain step.
+                for (i, (d, x)) in self.scratch_in.iter_mut().zip(block.iter()).enumerate() {
+                    let g_in = g_prev + (g_curr - g_prev) * (i as f32 * inv_blk);
+                    *d = *x * g_in * 32768.0;
+                }
+                self.vad = self.state.process_frame(&mut self.scratch_out, &self.scratch_in);
+                let g_start = self.rn_prev_out_gain;
+                let g_end = self.rn_delayed_gain;
+                self.rn_prev_out_gain = g_end;
+                self.rn_delayed_gain = g_curr;
+                (g_start, g_end)
+            }
+            DenoiserEngine::DeepFilterNet3 => {
+                // dfn3_rs expects normalized [-1, 1] 48 kHz mono PCM (exact 480-sample hop, 30 ms delay).
+                for (i, (d, x)) in self.scratch_in.iter_mut().zip(block.iter()).enumerate() {
+                    let g_in = g_prev + (g_curr - g_prev) * (i as f32 * inv_blk);
+                    *d = (*x * g_in).clamp(-1.0, 1.0);
+                }
+                let eff_atten_db = if wet_amt >= 0.999 {
+                    100.0
+                } else if wet_amt <= 0.001 {
+                    0.0
+                } else {
+                    (-20.0 * (1.0 - wet_amt).log10()).clamp(0.0, 100.0)
+                };
+                if self.last_dfn_atten_db < 0.0 {
+                    self.dfn.set_attenuation_limit(eff_atten_db);
+                    self.last_dfn_atten_db = eff_atten_db;
+                } else if (eff_atten_db - self.last_dfn_atten_db).abs() > 0.05 {
+                    self.dfn
+                        .set_attenuation_limit_smooth(eff_atten_db, std::time::Duration::from_millis(20));
+                    self.last_dfn_atten_db = eff_atten_db;
+                }
+                let lsnr = self.dfn.process(&self.scratch_in, &mut self.scratch_out);
+                // Map DeepFilterNet3's local SNR (-15..+25 dB) smoothly into 0..1 speech probability
+                self.vad = ((lsnr + 6.0) / 16.0).clamp(0.0, 1.0);
+                let g_start = self.dfn_prev_out_gain;
+                let g_end = self.dfn_norm_hist[0];
+                self.dfn_norm_hist.copy_within(1.., 0);
+                self.dfn_norm_hist[2] = g_curr;
+                self.dfn_prev_out_gain = g_end;
+                (g_start, g_end)
+            }
+        };
 
         // Optional voice-activity gate with 250 ms hold so brief VAD dips on softer/distant
         // syllables never chop words.
@@ -264,17 +337,103 @@ impl NoiseSuppressor {
         let end = if target > start { target } else { start + (target - start) * 0.18 };
         self.gate_gain = end;
 
-        let inv_blk = 1.0 / BLOCK as f32;
-        for i in 0..BLOCK {
-            let t = i as f32 * inv_blk;
-            // Match RNNoise's 50%-overlap synthesis window when scaling back down to unity gain
-            let g_unscale = g_prev + (g_curr - g_prev) * t;
-            let wet = self.scratch_out[i] / (32768.0 * g_unscale);
-            let dry = self.dry_delay[i];
-            self.dry_delay[i] = block[i];
-            let g = start + (end - start) * t;
-            block[i] = (wet * wet_amt + dry * dry_amt) * g;
+        match s.engine {
+            DenoiserEngine::RnNoise => {
+                for i in 0..BLOCK {
+                    let t = i as f32 * inv_blk;
+                    let g_unscale = g_out_start + (g_out_end - g_out_start) * t;
+                    let wet = self.scratch_out[i] / (32768.0 * g_unscale);
+                    let dry = self.dry_delay[i];
+                    self.dry_delay[i] = block[i];
+                    let g = start + (end - start) * t;
+                    block[i] = (wet * wet_amt + dry * dry_amt) * g;
+                }
+            }
+            DenoiserEngine::DeepFilterNet3 => {
+                for i in 0..BLOCK {
+                    let t = i as f32 * inv_blk;
+                    let g_unscale = g_out_start + (g_out_end - g_out_start) * t;
+                    let g = start + (end - start) * t;
+                    block[i] = (self.scratch_out[i] / g_unscale) * g;
+                }
+            }
         }
+        if let Some(prev_blk) = pre_switch {
+            let now_blk = *block;
+            crossfade(block, &prev_blk, &now_blk);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// De-Click: Short-window mouth-noise & sharp mechanical key-click softener (0 ms latency)
+// ---------------------------------------------------------------------------
+pub struct DeClicker {
+    hp: Biquad,
+    fast_env: f32,
+    slow_env: f32,
+    gain_db: f32,
+    pub reduction_db: f32,
+}
+impl Default for DeClicker {
+    fn default() -> Self {
+        let mut hp = Biquad::default();
+        hp.highpass(2400.0, std::f32::consts::FRAC_1_SQRT_2);
+        Self { hp, fast_env: 0.0, slow_env: 0.0, gain_db: 0.0, reduction_db: 0.0 }
+    }
+}
+impl DeClicker {
+    pub fn reset_state(&mut self) {
+        self.hp.reset_state();
+        self.fast_env = 0.0;
+        self.slow_env = 0.0;
+        self.gain_db = 0.0;
+        self.reduction_db = 0.0;
+    }
+    pub fn process(&mut self, block: &mut [f32; BLOCK], s: &NoiseSettings) {
+        if !s.declick_enabled || s.declick_amount <= 0.005 {
+            if self.fast_env > 0.0 || self.slow_env > 0.0 || self.gain_db != 0.0 {
+                self.reset_state();
+            }
+            return;
+        }
+        let amt = s.declick_amount.clamp(0.0, 1.0);
+        let fast_att = coef(0.02);
+        let fast_rel = coef(2.5);
+        let slow_att = coef(18.0);
+        let slow_rel = coef(50.0);
+        let g_att = coef(0.03);
+        let g_rel = coef(7.0);
+        let floor_lin = db_to_lin(-58.0);
+        let min_trigger_lin = db_to_lin(-48.0);
+        // Crest-ratio threshold: spoken consonants rise with slow_env; <4 ms lip smacks & key ticks spike sharply
+        let ratio_thresh = 5.5 - amt * 2.5;
+        let max_red = -(6.0 + amt * 14.0);
+        let slope = 0.9 + amt * 0.7;
+        let mut max_cut = 0.0f32;
+
+        for x in block.iter_mut() {
+            let hi = self.hp.process(*x);
+            let a = hi.abs();
+            self.fast_env = a + (self.fast_env - a) * if a > self.fast_env { fast_att } else { fast_rel };
+            self.slow_env = a + (self.slow_env - a) * if a > self.slow_env { slow_att } else { slow_rel };
+
+            let base = self.slow_env.max(floor_lin);
+            let ratio = self.fast_env / base;
+            let target = if self.fast_env > min_trigger_lin && ratio > ratio_thresh {
+                let over_db = lin_to_db(ratio / ratio_thresh);
+                (-over_db * slope).max(max_red)
+            } else {
+                0.0
+            };
+            self.gain_db = target + (self.gain_db - target) * if target < self.gain_db { g_att } else { g_rel };
+            if self.gain_db < -0.01 {
+                let g = db_to_lin(self.gain_db);
+                *x -= hi * (1.0 - g);
+                max_cut = max_cut.min(self.gain_db);
+            }
+        }
+        self.reduction_db = max_cut;
     }
 }
 
@@ -535,15 +694,43 @@ impl SpectralProcessor {
 }
 
 // ---------------------------------------------------------------------------
-// High-pass (12 or 24 dB/oct) + optional 50/60 Hz Power-Hum Notch Filter
+// High-pass (12 or 24 dB/oct) + 50/60 Hz Power-Hum Notch + Dynamic De-Plosive
 // ---------------------------------------------------------------------------
-#[derive(Default)]
 pub struct HighPass {
     stages: [Biquad; 2],
     hum: [Biquad; 3],
+    steep: bool,
+    hum_count: usize,
+    plosive_lp: Biquad,
+    plosive_mid: Biquad,
+    low_env: f32,
+    mid_env: f32,
+    plosive_gain_db: f32,
+    pub deplosive_db: f32,
+}
+impl Default for HighPass {
+    fn default() -> Self {
+        let mut plosive_lp = Biquad::default();
+        plosive_lp.lowpass(150.0, std::f32::consts::FRAC_1_SQRT_2);
+        let mut plosive_mid = Biquad::default();
+        plosive_mid.bandpass(900.0, 0.7);
+        Self {
+            stages: [Biquad::default(); 2],
+            hum: [Biquad::default(); 3],
+            steep: false,
+            hum_count: 0,
+            plosive_lp,
+            plosive_mid,
+            low_env: 0.0,
+            mid_env: 0.0,
+            plosive_gain_db: 0.0,
+            deplosive_db: 0.0,
+        }
+    }
 }
 impl HighPass {
     pub fn configure(&mut self, s: &HighPassSettings) {
+        self.steep = s.steep;
         if s.steep {
             // 4th-order Butterworth = two biquads with these Qs
             self.stages[0].highpass(s.freq, 0.541_196_1);
@@ -554,6 +741,7 @@ impl HighPass {
         }
         if let Some(base) = s.hum_filter.base_hz() {
             let n = s.hum_harmonics.clamp(1, 3) as usize;
+            self.hum_count = n;
             for (k, bq) in self.hum.iter_mut().enumerate() {
                 if k < n {
                     bq.notch(base * (k + 1) as f32, 14.0);
@@ -562,6 +750,7 @@ impl HighPass {
                 }
             }
         } else {
+            self.hum_count = 0;
             self.hum = [Biquad::default(); 3];
         }
     }
@@ -571,15 +760,72 @@ impl HighPass {
         for bq in &mut self.hum {
             bq.reset_state();
         }
+        self.plosive_lp.reset_state();
+        self.plosive_mid.reset_state();
+        self.low_env = 0.0;
+        self.mid_env = 0.0;
+        self.plosive_gain_db = 0.0;
+        self.deplosive_db = 0.0;
     }
-    pub fn process(&mut self, block: &mut [f32; BLOCK]) {
+    pub fn process(&mut self, block: &mut [f32; BLOCK], s: &HighPassSettings) {
+        let do_deplosive = s.deplosive_enabled && s.deplosive_amount > 0.005;
+        let amt = s.deplosive_amount.clamp(0.0, 1.0);
+        let low_att = coef(1.0);
+        let low_rel = coef(35.0);
+        let mid_att = coef(2.0);
+        let mid_rel = coef(40.0);
+        let g_att = coef(1.2);
+        let g_rel = coef(50.0);
+        let low_thresh = db_to_lin(-34.0);
+        let ratio_offset_db = 4.0 - amt * 3.0; // +4 dB gentle .. +1 dB sensitive
+        let ratio_thresh_lin = db_to_lin(ratio_offset_db);
+        let max_cut = -(6.0 + amt * 14.0);
+        let mut worst = 0.0f32;
+
         for x in block.iter_mut() {
             let mut y = self.stages[0].process(*x);
-            y = self.stages[1].process(y);
-            y = self.hum[0].process(y);
-            y = self.hum[1].process(y);
-            *x = self.hum[2].process(y);
+            if self.steep {
+                y = self.stages[1].process(y);
+            }
+            for i in 0..self.hum_count {
+                y = self.hum[i].process(y);
+            }
+
+            if do_deplosive {
+                let low = self.plosive_lp.process(y);
+                let la = low.abs();
+                self.low_env = la + (self.low_env - la) * if la > self.low_env { low_att } else { low_rel };
+                let ma = self.plosive_mid.process(y).abs();
+                self.mid_env = ma + (self.mid_env - ma) * if ma > self.mid_env { mid_att } else { mid_rel };
+
+                let target = if self.low_env > low_thresh && self.low_env > self.mid_env * ratio_thresh_lin {
+                    let excess_db = (lin_to_db(self.low_env) - lin_to_db(self.mid_env)) - ratio_offset_db;
+                    if excess_db > 0.0 {
+                        (-excess_db * (0.85 + amt * 0.65)).max(max_cut)
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                };
+                self.plosive_gain_db = target
+                    + (self.plosive_gain_db - target) * if target < self.plosive_gain_db { g_att } else { g_rel };
+                if self.plosive_gain_db < -0.01 {
+                    let g = db_to_lin(self.plosive_gain_db);
+                    y -= low * (1.0 - g);
+                    worst = worst.min(self.plosive_gain_db);
+                }
+            }
+            *x = y;
         }
+        if !do_deplosive && (self.low_env > 0.0 || self.mid_env > 0.0 || self.plosive_gain_db != 0.0) {
+            self.plosive_lp.reset_state();
+            self.plosive_mid.reset_state();
+            self.low_env = 0.0;
+            self.mid_env = 0.0;
+            self.plosive_gain_db = 0.0;
+        }
+        self.deplosive_db = worst;
     }
     pub fn response_db(&self, f: f32) -> f32 {
         self.stages[0].response_db(f)
@@ -726,17 +972,47 @@ impl Expander {
 }
 
 // ---------------------------------------------------------------------------
-// De-esser (split-band + optional voice-aware relative sibilance detection)
+// De-esser (split-band + voice-aware detection) + Smart De-Breath Attenuator
 // ---------------------------------------------------------------------------
-#[derive(Default)]
 pub struct DeEsser {
     detector: Biquad,
     voice_ref: Biquad,
     split: Biquad,
+    breath_bp: Biquad,
+    voiced_lp: Biquad,
     env: f32,
     body_env: f32,
     gain_db: f32,
+    breath_env: f32,
+    voiced_env: f32,
+    breath_confirm: usize,
+    breath_gain_db: f32,
     pub reduction_db: f32,
+    pub debreath_db: f32,
+}
+impl Default for DeEsser {
+    fn default() -> Self {
+        let mut breath_bp = Biquad::default();
+        breath_bp.bandpass(2400.0, 0.65);
+        let mut voiced_lp = Biquad::default();
+        voiced_lp.lowpass(650.0, std::f32::consts::FRAC_1_SQRT_2);
+        Self {
+            detector: Biquad::default(),
+            voice_ref: Biquad::default(),
+            split: Biquad::default(),
+            breath_bp,
+            voiced_lp,
+            env: 0.0,
+            body_env: 0.0,
+            gain_db: 0.0,
+            breath_env: 0.0,
+            voiced_env: 0.0,
+            breath_confirm: 0,
+            breath_gain_db: 0.0,
+            reduction_db: 0.0,
+            debreath_db: 0.0,
+        }
+    }
 }
 impl DeEsser {
     pub fn configure(&mut self, s: &DeEsserSettings) {
@@ -752,10 +1028,17 @@ impl DeEsser {
         self.detector.reset_state();
         self.voice_ref.reset_state();
         self.split.reset_state();
+        self.breath_bp.reset_state();
+        self.voiced_lp.reset_state();
         self.env = 0.0;
         self.body_env = 0.0;
         self.gain_db = 0.0;
+        self.breath_env = 0.0;
+        self.voiced_env = 0.0;
+        self.breath_confirm = 0;
+        self.breath_gain_db = 0.0;
         self.reduction_db = 0.0;
+        self.debreath_db = 0.0;
     }
     pub fn process(&mut self, block: &mut [f32; BLOCK], s: &DeEsserSettings) {
         let det_att = coef(0.5);
@@ -766,7 +1049,24 @@ impl DeEsser {
         let rel = coef(35.0);
         let det_thresh_lin = db_to_lin(s.threshold_db);
         let max_red_cap = -s.max_reduction_db.abs();
+
+        // Smart De-Breath parameters (requires >= 45 ms of unvoiced airflow so word-initial
+        // consonants like 'f', 'th', 'h', 'sh' are never clipped, while 150-600 ms inhales soften cleanly).
+        let do_breath = !s.audition && s.debreath_enabled && s.debreath_amount > 0.005;
+        let b_amt = s.debreath_amount.clamp(0.0, 1.0);
+        let b_env_att = coef(4.0);
+        let b_env_rel = coef(45.0);
+        let v_env_att = coef(3.0);
+        let v_env_rel = coef(65.0);
+        let b_g_att = coef(18.0);
+        let b_g_rel = coef(24.0);
+        let b_min_lin = db_to_lin(-54.0);
+        let b_max_lin = db_to_lin(-14.0);
+        const BREATH_CONFIRM_SAMPLES: usize = 2160; // 45 ms @ 48 kHz
+        let b_max_cut = -(4.0 + b_amt * 10.0); // -4 to -14 dB natural reduction
+
         let mut max_red = 0f32;
+        let mut max_breath_red = 0f32;
         for x in block.iter_mut() {
             let side_sig = self.detector.process(*x);
             let side = side_sig.abs();
@@ -810,8 +1110,45 @@ impl DeEsser {
                 *x -= high * (1.0 - g);
             }
             max_red = max_red.min(self.gain_db);
+
+            if do_breath {
+                let b_sig = self.breath_bp.process(*x).abs();
+                let v_sig = self.voiced_lp.process(*x).abs();
+                self.breath_env = b_sig + (self.breath_env - b_sig) * if b_sig > self.breath_env { b_env_att } else { b_env_rel };
+                self.voiced_env = v_sig + (self.voiced_env - v_sig) * if v_sig > self.voiced_env { v_env_att } else { v_env_rel };
+
+                let in_level = self.breath_env > b_min_lin && self.breath_env < b_max_lin;
+                let unvoiced = self.breath_env > self.voiced_env * 1.18;
+                let broadband = self.breath_env >= self.env * 0.75;
+                if in_level && unvoiced && broadband {
+                    self.breath_confirm = self.breath_confirm.saturating_add(1).min(BREATH_CONFIRM_SAMPLES + 480);
+                } else {
+                    // Leaky decay tolerates micro-fluctuations inside a breath while clearing in ~11 ms on speech
+                    self.breath_confirm = self.breath_confirm.saturating_sub(4);
+                }
+                let b_target = if self.breath_confirm >= BREATH_CONFIRM_SAMPLES {
+                    b_max_cut
+                } else {
+                    0.0
+                };
+                self.breath_gain_db = b_target
+                    + (self.breath_gain_db - b_target) * if b_target < self.breath_gain_db { b_g_att } else { b_g_rel };
+                if self.breath_gain_db < -0.01 {
+                    *x *= db_to_lin(self.breath_gain_db);
+                    max_breath_red = max_breath_red.min(self.breath_gain_db);
+                }
+            }
+        }
+        if !do_breath && (self.breath_env > 0.0 || self.voiced_env > 0.0 || self.breath_gain_db != 0.0 || self.breath_confirm > 0) {
+            self.breath_bp.reset_state();
+            self.voiced_lp.reset_state();
+            self.breath_env = 0.0;
+            self.voiced_env = 0.0;
+            self.breath_gain_db = 0.0;
+            self.breath_confirm = 0;
         }
         self.reduction_db = max_red;
+        self.debreath_db = max_breath_red;
     }
 }
 
@@ -919,6 +1256,9 @@ impl Equalizer {
                 self.dc_y1 = if y.is_finite() { y } else { 0.0 };
                 *x = self.dc_y1;
             }
+        } else {
+            self.dc_x1 = 0.0;
+            self.dc_y1 = 0.0;
         }
         // Band solo: hear only the selected band region (click-free 10 ms crossfade in/out)
         if let Some(mut soloed) = pre {
@@ -1263,6 +1603,7 @@ impl Limiter {
 pub struct Chain {
     pub settings: ChainSettings,
     ns: NoiseSuppressor,
+    declick: DeClicker,
     spectral: SpectralProcessor,
     hp: HighPass,
     exp: Expander,
@@ -1280,9 +1621,12 @@ pub struct Chain {
 #[derive(Default, Clone, Copy)]
 pub struct ChainMeters {
     pub vad: f32,
+    pub declick_db: f32,
+    pub deplosive_db: f32,
     pub expander_db: f32,
     pub expander_in_db: f32,
     pub deesser_db: f32,
+    pub debreath_db: f32,
     pub compressor_db: f32,
     pub compressor_in_db: f32,
     pub leveler_db: f32,
@@ -1309,7 +1653,8 @@ impl Chain {
         }
         let mut c = Self {
             settings,
-            ns: NoiseSuppressor::new(),
+            ns: NoiseSuppressor::new(settings.noise.engine),
+            declick: DeClicker::default(),
             spectral: SpectralProcessor::default(),
             hp: HighPass::default(),
             exp: Expander::default(),
@@ -1346,13 +1691,18 @@ impl Chain {
     fn run_module(&mut self, kind: ModuleKind, block: &mut [f32; BLOCK], s: &ChainSettings, m: &mut ChainMeters) {
         match kind {
             ModuleKind::NoiseSuppression => {
-                // Run static Spectral Noise-Print & De-Reverb before RNNoise so neural suppression
-                // receives a cleaner signal with fewer warbly artifacts.
+                // Soften ultra-short mouth/key clicks first, then run static Spectral Noise-Print
+                // & De-Reverb before RNNoise / DeepFilterNet3 so neural suppression gets a cleaner input.
+                self.declick.process(block, &s.noise);
+                m.declick_db = self.declick.reduction_db;
                 self.spectral.process(block, &s.noise, s.input_gain_db);
                 self.ns.process(block, &s.noise);
                 m.vad = self.ns.vad;
             }
-            ModuleKind::HighPass => self.hp.process(block),
+            ModuleKind::HighPass => {
+                self.hp.process(block, &s.highpass);
+                m.deplosive_db = self.hp.deplosive_db;
+            }
             ModuleKind::Expander => {
                 self.exp.process(block, &s.expander);
                 m.expander_db = self.exp.reduction_db;
@@ -1361,6 +1711,7 @@ impl Chain {
             ModuleKind::DeEsser => {
                 self.de.process(block, &s.deesser);
                 m.deesser_db = self.de.reduction_db;
+                m.debreath_db = self.de.debreath_db;
             }
             ModuleKind::Eq => self.eq.process(block, &s.eq),
             ModuleKind::Compressor => {
@@ -1396,6 +1747,7 @@ impl Chain {
         if !s.bypass && self.was_bypass {
             // Returning from bypass: flush stale delay lines / filter state so no old ghost audio leaks out.
             self.ns.reset_buffers();
+            self.declick.reset_state();
             self.spectral.reset_state();
             self.hp.reset_state();
             self.exp.reset_state();
@@ -1418,6 +1770,7 @@ impl Chain {
                     match kind {
                         ModuleKind::NoiseSuppression => {
                             self.ns.reset_buffers();
+                            self.declick.reset_state();
                             self.spectral.reset_state();
                         }
                         ModuleKind::HighPass => self.hp.reset_state(),
@@ -1660,6 +2013,560 @@ impl Resampler {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Smart Auto-Calibrate 2.0: Offline 48 kHz Spectral & Time-Domain Analyzer
+// ---------------------------------------------------------------------------
+/// Initial settling window skipped during quiet capture so the mouse click from
+/// pressing "Calibrate" never inflates the measured room noise floor or noise-print.
+pub const CALIB_SETTLE_SAMPLES: usize = (SAMPLE_RATE as usize * 3) / 10; // 300 ms = 14,400 samples
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MicDistance {
+    Close,
+    Desk,
+    Far,
+}
+
+impl MicDistance {
+    pub fn label(self) -> &'static str {
+        match self {
+            MicDistance::Close => "Close (2–4 in)",
+            MicDistance::Desk => "Desk (4–8 in)",
+            MicDistance::Far => "Far (8–12+ in)",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CalibSelection {
+    pub gain_dynamics: bool,
+    pub noise_cleanup: bool,
+    pub hpf_hum_plosive: bool,
+    pub deesser_clarity: bool,
+}
+
+impl Default for CalibSelection {
+    fn default() -> Self {
+        Self {
+            gain_dynamics: true,
+            noise_cleanup: true,
+            hpf_hum_plosive: true,
+            deesser_clarity: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct CalibAnalysis {
+    pub noise_db: f32,
+    pub voice_db: f32,
+    pub peak_db: f32,
+    pub snr_db: f32,
+    pub distance: MicDistance,
+    pub hardware_clipped: bool,
+    pub detected_hum: HumFilter,
+    pub detected_hum_harmonics: u8,
+    pub voice_f0_hz: Option<f32>,
+    pub plosives_detected: bool,
+    pub sibilance_hz: Option<f32>,
+    pub mud_ratio_db: f32,
+    pub noise_profile: Option<Vec<f32>>,
+    pub recommend_noise_print: bool,
+    pub proposed: ChainSettings,
+}
+
+impl CalibAnalysis {
+    /// Apply only the user-selected categories from `self.proposed` onto `target`.
+    pub fn apply_selected(&self, target: &mut ChainSettings, sel: CalibSelection) {
+        if sel.gain_dynamics {
+            target.input_gain_db = self.proposed.input_gain_db;
+            target.expander = self.proposed.expander;
+            target.compressor = self.proposed.compressor;
+        }
+        if sel.noise_cleanup {
+            target.noise = self.proposed.noise;
+        }
+        if sel.hpf_hum_plosive {
+            target.highpass = self.proposed.highpass;
+        }
+        if sel.deesser_clarity {
+            target.deesser.enabled = self.proposed.deesser.enabled;
+            target.deesser.freq = self.proposed.deesser.freq;
+            target.deesser.threshold_db = self.proposed.deesser.threshold_db;
+            target.deesser.smart_detect = self.proposed.deesser.smart_detect;
+            target.deesser.debreath_enabled = self.proposed.deesser.debreath_enabled;
+            target.deesser.debreath_amount = self.proposed.deesser.debreath_amount;
+            target.eq.enabled = self.proposed.eq.enabled;
+            target.eq.clarity_enabled = self.proposed.eq.clarity_enabled;
+            target.eq.clarity = self.proposed.eq.clarity;
+        }
+        target.sanitize();
+    }
+}
+
+fn percentile_sorted(sorted: &[f32], num: usize, den: usize) -> f32 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = (sorted.len() * num / den).min(sorted.len() - 1);
+    sorted[idx]
+}
+
+fn median_of(vals: &mut [f32]) -> f32 {
+    if vals.is_empty() {
+        return 0.0;
+    }
+    vals.sort_by(|a, b| a.total_cmp(b));
+    vals[vals.len() / 2]
+}
+
+/// Measure how prominently a narrowband tonal peak at `target_hz` stands out above its
+/// neighboring spectrum bins (returns `(prominence_db, peak_db)`).
+fn tonal_prominence_db(avg_mag: &[f32], bin_hz: f32, target_hz: f32) -> (f32, f32) {
+    let center = (target_hz / bin_hz).round() as usize;
+    if center < 5 || center + 5 >= avg_mag.len() {
+        return (0.0, -90.0);
+    }
+    let peak = avg_mag[center - 1].max(avg_mag[center]).max(avg_mag[center + 1]);
+    let mut flank = [
+        avg_mag[center - 5],
+        avg_mag[center - 4],
+        avg_mag[center - 3],
+        avg_mag[center + 3],
+        avg_mag[center + 4],
+        avg_mag[center + 5],
+    ];
+    let med = median_of(&mut flank).max(1e-7);
+    let peak_db = lin_to_db(peak);
+    let prom_db = lin_to_db(peak / med);
+    (prom_db, peak_db)
+}
+
+/// Run a full spectral and time-domain calibration analysis on raw 48 kHz mono pre-gain captures
+/// from the Quiet Room phase and the Active Speech phase.
+pub fn analyze_calibration(
+    raw_quiet: &[f32],
+    raw_voice: &[f32],
+    clipped_samples: usize,
+    base: &ChainSettings,
+) -> Result<CalibAnalysis, String> {
+    // Skip the first 300 ms of quiet audio so mouse clicks / hand release don't skew measurements.
+    let quiet = if raw_quiet.len() > CALIB_SETTLE_SAMPLES + 2048 {
+        &raw_quiet[CALIB_SETTLE_SAMPLES..]
+    } else {
+        raw_quiet
+    };
+
+    // 1. Quiet Room Floor (70th percentile of DC-removed 2048-sample frames — immune to brief bumps & USB ADC DC bias)
+    let mut quiet_rms_dbs: Vec<f32> = Vec::new();
+    let mut pos = 0;
+    while pos + FFT_SIZE <= quiet.len() {
+        let fr = &quiet[pos..pos + FFT_SIZE];
+        let dc = fr.iter().copied().sum::<f32>() / FFT_SIZE as f32;
+        let rms = (fr.iter().map(|&x| { let d = x - dc; d * d }).sum::<f32>() / FFT_SIZE as f32).sqrt();
+        let db = lin_to_db(rms);
+        if db > -89.5 {
+            quiet_rms_dbs.push(db);
+        }
+        pos += FFT_SIZE / 2;
+    }
+    quiet_rms_dbs.sort_by(|a, b| a.total_cmp(b));
+    let noise_db = if quiet_rms_dbs.is_empty() {
+        -68.0
+    } else {
+        percentile_sorted(&quiet_rms_dbs, 70, 100).clamp(-80.0, -25.0)
+    };
+
+    // 2. Spectral Noise-Print capture (reuses the exact 2s quiet audio!)
+    let noise_profile = if quiet.len() >= 1024 {
+        let p = learn_noise_profile(quiet);
+        p.iter().any(|&v| v > 1e-7).then_some(p)
+    } else {
+        None
+    };
+
+    // 3. High-Resolution 16,384-pt FFT (2.93 Hz/bin) on Quiet Audio for 50 Hz / 60 Hz Power Hum
+    //    plus steady tonal fan/coil whine detection.
+    const HUM_FFT: usize = 16_384;
+    let mut detected_hum = HumFilter::Off;
+    let mut detected_hum_harmonics: u8 = 3;
+    let mut tonal_whine = false;
+    if quiet.len() >= HUM_FFT {
+        let win: Vec<f32> = (0..HUM_FFT)
+            .map(|i| 0.5 * (1.0 - (std::f32::consts::TAU * i as f32 / (HUM_FFT - 1) as f32).cos()))
+            .collect();
+        let mut re = vec![0.0f32; HUM_FFT];
+        let mut im = vec![0.0f32; HUM_FFT];
+        let mut avg_mag = vec![0.0f32; HUM_FFT / 2];
+        let scale = 4.0 / HUM_FFT as f32;
+        let mut frames = 0usize;
+        let mut p = 0;
+        while p + HUM_FFT <= quiet.len() {
+            let slice = &quiet[p..p + HUM_FFT];
+            let dc = slice.iter().copied().sum::<f32>() / HUM_FFT as f32;
+            for i in 0..HUM_FFT {
+                re[i] = (slice[i] - dc) * win[i];
+                im[i] = 0.0;
+            }
+            fft_in_place(&mut re, &mut im);
+            for i in 0..(HUM_FFT / 2) {
+                avg_mag[i] += (re[i] * re[i] + im[i] * im[i]).sqrt() * scale;
+            }
+            frames += 1;
+            p += HUM_FFT / 2;
+        }
+        if frames > 0 {
+            let inv = 1.0 / frames as f32;
+            for v in &mut avg_mag {
+                *v *= inv;
+            }
+            let bin_hz = SAMPLE_RATE / HUM_FFT as f32;
+            let score_hum = |base_hz: f32| -> (f32, u8) {
+                let (p1, lvl1) = tonal_prominence_db(&avg_mag, bin_hz, base_hz);
+                if p1 < 10.0 || lvl1 < -66.0 {
+                    return (0.0, 0);
+                }
+                let (p2, lvl2) = tonal_prominence_db(&avg_mag, bin_hz, base_hz * 2.0);
+                let (p3, lvl3) = tonal_prominence_db(&avg_mag, bin_hz, base_hz * 3.0);
+                let mut harm = 1u8;
+                let mut total = p1;
+                if p2 >= 8.0 && lvl2 >= -70.0 {
+                    harm = 2;
+                    total += p2 * 0.5;
+                }
+                if p3 >= 8.0 && lvl3 >= -72.0 {
+                    harm = 3;
+                    total += p3 * 0.35;
+                }
+                (total, harm)
+            };
+            let (s50, h50) = score_hum(50.0);
+            let (s60, h60) = score_hum(60.0);
+            if s60 > s50 && s60 >= 10.0 {
+                detected_hum = HumFilter::Hz60;
+                detected_hum_harmonics = h60;
+            } else if s50 > s60 && s50 >= 10.0 {
+                detected_hum = HumFilter::Hz50;
+                detected_hum_harmonics = h50;
+            }
+
+            // Scan 200..=8000 Hz for sharp steady tonal whine (GPU coil whine, noisy fan bearing)
+            let lo_b = (200.0 / bin_hz).ceil() as usize;
+            let hi_b = ((8000.0 / bin_hz).floor() as usize).min(avg_mag.len().saturating_sub(6));
+            for b in lo_b..hi_b {
+                let hz = b as f32 * bin_hz;
+                // Ignore harmonics of detected power hum (those are handled cleanly by the notch)
+                if let Some(hb) = detected_hum.base_hz() {
+                    let rem = hz % hb;
+                    if rem < 8.0 || (hb - rem) < 8.0 {
+                        continue;
+                    }
+                }
+                if avg_mag[b] > db_to_lin(-58.0) && avg_mag[b] >= avg_mag[b - 1] && avg_mag[b] >= avg_mag[b + 1] {
+                    let (prom, _) = tonal_prominence_db(&avg_mag, bin_hz, hz);
+                    if prom >= 13.0 {
+                        tonal_whine = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let recommend_noise_print = noise_profile.is_some() && (noise_db > -55.0 || tonal_whine);
+
+    // 4. Active Speech Time-Domain + 2048-pt Spectral Voice Analysis
+    let win2k: Vec<f32> = (0..FFT_SIZE)
+        .map(|i| 0.5 * (1.0 - (std::f32::consts::TAU * i as f32 / (FFT_SIZE - 1) as f32).cos()))
+        .collect();
+    let mut re = vec![0.0f32; FFT_SIZE];
+    let mut im = vec![0.0f32; FFT_SIZE];
+    let scale2k = 4.0 / FFT_SIZE as f32;
+    let bin2k_hz = SAMPLE_RATE / FFT_SIZE as f32;
+    let speech_gate_db = (noise_db + 5.0).max(-62.0);
+
+    let mut voice_rms_dbs: Vec<f32> = Vec::new();
+    let mut voice_peak_dbs: Vec<f32> = Vec::new();
+    let mut f0_samples: Vec<f32> = Vec::new();
+    let mut sib_levels_db: Vec<f32> = Vec::new();
+    let mut mud_diffs_db: Vec<f32> = Vec::new();
+    let mut sib_weighted_hz = 0.0f64;
+    let mut sib_weight_sum = 0.0f64;
+    let mut plosive_strong = 0usize;
+    let mut plosive_moderate = 0usize;
+    let mut raw_clip_count = clipped_samples;
+    let mut raw_clip_consec_hit = clipped_samples >= 3;
+
+    if clipped_samples == 0 {
+        let mut run = 0usize;
+        for &s in raw_voice {
+            if s.abs() >= 0.995 {
+                run += 1;
+                raw_clip_count += 1;
+                if run >= 3 {
+                    raw_clip_consec_hit = true;
+                }
+            } else {
+                run = 0;
+            }
+        }
+    }
+
+    let mut pos = 0;
+    while pos + FFT_SIZE <= raw_voice.len() {
+        let fr = &raw_voice[pos..pos + FFT_SIZE];
+        let dc = fr.iter().copied().sum::<f32>() / FFT_SIZE as f32;
+        let mut sq = 0.0f32;
+        let mut pk = 0.0f32;
+        for &s in fr {
+            let d = s - dc;
+            let a = s.abs();
+            sq += d * d;
+            if a > pk {
+                pk = a;
+            }
+        }
+        let f_rms_db = lin_to_db((sq / FFT_SIZE as f32).sqrt());
+        if f_rms_db > speech_gate_db {
+            voice_rms_dbs.push(f_rms_db);
+            voice_peak_dbs.push(lin_to_db(pk));
+
+            for i in 0..FFT_SIZE {
+                re[i] = (fr[i] - dc) * win2k[i];
+                im[i] = 0.0;
+            }
+            fft_in_place(&mut re, &mut im);
+
+            let band_rms_db = |lo_hz: f32, hi_hz: f32, re: &[f32], im: &[f32]| -> f32 {
+                let b0 = ((lo_hz / bin2k_hz).floor() as usize).max(1);
+                let b1 = ((hi_hz / bin2k_hz).ceil() as usize).min(FFT_SIZE / 2 - 1);
+                let mut e = 0.0f32;
+                for k in b0..=b1 {
+                    let m = (re[k] * re[k] + im[k] * im[k]).sqrt() * scale2k;
+                    e += m * m;
+                }
+                // Parseval RMS normalization across single-sided Hann bins (~0.5 factor)
+                lin_to_db((e * 0.5).sqrt())
+            };
+
+            let sub_low_db = band_rms_db(30.0, 150.0, &re, &im);
+            let body_db = band_rms_db(150.0, 1500.0, &re, &im);
+            let mud_db = band_rms_db(220.0, 450.0, &re, &im);
+            let mid_db = band_rms_db(500.0, 1500.0, &re, &im);
+            let pres_db = band_rms_db(2000.0, 4500.0, &re, &im);
+            let sib_db = band_rms_db(4500.0, 10_500.0, &re, &im);
+
+            // Plosive air-blast burst check
+            let low_excess = sub_low_db - mid_db;
+            if sub_low_db > -28.0 && low_excess >= 7.0 {
+                plosive_strong += 1;
+            } else if sub_low_db > -30.0 && low_excess >= 5.0 {
+                plosive_moderate += 1;
+            }
+
+            // Voiced frames: track lowest vocal fundamental F0 & room mud ratio
+            if body_db > -46.0 && body_db > sib_db + 3.0 {
+                mud_diffs_db.push(mud_db - pres_db);
+
+                let b_lo = ((85.0 / bin2k_hz).round() as usize).max(2);
+                let b_f0_hi = ((260.0 / bin2k_hz).round() as usize).min(FFT_SIZE / 2 - 2);
+                let b_ref_hi = ((600.0 / bin2k_hz).round() as usize).min(FFT_SIZE / 2 - 2);
+                let mut ref_pk = 0.0f32;
+                for k in b_lo..=b_ref_hi {
+                    let m = (re[k] * re[k] + im[k] * im[k]).sqrt() * scale2k;
+                    if m > ref_pk {
+                        ref_pk = m;
+                    }
+                }
+                let min_f0_mag = ref_pk * db_to_lin(-14.0);
+                for k in b_lo..=b_f0_hi {
+                    let m = (re[k] * re[k] + im[k] * im[k]).sqrt() * scale2k;
+                    let m_l = (re[k - 1] * re[k - 1] + im[k - 1] * im[k - 1]).sqrt() * scale2k;
+                    let m_r = (re[k + 1] * re[k + 1] + im[k + 1] * im[k + 1]).sqrt() * scale2k;
+                    if m >= min_f0_mag && m >= m_l && m >= m_r {
+                        f0_samples.push(k as f32 * bin2k_hz);
+                        break;
+                    }
+                }
+            }
+
+            // Sibilant 's' / 'sh' frames: find user's peak sibilance frequency & level
+            if sib_db > -48.0 && (sib_db - body_db) > -15.0 {
+                let s0 = (4500.0 / bin2k_hz).floor() as usize;
+                let s1 = ((10_500.0 / bin2k_hz).ceil() as usize).min(FFT_SIZE / 2 - 1);
+                let mut best_k = s0;
+                let mut best_m = 0.0f32;
+                for k in s0..=s1 {
+                    let m = (re[k] * re[k] + im[k] * im[k]).sqrt() * scale2k;
+                    if m > best_m {
+                        best_m = m;
+                        best_k = k;
+                    }
+                }
+                if best_m > 1e-5 {
+                    let w = (best_m * best_m) as f64;
+                    sib_weighted_hz += (best_k as f32 * bin2k_hz) as f64 * w;
+                    sib_weight_sum += w;
+                    sib_levels_db.push(sib_db);
+                }
+            }
+        }
+        pos += FFT_SIZE / 2;
+    }
+
+    if voice_rms_dbs.len() < 4 {
+        return Err("No clear voice detected during calibration (check that your microphone is unmuted and selected).".into());
+    }
+
+    voice_rms_dbs.sort_by(|a, b| a.total_cmp(b));
+    voice_peak_dbs.sort_by(|a, b| a.total_cmp(b));
+    f0_samples.sort_by(|a, b| a.total_cmp(b));
+    sib_levels_db.sort_by(|a, b| a.total_cmp(b));
+
+    let voice_db = percentile_sorted(&voice_rms_dbs, 75, 100);
+    let peak_db = percentile_sorted(&voice_peak_dbs, 98, 100);
+    let snr_db = (voice_db - noise_db).max(0.0);
+    let hardware_clipped = raw_clip_consec_hit || raw_clip_count >= 8;
+    let distance = if voice_db > -24.0 {
+        MicDistance::Close
+    } else if voice_db >= -34.0 {
+        MicDistance::Desk
+    } else {
+        MicDistance::Far
+    };
+    let plosives_detected = plosive_strong >= 1 || plosive_moderate >= 2;
+    let voice_f0_hz = (f0_samples.len() >= 4).then(|| percentile_sorted(&f0_samples, 20, 100));
+    let sibilance_hz = (sib_weight_sum > 0.0 && sib_levels_db.len() >= 2).then(|| {
+        let raw_hz = (sib_weighted_hz / sib_weight_sum) as f32;
+        ((raw_hz / 100.0).round() * 100.0).clamp(5000.0, 9500.0)
+    });
+    let mud_ratio_db = if mud_diffs_db.is_empty() { 0.0 } else { median_of(&mut mud_diffs_db) };
+
+    // 5. Build Recommended ChainSettings cleanly from measured acoustic profile
+    let mut proposed = *base;
+    proposed.muted = false;
+    proposed.bypass = false;
+    proposed.deesser.audition = false;
+    proposed.eq.solo = None;
+
+    // Input gain: aim for -19 dBFS speech RMS, capped so true peaks never exceed -3.0 dBFS
+    let raw_gain = (-19.0 - voice_db).min(-3.0 - peak_db).clamp(-12.0, 22.0);
+    let rec_gain = (raw_gain * 2.0).round() / 2.0;
+    proposed.input_gain_db = rec_gain;
+
+    let adj_noise = (noise_db + rec_gain).clamp(-80.0, -25.0);
+    let adj_voice = (voice_db + rec_gain).clamp(-40.0, -6.0);
+
+    // AI Denoiser & Room Cleanup
+    let noisy_or_far = distance == MicDistance::Far || snr_db < 22.0 || noise_db > -52.0;
+    proposed.noise.enabled = true;
+    proposed.noise.engine = if noisy_or_far {
+        DenoiserEngine::DeepFilterNet3
+    } else {
+        DenoiserEngine::RnNoise
+    };
+    proposed.noise.strength = 1.0;
+    proposed.noise.max_reduction_db = if snr_db < 16.0 {
+        48.0
+    } else if noisy_or_far {
+        36.0
+    } else if distance == MicDistance::Close && snr_db >= 28.0 && noise_db <= -56.0 {
+        22.0
+    } else {
+        30.0
+    };
+    proposed.noise.vad_gate = false;
+    proposed.noise.noise_print_enabled = recommend_noise_print;
+    if recommend_noise_print {
+        proposed.noise.noise_print_amount = 0.72;
+    }
+    proposed.noise.declick_enabled = noisy_or_far || distance == MicDistance::Desk;
+    proposed.noise.declick_amount = if distance == MicDistance::Far { 0.50 } else { 0.45 };
+    proposed.noise.dereverb_enabled = distance == MicDistance::Far || snr_db < 20.0;
+    if proposed.noise.dereverb_enabled {
+        proposed.noise.dereverb_amount = if distance == MicDistance::Far { 0.45 } else { 0.35 };
+        proposed.noise.dereverb_decay_ms = 280.0;
+    }
+
+    // High-Pass, Hum Notch & Dynamic De-Plosive
+    proposed.highpass.enabled = true;
+    proposed.highpass.steep = true;
+    proposed.highpass.freq = match voice_f0_hz {
+        Some(f0) => ((f0 * 0.72 / 5.0).round() * 5.0).clamp(65.0, 115.0),
+        None => 85.0,
+    };
+    proposed.highpass.hum_filter = detected_hum;
+    if detected_hum != HumFilter::Off {
+        proposed.highpass.hum_harmonics = detected_hum_harmonics.clamp(1, 3);
+    }
+    proposed.highpass.deplosive_enabled = plosives_detected || distance == MicDistance::Close;
+    proposed.highpass.deplosive_amount = if plosives_detected { 0.65 } else { 0.45 };
+
+    // Downward Expander
+    let headroom = if proposed.noise.enabled { 22.0 } else { 18.0 };
+    let max_exp = if proposed.noise.enabled { -46.0 } else { -40.0 };
+    proposed.expander.enabled = true;
+    proposed.expander.threshold_db = ((adj_noise + 5.0).min(adj_voice - headroom)).clamp(-70.0, max_exp).round();
+    proposed.expander.hysteresis_db = if distance == MicDistance::Far { 5.0 } else { 4.0 };
+    proposed.expander.lookahead_ms = if distance == MicDistance::Far { 4.0 } else { 3.0 };
+    proposed.expander.hold_ms = if distance == MicDistance::Far { 140.0 } else { 90.0 };
+    proposed.expander.sc_hpf_hz = if noisy_or_far { 120.0 } else { 100.0 };
+
+    // Compressor & VAD-Gated Auto-Leveler
+    proposed.compressor.enabled = true;
+    proposed.compressor.threshold_db = (adj_voice - 4.0).clamp(-36.0, -12.0).round();
+    proposed.compressor.sc_hpf_hz = 100.0;
+    proposed.compressor.leveler_enabled = distance != MicDistance::Close;
+    if proposed.compressor.leveler_enabled {
+        proposed.compressor.leveler_target_lufs = -16.0;
+        proposed.compressor.leveler_max_boost_db = if distance == MicDistance::Far { 20.0 } else { 14.0 };
+        proposed.compressor.leveler_max_cut_db = 12.0;
+        proposed.compressor.leveler_speed = 0.45;
+    }
+
+    // De-Esser, Smart De-Breath & Vocal Clarity
+    proposed.deesser.enabled = true;
+    proposed.deesser.smart_detect = true;
+    if let Some(shz) = sibilance_hz {
+        proposed.deesser.freq = shz;
+        let sib_75 = percentile_sorted(&sib_levels_db, 75, 100) + rec_gain;
+        proposed.deesser.threshold_db = (sib_75 - 4.0).clamp(-42.0, -18.0).round();
+    } else {
+        proposed.deesser.freq = 6500.0;
+        proposed.deesser.threshold_db = -28.0;
+    }
+    proposed.deesser.debreath_enabled = distance != MicDistance::Close || plosives_detected;
+    proposed.deesser.debreath_amount = 0.50;
+
+    let needs_clarity = distance == MicDistance::Far || mud_ratio_db > 10.0;
+    if needs_clarity {
+        proposed.eq.enabled = true;
+        proposed.eq.clarity_enabled = true;
+        proposed.eq.clarity = if distance == MicDistance::Far { 0.45 } else { 0.35 };
+    } else {
+        proposed.eq.clarity_enabled = false;
+    }
+
+    proposed.sanitize();
+
+    Ok(CalibAnalysis {
+        noise_db,
+        voice_db,
+        peak_db,
+        snr_db,
+        distance,
+        hardware_clipped,
+        detected_hum,
+        detected_hum_harmonics,
+        voice_f0_hz,
+        plosives_detected,
+        sibilance_hz,
+        mud_ratio_db,
+        noise_profile,
+        recommend_noise_print,
+        proposed,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1752,7 +2659,7 @@ mod tests {
 
     #[test]
     fn noise_max_reduction_db_limits_attenuation() {
-        let mut ns = NoiseSuppressor::new();
+        let mut ns = NoiseSuppressor::new(DenoiserEngine::RnNoise);
         let s = NoiseSettings { enabled: true, strength: 1.0, max_reduction_db: 12.0, vad_gate: false, vad_threshold: 0.5, ..Default::default() };
         let mut b = [0.0f32; BLOCK];
         // Feed quiet steady signal; with 12 dB cap, output must remain at least ~-12 dB of input even if RNNoise zeroes it
@@ -1818,6 +2725,7 @@ mod tests {
             steep: false,
             hum_filter: HumFilter::Hz60,
             hum_harmonics: 3,
+            ..Default::default()
         });
         assert!(hp.response_db(60.0) < -30.0);
         assert!(hp.response_db(120.0) < -30.0);
@@ -2036,6 +2944,7 @@ mod tests {
             max_reduction_db: 12.0,
             smart_detect: true,
             audition: false,
+            ..Default::default()
         };
         de.configure(&s);
         let mut b = [0f32; BLOCK];
@@ -2059,6 +2968,7 @@ mod tests {
             max_reduction_db: 12.0,
             smart_detect: true,
             audition: false,
+            ..Default::default()
         };
         de.configure(&s);
         let mut b = [0f32; BLOCK];
@@ -2094,7 +3004,7 @@ mod tests {
 
     #[test]
     fn noise_vad_gate_holds_through_brief_dips() {
-        let mut ns = NoiseSuppressor::new();
+        let mut ns = NoiseSuppressor::new(DenoiserEngine::RnNoise);
         // Force gate open by setting threshold 0.0 for one block, then raise threshold to 0.99 on silence.
         let open_s = NoiseSettings { enabled: true, strength: 0.0, max_reduction_db: 60.0, vad_gate: true, vad_threshold: 0.0, ..Default::default() };
         let mut b = [0.05f32; BLOCK];
@@ -2177,6 +3087,7 @@ mod tests {
                 max_reduction_db: 12.0,
                 smart_detect: false,
                 audition: false,
+                ..Default::default()
             },
             eq: EqSettings { enabled: false, ..Default::default() },
             compressor: CompressorSettings { enabled: false, ..Default::default() },
@@ -2244,7 +3155,7 @@ mod tests {
 
     #[test]
     fn noise_suppressor_pre_norm_lifts_distant_input_at_unity_gain() {
-        let mut ns = NoiseSuppressor::new();
+        let mut ns = NoiseSuppressor::new(DenoiserEngine::RnNoise);
         let s = NoiseSettings { enabled: true, strength: 1.0, max_reduction_db: 60.0, vad_gate: false, ..Default::default() };
         let amp = db_to_lin(-34.0); // ~10-inch distant speech amplitude
         let mut b = [0.0f32; BLOCK];
@@ -2379,5 +3290,420 @@ mod tests {
         let peak_hz = peak_bin as f32 * SAMPLE_RATE / FFT_SIZE as f32;
         assert!((peak_hz - 1000.0).abs() < 30.0, "peak at {peak_hz} Hz");
         assert!(peak_db > -2.0, "peak_db = {peak_db}");
+    }
+
+    #[test]
+    fn dfn3_suppresses_steady_noise_and_stays_finite() {
+        let mut ns = NoiseSuppressor::new(DenoiserEngine::RnNoise);
+        let s = NoiseSettings {
+            enabled: true,
+            engine: DenoiserEngine::DeepFilterNet3,
+            strength: 1.0,
+            max_reduction_db: 35.0,
+            vad_gate: false,
+            ..Default::default()
+        };
+        let mut state: u32 = 0x1234_5678;
+        let mut next_noise = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            let u = ((state >> 8) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0;
+            u * 0.06
+        };
+        let mut in_sq = 0.0f64;
+        let mut out_sq = 0.0f64;
+        let mut b = [0.0f32; BLOCK];
+        for f in 0..55 {
+            for x in &mut b {
+                *x = next_noise();
+            }
+            if f >= 40 {
+                in_sq += b.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>();
+            }
+            ns.process(&mut b, &s);
+            assert!(b.iter().all(|v| v.is_finite()), "DFN3 emitted non-finite sample");
+            assert!((0.0..=1.0).contains(&ns.vad), "DFN3 VAD out of range: {}", ns.vad);
+            if f >= 40 {
+                out_sq += b.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>();
+            }
+        }
+        let in_rms = (in_sq / (15 * BLOCK) as f64).sqrt();
+        let out_rms = (out_sq / (15 * BLOCK) as f64).sqrt();
+        assert!(
+            out_rms < in_rms * 0.40,
+            "expected DeepFilterNet3 to strongly suppress steady white noise: out_rms={out_rms:.5} vs in_rms={in_rms:.5}"
+        );
+    }
+
+    #[test]
+    fn declicker_attenuates_short_impulse_spike_without_muffling_tone() {
+        let mut dc = DeClicker::default();
+        let s_tone = NoiseSettings { declick_enabled: true, declick_amount: 0.75, ..Default::default() };
+        let s_click = NoiseSettings { declick_enabled: true, declick_amount: 0.80, ..Default::default() };
+        let mut b = [0.0f32; BLOCK];
+        // Steady 1 kHz speech-like tone must pass virtually untouched
+        let mut out_rms = 0.0f32;
+        for f in 0..10 {
+            for (i, x) in b.iter_mut().enumerate() {
+                *x = (std::f32::consts::TAU * 1000.0 * (f * BLOCK + i) as f32 / SAMPLE_RATE).sin() * 0.25;
+            }
+            dc.process(&mut b, &s_tone);
+            out_rms = (b.iter().map(|v| v * v).sum::<f32>() / BLOCK as f32).sqrt();
+        }
+        let in_rms = 0.25 / std::f32::consts::SQRT_2;
+        assert!(dc.reduction_db > -0.5, "de-clicker attenuated steady 1 kHz tone: {}", dc.reduction_db);
+        assert!((out_rms - in_rms).abs() < in_rms * 0.08, "steady tone RMS shifted: {out_rms} vs {in_rms}");
+
+        // Feed quiet background then inject a razor-sharp alternating-polarity mouth/key click spike
+        dc.reset_state();
+        for _ in 0..6 {
+            b.fill(0.002);
+            dc.process(&mut b, &s_click);
+        }
+        b.fill(0.002);
+        b[120] = 0.75;
+        b[121] = -0.75;
+        b[122] = 0.70;
+        b[123] = -0.70;
+        dc.process(&mut b, &s_click);
+        let peak_after = b[120..=123].iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+        assert!(dc.reduction_db < -2.0, "expected click attenuation, got {} dB", dc.reduction_db);
+        assert!(peak_after < 0.55, "expected click spike peak to drop, got {peak_after}");
+    }
+
+    #[test]
+    fn deplosive_catches_sub150hz_pop_without_cutting_balanced_voice() {
+        let mut hp = HighPass::default();
+        let s = HighPassSettings {
+            enabled: true,
+            freq: 20.0,
+            steep: false,
+            hum_filter: HumFilter::Off,
+            hum_harmonics: 1,
+            deplosive_enabled: true,
+            deplosive_amount: 0.80,
+        };
+        hp.configure(&s);
+        let mut b = [0.0f32; BLOCK];
+
+        // Normal balanced voice (100 Hz chest + 850 Hz formant) must NOT trigger plosive ducking
+        for f in 0..12 {
+            for (i, x) in b.iter_mut().enumerate() {
+                let t = (f * BLOCK + i) as f32 / SAMPLE_RATE;
+                *x = (std::f32::consts::TAU * 100.0 * t).sin() * 0.15
+                    + (std::f32::consts::TAU * 850.0 * t).sin() * 0.18;
+            }
+            hp.process(&mut b, &s);
+        }
+        assert!(
+            hp.deplosive_db > -0.5,
+            "balanced voice should not trigger de-plosive: {} dB",
+            hp.deplosive_db
+        );
+
+        // Sudden 80 Hz P/B air blast with no mid-range speech -> must duck strongly!
+        for f in 12..18 {
+            for (i, x) in b.iter_mut().enumerate() {
+                let t = (f * BLOCK + i) as f32 / SAMPLE_RATE;
+                *x = (std::f32::consts::TAU * 80.0 * t).sin() * 0.65;
+            }
+            hp.process(&mut b, &s);
+        }
+        assert!(
+            hp.deplosive_db < -3.0,
+            "expected dynamic de-plosive to duck 80 Hz pop burst, got {} dB",
+            hp.deplosive_db
+        );
+    }
+
+    #[test]
+    fn debreath_attenuates_sustained_inhale_and_preserves_voiced_speech() {
+        let mut de = DeEsser::default();
+        let s = DeEsserSettings {
+            enabled: true,
+            freq: 6500.0,
+            threshold_db: 0.0, // isolate De-Breath from sibilance de-esser
+            max_reduction_db: 8.0,
+            smart_detect: true,
+            debreath_enabled: true,
+            debreath_amount: 0.80,
+            audition: false,
+        };
+        de.configure(&s);
+        let mut b = [0.0f32; BLOCK];
+
+        // Voiced speech (220 Hz body + 2.4 kHz presence) must stay untouched
+        for f in 0..15 {
+            for (i, x) in b.iter_mut().enumerate() {
+                let t = (f * BLOCK + i) as f32 / SAMPLE_RATE;
+                *x = (std::f32::consts::TAU * 220.0 * t).sin() * 0.30
+                    + (std::f32::consts::TAU * 2400.0 * t).sin() * 0.04;
+            }
+            de.process(&mut b, &s);
+        }
+        assert!(de.debreath_db > -0.5, "de-breath cut voiced speech: {} dB", de.debreath_db);
+
+        // Short 20 ms unvoiced consonant burst must NOT pass the 45 ms breath onset confirmation
+        de.reset_state();
+        for f in 0..2 {
+            for (i, x) in b.iter_mut().enumerate() {
+                let t = (f * BLOCK + i) as f32 / SAMPLE_RATE;
+                *x = (std::f32::consts::TAU * 2400.0 * t).sin() * 0.08;
+            }
+            de.process(&mut b, &s);
+        }
+        assert!(de.debreath_db > -0.5, "de-breath falsely cut short 20 ms consonant: {} dB", de.debreath_db);
+
+        // Sustained 150 ms unvoiced breath inhale (2.4 kHz air with no chest body) MUST attenuate smoothly
+        for f in 2..17 {
+            for (i, x) in b.iter_mut().enumerate() {
+                let t = (f * BLOCK + i) as f32 / SAMPLE_RATE;
+                *x = (std::f32::consts::TAU * 2400.0 * t).sin() * 0.08;
+            }
+            de.process(&mut b, &s);
+        }
+        assert!(
+            de.debreath_db < -3.0,
+            "expected de-breath to attenuate sustained inhale, got {} dB",
+            de.debreath_db
+        );
+    }
+
+    #[test]
+    fn noise_suppressor_unity_gain_across_loudness_step() {
+        // Part A: With max_reduction_db = 0.0 (delayed passthrough), BOTH RNNoise (1-frame delay)
+        // and DeepFilterNet3 (3-frame delay) must preserve exact unity gain across an abrupt
+        // -34 dBFS -> -10 dBFS loudness jump with zero overshoot and zero drop.
+        let quiet = db_to_lin(-34.0);
+        let loud = db_to_lin(-10.0);
+        for engine in DenoiserEngine::ALL {
+            let mut ns = NoiseSuppressor::new(engine);
+            let s = NoiseSettings {
+                enabled: true,
+                engine,
+                strength: 1.0,
+                max_reduction_db: 0.0,
+                vad_gate: false,
+                ..Default::default()
+            };
+            let mut b = [0.0f32; BLOCK];
+            let mut settled_peak = 0.0f32;
+            for f in 0..35 {
+                let amp = if f < 18 { quiet } else { loud };
+                for (i, x) in b.iter_mut().enumerate() {
+                    let t = (f * BLOCK + i) as f32 / SAMPLE_RATE;
+                    *x = (std::f32::consts::TAU * 300.0 * t).sin() * amp;
+                }
+                ns.process(&mut b, &s);
+                assert!(b.iter().all(|v| v.is_finite()));
+                let blk_max = b.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+                assert!(
+                    blk_max <= loud * 1.12,
+                    "{engine:?} passthrough frame {f} overshot unity gain: blk_max={blk_max:.4} vs loud={loud:.4}"
+                );
+                if f >= 25 {
+                    settled_peak = settled_peak.max(blk_max);
+                }
+            }
+            assert!(
+                (settled_peak - loud).abs() < loud * 0.08,
+                "{engine:?} passthrough drifted from unity gain: settled_peak={settled_peak:.4} vs loud={loud:.4}"
+            );
+        }
+
+        // Part B: With active neural denoising (max_reduction_db = 40 dB), neither engine may
+        // produce a gain-mismatch overshoot spike on the sudden loudness jump.
+        for engine in DenoiserEngine::ALL {
+            let mut ns = NoiseSuppressor::new(engine);
+            let s = NoiseSettings {
+                enabled: true,
+                engine,
+                strength: 1.0,
+                max_reduction_db: 40.0,
+                vad_gate: false,
+                ..Default::default()
+            };
+            let mut b = [0.0f32; BLOCK];
+            for f in 0..35 {
+                let amp = if f < 18 { quiet } else { loud };
+                for (i, x) in b.iter_mut().enumerate() {
+                    let t = (f * BLOCK + i) as f32 / SAMPLE_RATE;
+                    *x = (0.55 * (std::f32::consts::TAU * 200.0 * t).sin()
+                        + 0.30 * (std::f32::consts::TAU * 400.0 * t).sin()
+                        + 0.15 * (std::f32::consts::TAU * 800.0 * t).sin())
+                        * amp;
+                }
+                ns.process(&mut b, &s);
+                assert!(b.iter().all(|v| v.is_finite()));
+                let blk_max = b.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+                assert!(
+                    blk_max <= loud * 1.45,
+                    "{engine:?} denoised frame {f} overshot unity gain: blk_max={blk_max:.4} vs loud={loud:.4}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn calibration_ignores_initial_mouse_click_and_detects_50_and_60hz_hum() {
+        let base = ChainSettings::default();
+        // Normal speaking voice (~1.5s at -22 dBFS)
+        let voice: Vec<f32> = (0..72_000)
+            .map(|i| {
+                let t = i as f32 / SAMPLE_RATE;
+                (0.6 * (std::f32::consts::TAU * 130.0 * t).sin()
+                    + 0.4 * (std::f32::consts::TAU * 260.0 * t).sin())
+                    * db_to_lin(-20.0)
+            })
+            .collect();
+
+        for (hum_hz, expect_hum) in [(60.0f32, HumFilter::Hz60), (50.0f32, HumFilter::Hz50)] {
+            let mut state: u32 = 0x55AA_1234;
+            let mut quiet: Vec<f32> = (0..110_400)
+                .map(|i| {
+                    let t = i as f32 / SAMPLE_RATE;
+                    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let n = (((state >> 8) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0) * db_to_lin(-66.0);
+                    let hum = (std::f32::consts::TAU * hum_hz * t).sin() * db_to_lin(-44.0)
+                        + (std::f32::consts::TAU * (hum_hz * 2.0) * t).sin() * db_to_lin(-48.0)
+                        + (std::f32::consts::TAU * (hum_hz * 3.0) * t).sin() * db_to_lin(-52.0);
+                    n + hum
+                })
+                .collect();
+            // Inject a loud mouse-click burst in the first 150 ms — must be ignored by the 300 ms settle trim!
+            for s in &mut quiet[1000..3000] {
+                *s = 0.85;
+            }
+
+            let res = analyze_calibration(&quiet, &voice, 0, &base).expect("calibration should succeed");
+            assert!(res.noise_db < -40.0, "mouse click inflated noise_db: {}", res.noise_db);
+            assert_eq!(res.detected_hum, expect_hum, "failed to detect {hum_hz} Hz hum");
+            assert!(
+                res.detected_hum_harmonics >= 2,
+                "expected >=2 detected hum harmonics for {hum_hz} Hz, got {}",
+                res.detected_hum_harmonics
+            );
+            assert_eq!(res.proposed.highpass.hum_filter, expect_hum);
+        }
+    }
+
+    #[test]
+    fn calibration_detects_far_mic_plosives_sibilance_and_voice_hpf() {
+        let base = ChainSettings::default();
+        let mut state: u32 = 0xDEAD_BEEF;
+        let quiet: Vec<f32> = (0..110_400)
+            .map(|_| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                (((state >> 8) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0) * db_to_lin(-56.0)
+            })
+            .collect();
+
+        // Far-mic voice (~-38 dBFS): 140 Hz fundamental + harmonics, plus a 7.2 kHz 's' segment and an 80 Hz plosive pop
+        let mut voice = Vec::with_capacity(144_000);
+        for i in 0..96_000 {
+            let t = i as f32 / SAMPLE_RATE;
+            let amp = db_to_lin(-36.0);
+            voice.push(
+                (0.55 * (std::f32::consts::TAU * 140.0 * t).sin()
+                    + 0.30 * (std::f32::consts::TAU * 280.0 * t).sin()
+                    + 0.15 * (std::f32::consts::TAU * 420.0 * t).sin())
+                    * amp,
+            );
+        }
+        // Sibilance burst at 7.2 kHz (0.4s)
+        for i in 0..19_200 {
+            let t = i as f32 / SAMPLE_RATE;
+            voice.push((std::f32::consts::TAU * 7200.0 * t).sin() * db_to_lin(-32.0));
+        }
+        // Loud sub-150 Hz 'P' plosive air blast (0.2s)
+        for i in 0..9_600 {
+            let t = i as f32 / SAMPLE_RATE;
+            voice.push((std::f32::consts::TAU * 80.0 * t).sin() * db_to_lin(-18.0));
+        }
+
+        let res = analyze_calibration(&quiet, &voice, 0, &base).expect("calibration should succeed");
+        assert_eq!(res.distance, MicDistance::Far, "expected Far mic, voice_db={}", res.voice_db);
+        assert_eq!(res.proposed.noise.engine, DenoiserEngine::DeepFilterNet3);
+        assert!(res.proposed.compressor.leveler_enabled);
+        assert!(res.proposed.eq.clarity_enabled);
+        assert!(res.plosives_detected, "expected plosive detection");
+        assert!(res.proposed.highpass.deplosive_enabled);
+        let sib = res.sibilance_hz.expect("expected sibilance peak frequency");
+        assert!((sib - 7200.0).abs() <= 400.0, "expected ~7200 Hz sibilance, got {sib} Hz");
+        let f0 = res.voice_f0_hz.expect("expected voice F0 estimate");
+        assert!((f0 - 140.0).abs() <= 30.0, "expected ~140 Hz F0, got {f0} Hz");
+        assert!(
+            (80.0..=115.0).contains(&res.proposed.highpass.freq),
+            "HPF {} Hz should sit safely below 140 Hz voice",
+            res.proposed.highpass.freq
+        );
+    }
+
+    #[test]
+    fn calibration_protects_peak_headroom_and_selective_apply() {
+        let base = ChainSettings::default();
+        let quiet = vec![db_to_lin(-66.0); 48_000];
+        // High-crest voice with near-0 dBFS peaks -> must flag clipping and NOT boost into the limiter
+        let mut voice: Vec<f32> = (0..72_000)
+            .map(|i| {
+                let t = i as f32 / SAMPLE_RATE;
+                (std::f32::consts::TAU * 220.0 * t).sin() * db_to_lin(-22.0)
+            })
+            .collect();
+        for k in (500..70_000).step_by(900) {
+            voice[k] = 0.995;
+        }
+
+        let res = analyze_calibration(&quiet, &voice, 0, &base).expect("calibration should succeed");
+        assert!(res.hardware_clipped, "expected hardware clipping flag");
+        assert!(
+            res.proposed.input_gain_db <= 0.0,
+            "peak headroom guard failed: input_gain_db={}",
+            res.proposed.input_gain_db
+        );
+
+        // Selective apply: enabling ONLY hpf_hum_plosive must leave gain, noise, and deesser unchanged!
+        let mut target = base;
+        target.input_gain_db = 3.5;
+        target.noise.engine = DenoiserEngine::RnNoise;
+        target.deesser.freq = 5900.0;
+        let sel = CalibSelection {
+            gain_dynamics: false,
+            noise_cleanup: false,
+            hpf_hum_plosive: true,
+            deesser_clarity: false,
+        };
+        res.apply_selected(&mut target, sel);
+        assert_eq!(target.input_gain_db, 3.5);
+        assert_eq!(target.noise.engine, DenoiserEngine::RnNoise);
+        assert_eq!(target.deesser.freq, 5900.0);
+        assert_eq!(target.highpass, res.proposed.highpass);
+    }
+
+    #[test]
+    fn calibration_ignores_usb_adc_dc_offset() {
+        let base = ChainSettings::default();
+        let dc_bias = 0.07f32; // -23 dBFS constant USB ADC offset
+        let mut state: u32 = 0x1357_9BDF;
+        let quiet: Vec<f32> = (0..110_400)
+            .map(|_| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                let n = (((state >> 8) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0) * db_to_lin(-62.0);
+                dc_bias + n
+            })
+            .collect();
+        let voice: Vec<f32> = (0..72_000)
+            .map(|i| {
+                let t = i as f32 / SAMPLE_RATE;
+                dc_bias
+                    + (0.6 * (std::f32::consts::TAU * 150.0 * t).sin()
+                        + 0.4 * (std::f32::consts::TAU * 300.0 * t).sin())
+                        * db_to_lin(-22.0)
+            })
+            .collect();
+
+        let res = analyze_calibration(&quiet, &voice, 0, &base).expect("calibration should succeed with DC bias");
+        assert!(res.noise_db < -54.0, "DC bias inflated quiet floor: noise_db={}", res.noise_db);
+        assert!(res.snr_db > 28.0, "DC bias compressed SNR: snr_db={}", res.snr_db);
+        assert_eq!(res.detected_hum, HumFilter::Off, "DC bias leaked into hum detector");
     }
 }

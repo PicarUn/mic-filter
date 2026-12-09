@@ -165,6 +165,9 @@ mod imp {
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
     };
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    };
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
     use windows_sys::Win32::System::Registry::{
@@ -277,6 +280,67 @@ mod imp {
             let target = wide(s);
             ShellExecuteW(null_mut(), verb.as_ptr(), target.as_ptr(), null(), null(), SW_SHOWNORMAL);
         }
+    }
+
+    /// Open Windows Sound Settings (`ms-settings:sound`).
+    pub fn open_windows_sound_settings() {
+        unsafe {
+            let verb = wide("open");
+            let target = wide("ms-settings:sound");
+            ShellExecuteW(null_mut(), verb.as_ptr(), target.as_ptr(), null(), null(), SW_SHOWNORMAL);
+        }
+    }
+
+    /// Open classic Windows Sound Control Panel (`mmsys.cpl`, Recording/Playback sample rates & enhancements).
+    pub fn open_classic_sound_panel() {
+        unsafe {
+            let verb = wide("open");
+            let target = wide("mmsys.cpl");
+            ShellExecuteW(null_mut(), verb.as_ptr(), target.as_ptr(), null(), null(), SW_SHOWNORMAL);
+        }
+    }
+
+    /// Scan active Windows processes for VoIP / streaming / competing audio DSP apps (used by Audio Diagnostics).
+    pub fn detect_running_audio_apps() -> Vec<&'static str> {
+        let mut found: Vec<&'static str> = Vec::new();
+        let mut add = |label: &'static str| {
+            if !found.contains(&label) {
+                found.push(label);
+            }
+        };
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap.is_null() || snap as isize == -1 {
+                return found;
+            }
+            let mut pe: PROCESSENTRY32W = std::mem::zeroed();
+            pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            if Process32FirstW(snap, &mut pe) != 0 {
+                loop {
+                    let len = pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(pe.szExeFile.len());
+                    let name = String::from_utf16_lossy(&pe.szExeFile[..len]).to_ascii_lowercase();
+                    match name.as_str() {
+                        "discord.exe" | "discordptb.exe" | "discordcanary.exe" => add("Discord"),
+                        "obs64.exe" | "obs32.exe" => add("OBS Studio"),
+                        "zoom.exe" => add("Zoom"),
+                        "ms-teams.exe" | "teams.exe" => add("Microsoft Teams"),
+                        "nvidia broadcast.exe" => add("NVIDIA Broadcast"),
+                        "voicemeeter.exe" | "voicemeeterpro.exe" | "voicemeeter8.exe" | "voicemeeter8x64.exe" => {
+                            add("VoiceMeeter")
+                        }
+                        "steelseriessonar.exe" | "sonar.exe" => add("SteelSeries Sonar"),
+                        "krisp.exe" => add("Krisp"),
+                        "wavelink.exe" => add("Elgato Wave Link"),
+                        _ => {}
+                    }
+                    if Process32NextW(snap, &mut pe) == 0 {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snap);
+        }
+        found
     }
 
     const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -855,7 +919,7 @@ mod imp {
     }
 
     unsafe fn show_menu(hwnd: HWND, shared: &SharedTray) {
-        let st = shared.state.lock().unwrap().clone();
+        let st = shared.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let menu = CreatePopupMenu();
         if menu.is_null() {
             return;
@@ -994,7 +1058,7 @@ mod imp {
                     CTX.with(|c| {
                         if let Some(tctx) = c.borrow_mut().as_mut() {
                             let (mute_mode, mute_hk, ptt_ms, muted) = {
-                                let g = tctx.shared.state.lock().unwrap();
+                                let g = tctx.shared.state.lock().unwrap_or_else(|e| e.into_inner());
                                 (g.mute_mode, g.mute_hotkey, g.ptt_release_ms, g.muted)
                             };
                             if mute_mode != MuteMode::Toggle && mute_hk != HotkeyChoice::None {
@@ -1029,7 +1093,7 @@ mod imp {
             WM_SYNC => {
                 CTX.with(|c| {
                     if let Some(tctx) = c.borrow_mut().as_mut() {
-                        let st = tctx.shared.state.lock().unwrap().clone();
+                        let st = tctx.shared.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
                         apply_tray_visual(hwnd, NIM_MODIFY, &tctx.icons, &st);
                         sync_hotkeys(hwnd, tctx, &st);
                     }
@@ -1107,7 +1171,7 @@ mod imp {
             ptt_last_held: None,
             ptt_last_sent_muted: None,
         };
-        let latest = shared.state.lock().unwrap().clone();
+        let latest = shared.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
         apply_tray_visual(hwnd, NIM_ADD, &tctx.icons, &latest);
         sync_hotkeys(hwnd, &mut tctx, &latest);
         CTX.with(|c| *c.borrow_mut() = Some(tctx));
@@ -1313,7 +1377,20 @@ mod imp {
         }
     }
 
-    unsafe fn open_capture_endpoint_volume(cpal_device_id: Option<&str>) -> Option<(ComInit, ComPtr)> {
+    #[derive(Clone, Copy, Debug)]
+    pub struct EndpointVolumeInfo {
+        pub volume_pct: f32,
+        pub muted: bool,
+    }
+
+    /// Owns an `IAudioEndpointVolume` COM pointer and its `CoInitializeEx` scope in guaranteed
+    /// drop order (`vol` releases BEFORE `_com` calls `CoUninitialize`).
+    struct EndpointVolGuard {
+        vol: ComPtr,
+        _com: ComInit,
+    }
+
+    unsafe fn open_endpoint_volume(cpal_device_id: Option<&str>, is_capture: bool) -> Option<EndpointVolGuard> {
         let hr_init = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
         // S_OK (0) or S_FALSE (1) -> we own a ref to uninitialize; RPC_E_CHANGED_MODE -> already initialized as MTA.
         const RPC_E_CHANGED_MODE: i32 = -2_147_417_850; // 0x80010106
@@ -1345,15 +1422,16 @@ mod imp {
             let get_dev: GetDevFn = std::mem::transmute(*enum_vtbl.add(5));
             let hr_dev = get_dev(enumerator.0, w.as_ptr(), &mut dev_raw);
             // If an explicit device ID was selected and is unplugged/missing, do NOT fall back to
-            // modifying a different microphone's Windows volume.
+            // modifying a different device's Windows volume.
             if hr_dev < 0 || dev_raw.is_null() {
                 return None;
             }
         } else {
             type GetDefFn = unsafe extern "system" fn(*mut std::ffi::c_void, u32, u32, *mut *mut std::ffi::c_void) -> i32;
             let get_def: GetDefFn = std::mem::transmute(*enum_vtbl.add(4));
-            // eCapture = 1, eConsole = 0
-            let hr_def = get_def(enumerator.0, 1, 0, &mut dev_raw);
+            // eRender = 0, eCapture = 1; eConsole = 0
+            let flow = if is_capture { 1u32 } else { 0u32 };
+            let hr_def = get_def(enumerator.0, flow, 0, &mut dev_raw);
             if hr_def < 0 || dev_raw.is_null() {
                 return None;
             }
@@ -1374,23 +1452,63 @@ mod imp {
         if hr_act < 0 || vol_raw.is_null() {
             return None;
         }
-        Some((guard, ComPtr(vol_raw)))
+        drop(device);
+        drop(enumerator);
+        Some(EndpointVolGuard { vol: ComPtr(vol_raw), _com: guard })
     }
 
-    /// Read the Windows capture endpoint volume percentage (`0.0..=100.0`).
-    pub fn get_mic_volume_pct(cpal_device_id: Option<&str>) -> Option<f32> {
+    /// Read both volume percentage (`0..=100`) and hardware mute state of a Windows audio endpoint.
+    pub fn get_endpoint_volume_info(cpal_device_id: Option<&str>, is_capture: bool) -> Option<EndpointVolumeInfo> {
         unsafe {
-            let (_com, vol) = open_capture_endpoint_volume(cpal_device_id)?;
+            let guard = open_endpoint_volume(cpal_device_id, is_capture)?;
+            let vol = &guard.vol;
             let vtbl = *(vol.0 as *const *const usize);
             type GetScalarFn = unsafe extern "system" fn(*mut std::ffi::c_void, *mut f32) -> i32;
+            type GetMuteFn = unsafe extern "system" fn(*mut std::ffi::c_void, *mut i32) -> i32;
             let get_scalar: GetScalarFn = std::mem::transmute(*vtbl.add(9));
+            let get_mute: GetMuteFn = std::mem::transmute(*vtbl.add(15));
             let mut scalar = 0.0f32;
+            let mut muted = 0i32;
             if get_scalar(vol.0, &mut scalar) >= 0 && scalar.is_finite() {
-                Some((scalar.clamp(0.0, 1.0) * 100.0).round())
+                let _ = get_mute(vol.0, &mut muted);
+                Some(EndpointVolumeInfo {
+                    volume_pct: (scalar.clamp(0.0, 1.0) * 100.0).round(),
+                    muted: muted != 0,
+                })
             } else {
                 None
             }
         }
+    }
+
+    /// Unmute a Windows audio endpoint and optionally set its volume percentage (1-click Diagnostics fix).
+    pub fn fix_endpoint_volume(cpal_device_id: Option<&str>, is_capture: bool, target_pct: Option<f32>) -> Result<(), String> {
+        unsafe {
+            let guard = open_endpoint_volume(cpal_device_id, is_capture)
+                .ok_or_else(|| "Could not access Windows audio endpoint.".to_string())?;
+            let vol = &guard.vol;
+            let vtbl = *(vol.0 as *const *const usize);
+            type SetScalarFn = unsafe extern "system" fn(*mut std::ffi::c_void, f32, *const GUID) -> i32;
+            type SetMuteFn = unsafe extern "system" fn(*mut std::ffi::c_void, i32, *const GUID) -> i32;
+            let set_mute: SetMuteFn = std::mem::transmute(*vtbl.add(14));
+            let hr_m = set_mute(vol.0, 0, null());
+            if hr_m < 0 {
+                return Err(format!("Could not unmute Windows device (HRESULT 0x{:08X}).", hr_m as u32));
+            }
+            if let Some(pct) = target_pct {
+                let set_scalar: SetScalarFn = std::mem::transmute(*vtbl.add(7));
+                let hr_v = set_scalar(vol.0, (pct.clamp(1.0, 100.0)) / 100.0, null());
+                if hr_v < 0 {
+                    return Err(format!("Could not set Windows device volume (HRESULT 0x{:08X}).", hr_v as u32));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// Read the Windows capture endpoint volume percentage (`0.0..=100.0`).
+    pub fn get_mic_volume_pct(cpal_device_id: Option<&str>) -> Option<f32> {
+        get_endpoint_volume_info(cpal_device_id, true).map(|i| i.volume_pct)
     }
 
     /// Ensure the Windows capture endpoint volume stays locked to `target_pct` (`1.0..=100.0`).
@@ -1398,7 +1516,8 @@ mod imp {
     /// moved the volume slider and we restored it.
     pub fn enforce_mic_volume_lock(cpal_device_id: Option<&str>, target_pct: f32) -> Option<(f32, bool)> {
         unsafe {
-            let (_com, vol) = open_capture_endpoint_volume(cpal_device_id)?;
+            let guard = open_endpoint_volume(cpal_device_id, true)?;
+            let vol = &guard.vol;
             let vtbl = *(vol.0 as *const *const usize);
             type GetScalarFn = unsafe extern "system" fn(*mut std::ffi::c_void, *mut f32) -> i32;
             type SetScalarFn = unsafe extern "system" fn(*mut std::ffi::c_void, f32, *const GUID) -> i32;
@@ -1515,6 +1634,15 @@ mod imp {
             if v >= 0.0 && v.is_finite() { Some(v) } else { None }
         }
 
+        /// Immediately update the cached live percentage after an explicit 1-click OS volume change
+        /// so the UI reflects the new Windows mic level without waiting for the next poll cycle.
+        pub fn set_live_pct_hint(&self, pct: f32) {
+            self.shared
+                .live_pct
+                .store(pct.clamp(0.0, 100.0).round().to_bits(), Ordering::Relaxed);
+            self.shared.cv.notify_one();
+        }
+
         pub fn blocked_count(&self) -> u32 {
             self.shared.blocks.load(Ordering::Relaxed)
         }
@@ -1594,6 +1722,22 @@ mod imp {
     pub fn wait_for_pid_exit(_pid: u32, _timeout_ms: u32) {}
     pub fn open_url(_url: &str) {}
     pub fn open_folder(_path: &std::path::Path) {}
+    pub fn open_windows_sound_settings() {}
+    pub fn open_classic_sound_panel() {}
+    pub fn detect_running_audio_apps() -> Vec<&'static str> {
+        Vec::new()
+    }
+    #[derive(Clone, Copy, Debug)]
+    pub struct EndpointVolumeInfo {
+        pub volume_pct: f32,
+        pub muted: bool,
+    }
+    pub fn get_endpoint_volume_info(_cpal_device_id: Option<&str>, _is_capture: bool) -> Option<EndpointVolumeInfo> {
+        None
+    }
+    pub fn fix_endpoint_volume(_cpal_device_id: Option<&str>, _is_capture: bool, _target_pct: Option<f32>) -> Result<(), String> {
+        Err("Audio endpoint control is only supported on Windows.".into())
+    }
     pub fn get_start_with_windows() -> bool {
         false
     }
@@ -1641,6 +1785,7 @@ mod imp {
         pub fn live_pct(&self) -> Option<f32> {
             None
         }
+        pub fn set_live_pct_hint(&self, _pct: f32) {}
         pub fn blocked_count(&self) -> u32 {
             0
         }
@@ -1648,9 +1793,10 @@ mod imp {
 }
 
 pub use imp::{
-    acquire_single_instance, apply_aero_glass, clipboard_get_text, clipboard_set_text, get_start_with_windows,
-    is_main_window_visible, open_folder, open_url, poll_hotkey_capture, release_single_instance,
-    set_start_with_windows, wait_for_pid_exit, MicVolumeWorker, SystemBridge,
+    acquire_single_instance, apply_aero_glass, clipboard_get_text, clipboard_set_text, detect_running_audio_apps,
+    fix_endpoint_volume, get_endpoint_volume_info, get_start_with_windows, is_main_window_visible,
+    open_classic_sound_panel, open_folder, open_url, open_windows_sound_settings, poll_hotkey_capture,
+    release_single_instance, set_start_with_windows, wait_for_pid_exit, MicVolumeWorker, SystemBridge,
 };
 
 #[cfg(test)]

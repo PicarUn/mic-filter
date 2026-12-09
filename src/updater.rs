@@ -559,9 +559,22 @@ mod http {
                 }
                 on_chunk(&buf[..read as usize], downloaded, total)?;
             }
+            super::validate_download_length(downloaded, total)?;
             Ok(())
         }
     }
+}
+
+fn validate_download_length(downloaded: u64, expected_len: u64) -> Result<(), String> {
+    if downloaded == 0 {
+        return Err("Received an empty response from the server.".into());
+    }
+    if expected_len > 0 && downloaded != expected_len {
+        return Err(format!(
+            "Download incomplete ({downloaded} of {expected_len} bytes received) — please try again."
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(not(windows))]
@@ -621,10 +634,12 @@ fn download_and_verify(
     let mut hasher = Sha256::new();
     let fallback_total = info.exe_size;
     let mut last_ui_push: Option<Instant> = None;
+    let mut actual_bytes: u64 = 0;
 
     let dl_res = http::get_stream(&info.exe_url, None, MAX_EXE_BYTES, cancel, |chunk, downloaded, total| {
         file.write_all(chunk).map_err(|e| format!("Disk write error: {e}"))?;
         hasher.update(chunk);
+        actual_bytes = downloaded;
         let eff_total = if total > 0 { total } else { fallback_total };
         let due = last_ui_push.is_none_or(|t| t.elapsed() >= Duration::from_millis(80));
         if due || (eff_total > 0 && downloaded >= eff_total) {
@@ -644,6 +659,11 @@ fn download_and_verify(
     drop(file);
 
     if let Err(e) = dl_res {
+        let _ = fs::remove_file(&staged);
+        return Err(e);
+    }
+
+    if let Err(e) = validate_download_length(actual_bytes, info.exe_size) {
         let _ = fs::remove_file(&staged);
         return Err(e);
     }
@@ -725,7 +745,7 @@ impl UpdateManager {
         let ctx = self.ctx.clone();
         let skip = skip_version.to_string();
 
-        let _ = std::thread::Builder::new().name("mic-filter-upd".into()).spawn(move || {
+        let spawn_res = std::thread::Builder::new().name("mic-filter-upd".into()).spawn(move || {
             let final_state = match fetch_latest_release(&cancel) {
                 Ok(info) => {
                     if !is_newer_version(&info.version, CURRENT_VERSION) {
@@ -797,6 +817,17 @@ impl UpdateManager {
             busy.store(false, Ordering::Release);
             ctx.request_repaint();
         });
+        if let Err(e) = spawn_res {
+            if let Ok(mut g) = self.state.lock() {
+                *g = if silent {
+                    UpdateState::Idle
+                } else {
+                    UpdateState::Error(format!("Could not start update check thread: {e}"))
+                };
+            }
+            self.busy.store(false, Ordering::Release);
+            self.ctx.request_repaint();
+        }
     }
 
     pub fn download(&mut self, info: ReleaseInfo) {
@@ -816,7 +847,7 @@ impl UpdateManager {
         let busy = self.busy.clone();
         let ctx = self.ctx.clone();
 
-        let _ = std::thread::Builder::new().name("mic-filter-upd-dl".into()).spawn(move || {
+        let spawn_res = std::thread::Builder::new().name("mic-filter-upd-dl".into()).spawn(move || {
             let next = match download_and_verify(&info, &cancel, &state, &ctx) {
                 Ok(staged_path) => UpdateState::Ready { info, staged_path },
                 Err(e) => {
@@ -833,6 +864,13 @@ impl UpdateManager {
             busy.store(false, Ordering::Release);
             ctx.request_repaint();
         });
+        if let Err(e) = spawn_res {
+            if let Ok(mut g) = self.state.lock() {
+                *g = UpdateState::Error(format!("Could not start download thread: {e}"));
+            }
+            self.busy.store(false, Ordering::Release);
+            self.ctx.request_repaint();
+        }
     }
 }
 
@@ -852,6 +890,16 @@ mod tests {
         assert!(is_newer_version("2.0.0", "1.9.9"));
         assert!(!is_newer_version("v1.0.0", "1.0.0"));
         assert!(!is_newer_version("v1.0.0", "1.1.0"));
+    }
+
+    #[test]
+    fn download_length_validation_catches_empty_and_truncated_streams() {
+        assert!(validate_download_length(0, 0).is_err());
+        assert!(validate_download_length(0, 1024).is_err());
+        assert!(validate_download_length(512, 1024).is_err());
+        assert!(validate_download_length(2048, 1024).is_err());
+        assert!(validate_download_length(1024, 1024).is_ok());
+        assert!(validate_download_length(1024, 0).is_ok()); // chunked transfer without Content-Length
     }
 
     #[test]
