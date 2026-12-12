@@ -153,7 +153,8 @@ mod imp {
         CloseHandle, GetLastError, GlobalFree, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
     };
     use windows_sys::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+        COINIT_MULTITHREADED,
     };
     use windows_sys::Win32::Graphics::Dwm::{
         DwmEnableBlurBehindWindow, DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE,
@@ -173,11 +174,12 @@ mod imp {
     use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
-        HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ,
+        HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ,
     };
     use windows_sys::Win32::System::Threading::{
         CreateEventW, CreateMutexW, GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId, OpenProcess, SetEvent,
-        SetThreadPriority, WaitForSingleObject, PROCESS_SYNCHRONIZE, THREAD_PRIORITY_TIME_CRITICAL,
+        SetThreadPriority, WaitForMultipleObjects, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+        THREAD_PRIORITY_TIME_CRITICAL,
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
@@ -1557,6 +1559,733 @@ mod imp {
     }
 
     // -----------------------------------------------------------------------
+    // Windows WASAPI Isolated Render Stream (Screen-Share Loopback Isolation)
+    // -----------------------------------------------------------------------
+    const IID_IAUDIO_CLIENT: GUID = GUID::from_u128(0x1cb9ad4c_dbfa_4c32_b178_c2f568a703b2);
+    const IID_IAUDIO_CLIENT2: GUID = GUID::from_u128(0x726778cd_f60a_4eda_82de_e47610cd78aa);
+    const IID_IAUDIO_RENDER_CLIENT: GUID = GUID::from_u128(0xf294acfc_3146_4483_a7bf_addca7c260e2);
+    const KSDATAFORMAT_SUBTYPE_PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
+    const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
+
+    const AUDCLNT_SHAREMODE_SHARED: i32 = 0;
+    const AUDCLNT_SHAREMODE_EXCLUSIVE: i32 = 1;
+    const AUDCLNT_STREAMFLAGS_EVENTCALLBACK: u32 = 0x0004_0000;
+    const AUDCLNT_BUFFERFLAGS_SILENT: u32 = 0x0000_0002;
+    const AUDIO_CATEGORY_COMMUNICATIONS: i32 = 3;
+    const AUDCLNT_STREAMOPTIONS_NONE: i32 = 0;
+    const AUDCLNT_STREAMOPTIONS_RAW: i32 = 1;
+
+    const AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED: i32 = -2_004_287_463; // 0x88890019
+    const AUDCLNT_E_BUFFER_TOO_LARGE: i32 = -2_004_287_482; // 0x88890006
+    const AUDCLNT_E_DEVICE_IN_USE: i32 = -2_004_287_478; // 0x8889000A
+    const AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED: i32 = -2_004_287_474; // 0x8889000E
+    const AUDCLNT_E_DEVICE_INVALIDATED: i32 = -2_004_287_484; // 0x88890004
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct AudioClientProperties {
+        cb_size: u32,
+        b_is_offload: i32,
+        e_category: i32,
+        options: i32,
+    }
+
+    #[repr(C, packed)]
+    #[derive(Clone, Copy)]
+    struct WaveFormatEx {
+        w_format_tag: u16,
+        n_channels: u16,
+        n_samples_per_sec: u32,
+        n_avg_bytes_per_sec: u32,
+        n_block_align: u16,
+        w_bits_per_sample: u16,
+        cb_size: u16,
+    }
+
+    #[repr(C, packed)]
+    #[derive(Clone, Copy)]
+    struct WaveFormatExtensible {
+        format: WaveFormatEx,
+        w_valid_bits_per_sample: u16,
+        dw_channel_mask: u32,
+        sub_format: GUID,
+    }
+
+    impl WaveFormatExtensible {
+        fn pcm(sample_rate: u32, channels: u16, bits: u16) -> Self {
+            let block_align = channels * (bits / 8);
+            Self {
+                format: WaveFormatEx {
+                    w_format_tag: 0xFFFE,
+                    n_channels: channels,
+                    n_samples_per_sec: sample_rate,
+                    n_avg_bytes_per_sec: sample_rate * block_align as u32,
+                    n_block_align: block_align,
+                    w_bits_per_sample: bits,
+                    cb_size: 22,
+                },
+                w_valid_bits_per_sample: bits,
+                dw_channel_mask: if channels == 1 { 0x4 } else { 0x3 },
+                sub_format: KSDATAFORMAT_SUBTYPE_PCM,
+            }
+        }
+    }
+
+    struct CoTaskMemGuard(*mut u8);
+    impl Drop for CoTaskMemGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CoTaskMemFree(self.0.cast());
+                }
+            }
+        }
+    }
+
+    fn guid_eq(a: &GUID, b: &GUID) -> bool {
+        a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum SamplePacking {
+        F32,
+        I16,
+        I24,
+        I32,
+    }
+
+    impl SamplePacking {
+        fn bytes_per_sample(self) -> usize {
+            match self {
+                Self::F32 | Self::I32 => 4,
+                Self::I24 => 3,
+                Self::I16 => 2,
+            }
+        }
+
+        fn pack(self, src: &[f32], dst: &mut [u8]) {
+            match self {
+                Self::F32 => {
+                    for (i, &s) in src.iter().enumerate() {
+                        let b = s.clamp(-1.0, 1.0).to_le_bytes();
+                        let off = i * 4;
+                        dst[off..off + 4].copy_from_slice(&b);
+                    }
+                }
+                Self::I16 => {
+                    for (i, &s) in src.iter().enumerate() {
+                        let q = (s.clamp(-1.0, 1.0) * 32_767.0).round() as i16;
+                        let b = q.to_le_bytes();
+                        let off = i * 2;
+                        dst[off..off + 2].copy_from_slice(&b);
+                    }
+                }
+                Self::I24 => {
+                    for (i, &s) in src.iter().enumerate() {
+                        let q = (s.clamp(-1.0, 1.0) * 8_388_607.0).round() as i32;
+                        let b = q.to_le_bytes();
+                        let off = i * 3;
+                        dst[off] = b[0];
+                        dst[off + 1] = b[1];
+                        dst[off + 2] = b[2];
+                    }
+                }
+                Self::I32 => {
+                    for (i, &s) in src.iter().enumerate() {
+                        let q = (s.clamp(-1.0, 1.0) as f64 * 2_147_483_647.0).round() as i32;
+                        let b = q.to_le_bytes();
+                        let off = i * 4;
+                        dst[off..off + 4].copy_from_slice(&b);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Returns `true` when Windows Sound Panel -> Communications -> "When Windows detects
+    /// communications activity" is set to "Do nothing" (`UserDuckingPreference == 3`), meaning
+    /// `AudioCategory_Communications` will never duck other apps' volume.
+    pub fn get_windows_ducking_disabled() -> bool {
+        unsafe {
+            let subkey = wide("Software\\Microsoft\\Multimedia\\Audio");
+            let val_name = wide("UserDuckingPreference");
+            let mut hkey: HKEY = null_mut();
+            if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+                return false;
+            }
+            let mut ty: u32 = 0;
+            let mut data: u32 = 0;
+            let mut cb: u32 = std::mem::size_of::<u32>() as u32;
+            let rc = RegQueryValueExW(
+                hkey,
+                val_name.as_ptr(),
+                null_mut(),
+                &mut ty,
+                (&mut data as *mut u32).cast(),
+                &mut cb,
+            );
+            RegCloseKey(hkey);
+            rc == 0 && ty == REG_DWORD && data == 3
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum WasapiRenderMode {
+        /// Shared-mode WASAPI stream tagged `AudioCategory_Communications`. Windows 11 Process
+        /// Loopback (`VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK`, used by Discord Whole-Screen Share)
+        /// excludes Communications streams while OBS/soundboards can still share the device.
+        SharedCommunications,
+        /// Hardware-direct WASAPI Exclusive Mode. Bypasses the Windows shared audio engine
+        /// completely (never ducks other apps and invisible to both Process and device loopback),
+        /// but locks the endpoint exclusively.
+        Exclusive,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub struct WasapiFormatInfo {
+        pub sample_rate: u32,
+        pub channels: usize,
+    }
+
+    /// Event-driven Windows WASAPI render stream used to isolate Mic Filter's playback from
+    /// Discord Whole-Screen Share (`VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK`).
+    pub struct WasapiOutputStream {
+        stop: Arc<AtomicBool>,
+        stop_ev: Arc<WinEvent>,
+        thread: Option<std::thread::JoinHandle<()>>,
+        pub format: WasapiFormatInfo,
+        pub mode: WasapiRenderMode,
+    }
+
+    impl Drop for WasapiOutputStream {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            self.stop_ev.signal();
+            if let Some(h) = self.thread.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    unsafe fn activate_audio_client(dev_ptr: *mut std::ffi::c_void, iid: &GUID) -> Result<ComPtr, i32> {
+        let dev_vtbl = *(dev_ptr as *const *const usize);
+        let activate: unsafe extern "system" fn(
+            *mut std::ffi::c_void,
+            *const GUID,
+            u32,
+            *mut std::ffi::c_void,
+            *mut *mut std::ffi::c_void,
+        ) -> i32 = std::mem::transmute(*dev_vtbl.add(3));
+        let mut raw: *mut std::ffi::c_void = null_mut();
+        let hr = activate(dev_ptr, iid, CLSCTX_ALL, null_mut(), &mut raw);
+        if hr < 0 || raw.is_null() {
+            Err(hr)
+        } else {
+            Ok(ComPtr(raw))
+        }
+    }
+
+    fn format_wasapi_hr(hr: i32, mode: WasapiRenderMode) -> String {
+        match hr {
+            AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED => {
+                "Exclusive Mode is disabled for this device in Windows Sound Panel (Advanced tab)".into()
+            }
+            AUDCLNT_E_DEVICE_IN_USE => "Another application is already using this device exclusively".into(),
+            AUDCLNT_E_DEVICE_INVALIDATED => "Audio device was disconnected or invalidated".into(),
+            _ => match mode {
+                WasapiRenderMode::Exclusive => {
+                    format!("WASAPI Exclusive Mode unavailable (HRESULT 0x{:08X})", hr as u32)
+                }
+                WasapiRenderMode::SharedCommunications => {
+                    format!("WASAPI Shared Communications mode unavailable (HRESULT 0x{:08X})", hr as u32)
+                }
+            },
+        }
+    }
+
+    unsafe fn parse_mix_format(mix_ptr: *const u8) -> Result<(WasapiFormatInfo, SamplePacking), String> {
+        let wf = std::ptr::read_unaligned(mix_ptr as *const WaveFormatEx);
+        let sr = wf.n_samples_per_sec;
+        let ch = wf.n_channels as usize;
+        let bits = wf.w_bits_per_sample;
+        let tag = wf.w_format_tag;
+        let cb_size = wf.cb_size;
+        if sr == 0 || ch == 0 {
+            return Err("Invalid WASAPI mix format".into());
+        }
+        let packing = if tag == 3 && bits == 32 {
+            SamplePacking::F32
+        } else if tag == 1 {
+            match bits {
+                16 => SamplePacking::I16,
+                24 => SamplePacking::I24,
+                32 => SamplePacking::I32,
+                _ => return Err(format!("Unsupported WASAPI PCM mix bit depth ({bits}-bit)")),
+            }
+        } else if tag == 0xFFFE && cb_size >= 22 {
+            let ext = std::ptr::read_unaligned(mix_ptr as *const WaveFormatExtensible);
+            let sub = ext.sub_format;
+            if guid_eq(&sub, &KSDATAFORMAT_SUBTYPE_IEEE_FLOAT) && bits == 32 {
+                SamplePacking::F32
+            } else if guid_eq(&sub, &KSDATAFORMAT_SUBTYPE_PCM) {
+                match bits {
+                    16 => SamplePacking::I16,
+                    24 => SamplePacking::I24,
+                    32 => SamplePacking::I32,
+                    _ => return Err(format!("Unsupported WASAPI extensible PCM bit depth ({bits}-bit)")),
+                }
+            } else {
+                return Err("Unsupported WASAPI extensible mix subformat".into());
+            }
+        } else {
+            return Err(format!("Unsupported WASAPI mix format tag 0x{tag:04X}"));
+        };
+        Ok((
+            WasapiFormatInfo {
+                sample_rate: sr,
+                channels: ch,
+            },
+            packing,
+        ))
+    }
+
+    impl WasapiOutputStream {
+        /// Start an isolated Windows WASAPI render stream on `cpal_device_id`.
+        /// `make_cb` receives `(sample_rate, channels)` and returns the render callback that fills
+        /// interleaved `f32` frames (`-1.0..=1.0`).
+        pub fn start<F, E>(
+            cpal_device_id: &str,
+            preferred_rate: u32,
+            mode: WasapiRenderMode,
+            make_cb: F,
+            on_error: E,
+        ) -> Result<Self, String>
+        where
+            F: FnOnce(u32, usize) -> Box<dyn FnMut(&mut [f32]) + Send> + Send + 'static,
+            E: Fn(String) + Send + 'static,
+        {
+            let raw_id = cpal_device_id.strip_prefix("wasapi:").unwrap_or(cpal_device_id).to_string();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_ev = Arc::new(WinEvent::new().ok_or_else(|| "Could not create WASAPI stop event".to_string())?);
+            let (tx, rx) = mpsc::sync_channel::<Result<WasapiFormatInfo, String>>(1);
+
+            let stop_t = stop.clone();
+            let stop_ev_t = stop_ev.clone();
+            let thread_name = match mode {
+                WasapiRenderMode::SharedCommunications => "mic_filter_wasapi_comm",
+                WasapiRenderMode::Exclusive => "mic_filter_wasapi_excl",
+            };
+            let thread = std::thread::Builder::new()
+                .name(thread_name.into())
+                .spawn(move || unsafe {
+                    const RPC_E_CHANGED_MODE: i32 = -2_147_417_850;
+                    let hr_com = CoInitializeEx(null(), COINIT_MULTITHREADED as u32);
+                    if hr_com < 0 && hr_com != RPC_E_CHANGED_MODE {
+                        let _ = tx.send(Err(format!("COM init failed (0x{:08X})", hr_com as u32)));
+                        return;
+                    }
+                    let _com = ComInit(hr_com >= 0);
+                    let _rt = boost_audio_thread_priority();
+                    enable_denormals_ftz_daz();
+
+                    // 1. Open IMMDevice by ID and verify active
+                    let mut enum_raw: *mut std::ffi::c_void = null_mut();
+                    let hr = CoCreateInstance(
+                        &CLSID_MM_DEVICE_ENUMERATOR,
+                        null_mut(),
+                        CLSCTX_ALL,
+                        &IID_IMM_DEVICE_ENUMERATOR,
+                        &mut enum_raw,
+                    );
+                    if hr < 0 || enum_raw.is_null() {
+                        let _ = tx.send(Err(format_wasapi_hr(hr, mode)));
+                        return;
+                    }
+                    let enum_ptr = ComPtr(enum_raw);
+                    let enum_vtbl = *(enum_ptr.0 as *const *const usize);
+                    let get_device: unsafe extern "system" fn(
+                        *mut std::ffi::c_void,
+                        *const u16,
+                        *mut *mut std::ffi::c_void,
+                    ) -> i32 = std::mem::transmute(*enum_vtbl.add(5));
+                    let wid = wide(&raw_id);
+                    let mut dev_raw: *mut std::ffi::c_void = null_mut();
+                    let hr = get_device(enum_ptr.0, wid.as_ptr(), &mut dev_raw);
+                    if hr < 0 || dev_raw.is_null() {
+                        let _ = tx.send(Err(format_wasapi_hr(hr, mode)));
+                        return;
+                    }
+                    let dev = ComPtr(dev_raw);
+                    let dev_vtbl = *(dev.0 as *const *const usize);
+                    let get_state: unsafe extern "system" fn(*mut std::ffi::c_void, *mut u32) -> i32 =
+                        std::mem::transmute(*dev_vtbl.add(6));
+                    let mut state = 0u32;
+                    if get_state(dev.0, &mut state) < 0 || state != 1 {
+                        let _ = tx.send(Err("Target output device is not active".into()));
+                        return;
+                    }
+
+                    let Some(audio_ev) = WinEvent::new() else {
+                        let _ = tx.send(Err("Could not create WASAPI buffer event".into()));
+                        return;
+                    };
+
+                    // 2. Activate IAudioClient2 (SharedCommunications) or IAudioClient (Exclusive) and initialize
+                    let (ac, fmt_info, packing) = match mode {
+                        WasapiRenderMode::SharedCommunications => {
+                            let ac = match activate_audio_client(dev.0, &IID_IAUDIO_CLIENT2) {
+                                Ok(c) => c,
+                                Err(e) => {
+                                    let _ = tx.send(Err(format_wasapi_hr(e, mode)));
+                                    return;
+                                }
+                            };
+                            let ac_vtbl = *(ac.0 as *const *const usize);
+                            let initialize: unsafe extern "system" fn(
+                                *mut std::ffi::c_void,
+                                i32,
+                                u32,
+                                i64,
+                                i64,
+                                *const u8,
+                                *const GUID,
+                            ) -> i32 = std::mem::transmute(*ac_vtbl.add(3));
+                            let get_mix_format: unsafe extern "system" fn(*mut std::ffi::c_void, *mut *mut u8) -> i32 =
+                                std::mem::transmute(*ac_vtbl.add(8));
+                            let get_period: unsafe extern "system" fn(*mut std::ffi::c_void, *mut i64, *mut i64) -> i32 =
+                                std::mem::transmute(*ac_vtbl.add(9));
+                            let set_props: unsafe extern "system" fn(
+                                *mut std::ffi::c_void,
+                                *const AudioClientProperties,
+                            ) -> i32 = std::mem::transmute(*ac_vtbl.add(16));
+
+                            // Tag as AudioCategory_Communications (with RAW if supported so Windows APOs
+                            // do not alter Mic Filter's DSP chain).
+                            let mut props = AudioClientProperties {
+                                cb_size: std::mem::size_of::<AudioClientProperties>() as u32,
+                                b_is_offload: 0,
+                                e_category: AUDIO_CATEGORY_COMMUNICATIONS,
+                                options: AUDCLNT_STREAMOPTIONS_RAW,
+                            };
+                            let mut hr_props = set_props(ac.0, &props);
+                            if hr_props < 0 {
+                                props.options = AUDCLNT_STREAMOPTIONS_NONE;
+                                hr_props = set_props(ac.0, &props);
+                            }
+                            if hr_props < 0 {
+                                let _ = tx.send(Err(format_wasapi_hr(hr_props, mode)));
+                                return;
+                            }
+
+                            let mut mix_raw: *mut u8 = null_mut();
+                            let hr_mix = get_mix_format(ac.0, &mut mix_raw);
+                            if hr_mix < 0 || mix_raw.is_null() {
+                                let _ = tx.send(Err(format_wasapi_hr(hr_mix, mode)));
+                                return;
+                            }
+                            let _mix_guard = CoTaskMemGuard(mix_raw);
+                            let (fmt_info, packing) = match parse_mix_format(mix_raw) {
+                                Ok(parsed) => parsed,
+                                Err(e) => {
+                                    let _ = tx.send(Err(e));
+                                    return;
+                                }
+                            };
+
+                            let mut hr_init = initialize(
+                                ac.0,
+                                AUDCLNT_SHAREMODE_SHARED,
+                                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                0,
+                                0,
+                                mix_raw,
+                                null(),
+                            );
+                            if hr_init < 0 {
+                                let mut def_hns = 100_000i64;
+                                let mut min_hns = 30_000i64;
+                                let _ = get_period(ac.0, &mut def_hns, &mut min_hns);
+                                hr_init = initialize(
+                                    ac.0,
+                                    AUDCLNT_SHAREMODE_SHARED,
+                                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                    def_hns.max(100_000),
+                                    0,
+                                    mix_raw,
+                                    null(),
+                                );
+                            }
+                            if hr_init < 0 {
+                                let _ = tx.send(Err(format_wasapi_hr(hr_init, mode)));
+                                return;
+                            }
+                            (ac, fmt_info, packing)
+                        }
+                        WasapiRenderMode::Exclusive => {
+                            let mut ac = match activate_audio_client(dev.0, &IID_IAUDIO_CLIENT) {
+                                Ok(c) => c,
+                                Err(e) => {
+                                    let _ = tx.send(Err(format_wasapi_hr(e, mode)));
+                                    return;
+                                }
+                            };
+                            let ac_vtbl = *(ac.0 as *const *const usize);
+                            let is_supported: unsafe extern "system" fn(
+                                *mut std::ffi::c_void,
+                                i32,
+                                *const u8,
+                                *mut *mut u8,
+                            ) -> i32 = std::mem::transmute(*ac_vtbl.add(7));
+                            let get_period: unsafe extern "system" fn(*mut std::ffi::c_void, *mut i64, *mut i64) -> i32 =
+                                std::mem::transmute(*ac_vtbl.add(9));
+
+                            let mut def_hns = 100_000i64; // 10 ms default
+                            let mut min_hns = 30_000i64;
+                            let _ = get_period(ac.0, &mut def_hns, &mut min_hns);
+                            let period_hns = def_hns.max(min_hns).max(20_000);
+
+                            let mut candidates = Vec::with_capacity(12);
+                            for sr in [preferred_rate, 48_000, 44_100] {
+                                if sr == 0 || candidates.iter().any(|&(r, _, _)| r == sr) {
+                                    continue;
+                                }
+                                candidates.push((sr, 2u16, 24u16));
+                                candidates.push((sr, 2u16, 16u16));
+                                candidates.push((sr, 1u16, 24u16));
+                                candidates.push((sr, 1u16, 16u16));
+                            }
+                            let mut chosen: Option<(WaveFormatExtensible, WasapiFormatInfo, SamplePacking)> = None;
+                            for (sr, ch, bits) in candidates {
+                                let wf = WaveFormatExtensible::pcm(sr, ch, bits);
+                                let r = is_supported(
+                                    ac.0,
+                                    AUDCLNT_SHAREMODE_EXCLUSIVE,
+                                    &wf as *const _ as *const u8,
+                                    null_mut(),
+                                );
+                                if r == 0 {
+                                    let pack = if bits == 24 { SamplePacking::I24 } else { SamplePacking::I16 };
+                                    chosen = Some((
+                                        wf,
+                                        WasapiFormatInfo {
+                                            sample_rate: sr,
+                                            channels: ch as usize,
+                                        },
+                                        pack,
+                                    ));
+                                    break;
+                                }
+                            }
+                            let Some((wf, fmt_info, packing)) = chosen else {
+                                let _ = tx.send(Err("No supported WASAPI Exclusive PCM format found".into()));
+                                return;
+                            };
+
+                            let initialize: unsafe extern "system" fn(
+                                *mut std::ffi::c_void,
+                                i32,
+                                u32,
+                                i64,
+                                i64,
+                                *const u8,
+                                *const GUID,
+                            ) -> i32 = std::mem::transmute(*ac_vtbl.add(3));
+                            let get_buf_size: unsafe extern "system" fn(*mut std::ffi::c_void, *mut u32) -> i32 =
+                                std::mem::transmute(*ac_vtbl.add(4));
+
+                            let mut hr_init = initialize(
+                                ac.0,
+                                AUDCLNT_SHAREMODE_EXCLUSIVE,
+                                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                period_hns,
+                                period_hns,
+                                &wf as *const _ as *const u8,
+                                null(),
+                            );
+                            if hr_init == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED {
+                                let mut aligned_frames = 0u32;
+                                if get_buf_size(ac.0, &mut aligned_frames) >= 0 && aligned_frames > 0 {
+                                    let aligned_hns = ((10_000_000.0 * aligned_frames as f64
+                                        / fmt_info.sample_rate as f64)
+                                        + 0.5) as i64;
+                                    drop(ac);
+                                    match activate_audio_client(dev.0, &IID_IAUDIO_CLIENT) {
+                                        Ok(fresh) => {
+                                            ac = fresh;
+                                            let vtbl2 = *(ac.0 as *const *const usize);
+                                            let init2: unsafe extern "system" fn(
+                                                *mut std::ffi::c_void,
+                                                i32,
+                                                u32,
+                                                i64,
+                                                i64,
+                                                *const u8,
+                                                *const GUID,
+                                            ) -> i32 = std::mem::transmute(*vtbl2.add(3));
+                                            hr_init = init2(
+                                                ac.0,
+                                                AUDCLNT_SHAREMODE_EXCLUSIVE,
+                                                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                                aligned_hns,
+                                                aligned_hns,
+                                                &wf as *const _ as *const u8,
+                                                null(),
+                                            );
+                                        }
+                                        Err(e) => {
+                                            let _ = tx.send(Err(format_wasapi_hr(e, mode)));
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                            if hr_init < 0 {
+                                let _ = tx.send(Err(format_wasapi_hr(hr_init, mode)));
+                                return;
+                            }
+                            (ac, fmt_info, packing)
+                        }
+                    };
+
+                    // 3. Wire event handle, render client, and pre-fill initial silence buffer
+                    let ac_vtbl = *(ac.0 as *const *const usize);
+                    let get_buf_size: unsafe extern "system" fn(*mut std::ffi::c_void, *mut u32) -> i32 =
+                        std::mem::transmute(*ac_vtbl.add(4));
+                    let get_padding: unsafe extern "system" fn(*mut std::ffi::c_void, *mut u32) -> i32 =
+                        std::mem::transmute(*ac_vtbl.add(6));
+                    let start_fn: unsafe extern "system" fn(*mut std::ffi::c_void) -> i32 =
+                        std::mem::transmute(*ac_vtbl.add(10));
+                    let stop_fn: unsafe extern "system" fn(*mut std::ffi::c_void) -> i32 =
+                        std::mem::transmute(*ac_vtbl.add(11));
+                    let set_ev_fn: unsafe extern "system" fn(*mut std::ffi::c_void, HANDLE) -> i32 =
+                        std::mem::transmute(*ac_vtbl.add(13));
+                    let get_svc_fn: unsafe extern "system" fn(
+                        *mut std::ffi::c_void,
+                        *const GUID,
+                        *mut *mut std::ffi::c_void,
+                    ) -> i32 = std::mem::transmute(*ac_vtbl.add(14));
+
+                    let mut buf_frames = 0u32;
+                    if get_buf_size(ac.0, &mut buf_frames) < 0 || buf_frames == 0 {
+                        let _ = tx.send(Err("WASAPI GetBufferSize failed".into()));
+                        return;
+                    }
+                    if set_ev_fn(ac.0, audio_ev.0) < 0 {
+                        let _ = tx.send(Err("WASAPI SetEventHandle failed".into()));
+                        return;
+                    }
+                    let mut rc_raw: *mut std::ffi::c_void = null_mut();
+                    let hr_svc = get_svc_fn(ac.0, &IID_IAUDIO_RENDER_CLIENT, &mut rc_raw);
+                    if hr_svc < 0 || rc_raw.is_null() {
+                        let _ = tx.send(Err(format_wasapi_hr(hr_svc, mode)));
+                        return;
+                    }
+                    let rc = ComPtr(rc_raw);
+                    let rc_vtbl = *(rc.0 as *const *const usize);
+                    let get_buffer: unsafe extern "system" fn(*mut std::ffi::c_void, u32, *mut *mut u8) -> i32 =
+                        std::mem::transmute(*rc_vtbl.add(3));
+                    let release_buffer: unsafe extern "system" fn(*mut std::ffi::c_void, u32, u32) -> i32 =
+                        std::mem::transmute(*rc_vtbl.add(4));
+
+                    // Build render callback BEFORE Start() so the very first buffer event is never delayed
+                    let mut fill_cb = make_cb(fmt_info.sample_rate, fmt_info.channels);
+
+                    let bytes_per_sample = packing.bytes_per_sample();
+                    let max_samples = buf_frames as usize * fmt_info.channels;
+                    let max_bytes = max_samples * bytes_per_sample;
+                    let mut p_data: *mut u8 = null_mut();
+                    if get_buffer(rc.0, buf_frames, &mut p_data) >= 0 && !p_data.is_null() {
+                        std::ptr::write_bytes(p_data, 0, max_bytes);
+                        let flags = if mode == WasapiRenderMode::SharedCommunications {
+                            AUDCLNT_BUFFERFLAGS_SILENT
+                        } else {
+                            0
+                        };
+                        let _ = release_buffer(rc.0, buf_frames, flags);
+                    }
+                    let hr_start = start_fn(ac.0);
+                    if hr_start < 0 {
+                        drop(rc);
+                        drop(ac);
+                        let _ = tx.send(Err(format_wasapi_hr(hr_start, mode)));
+                        return;
+                    }
+
+                    let _ = tx.send(Ok(fmt_info));
+
+                    let mut f32_buf = vec![0.0f32; max_samples];
+                    let handles = [stop_ev_t.0, audio_ev.0];
+                    while !stop_t.load(Ordering::Acquire) {
+                        let wait = WaitForMultipleObjects(2, handles.as_ptr(), 0, 200);
+                        if wait == 0 || stop_t.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if wait != 1 {
+                            continue;
+                        }
+                        let frames_to_write = match mode {
+                            WasapiRenderMode::SharedCommunications => {
+                                let mut pad = 0u32;
+                                let hr_pad = get_padding(ac.0, &mut pad);
+                                if hr_pad < 0 {
+                                    if !stop_t.load(Ordering::Acquire) {
+                                        on_error(format_wasapi_hr(hr_pad, mode));
+                                    }
+                                    break;
+                                }
+                                let avail = buf_frames.saturating_sub(pad);
+                                if avail == 0 {
+                                    continue;
+                                }
+                                avail
+                            }
+                            WasapiRenderMode::Exclusive => buf_frames,
+                        };
+                        let mut ptr: *mut u8 = null_mut();
+                        let hr_gb = get_buffer(rc.0, frames_to_write, &mut ptr);
+                        if hr_gb == AUDCLNT_E_BUFFER_TOO_LARGE {
+                            continue;
+                        }
+                        if hr_gb < 0 || ptr.is_null() {
+                            if !stop_t.load(Ordering::Acquire) {
+                                on_error(format_wasapi_hr(hr_gb, mode));
+                            }
+                            break;
+                        }
+                        let sample_count = frames_to_write as usize * fmt_info.channels;
+                        let byte_count = sample_count * bytes_per_sample;
+                        let slice = &mut f32_buf[..sample_count];
+                        fill_cb(slice);
+                        let dst = std::slice::from_raw_parts_mut(ptr, byte_count);
+                        packing.pack(slice, dst);
+                        let hr_rb = release_buffer(rc.0, frames_to_write, 0);
+                        if hr_rb < 0 && !stop_t.load(Ordering::Acquire) {
+                            on_error(format_wasapi_hr(hr_rb, mode));
+                            break;
+                        }
+                    }
+                    let _ = stop_fn(ac.0);
+                    // Release COM audio clients BEFORE `audio_ev` closes and BEFORE `CoUninitialize`.
+                    drop(rc);
+                    drop(ac);
+                })
+                .map_err(|e| format!("Could not spawn WASAPI output thread: {e}"))?;
+
+            match rx.recv() {
+                Ok(Ok(format)) => Ok(Self { stop, stop_ev, thread: Some(thread), format, mode }),
+                Ok(Err(e)) => {
+                    let _ = thread.join();
+                    Err(e)
+                }
+                Err(_) => {
+                    let _ = thread.join();
+                    Err("WASAPI output thread exited during setup".into())
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // Windows WASAPI Mic Volume Lock (Anti-AGC Guard via IAudioEndpointVolume)
     // -----------------------------------------------------------------------
     const CLSID_MM_DEVICE_ENUMERATOR: GUID = GUID::from_u128(0xbcde0395_e52f_467c_8e3d_c4579291692e);
@@ -1988,6 +2717,39 @@ mod imp {
         }
     }
 
+    pub fn get_windows_ducking_disabled() -> bool {
+        false
+    }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum WasapiRenderMode {
+        SharedCommunications,
+        Exclusive,
+    }
+    #[derive(Clone, Copy, Debug)]
+    pub struct WasapiFormatInfo {
+        pub sample_rate: u32,
+        pub channels: usize,
+    }
+    pub struct WasapiOutputStream {
+        pub format: WasapiFormatInfo,
+        pub mode: WasapiRenderMode,
+    }
+    impl WasapiOutputStream {
+        pub fn start<F, E>(
+            _cpal_device_id: &str,
+            _preferred_rate: u32,
+            _mode: WasapiRenderMode,
+            _make_cb: F,
+            _on_error: E,
+        ) -> Result<Self, String>
+        where
+            F: FnOnce(u32, usize) -> Box<dyn FnMut(&mut [f32]) + Send> + Send + 'static,
+            E: Fn(String) + Send + 'static,
+        {
+            Err("WASAPI isolated output is only supported on Windows.".into())
+        }
+    }
+
     pub struct SingleInstanceGuard;
     pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
         Some(SingleInstanceGuard)
@@ -2069,9 +2831,10 @@ mod imp {
 pub use imp::{
     acquire_single_instance, apply_aero_glass, boost_audio_thread_priority, clipboard_get_text, clipboard_set_text,
     detect_running_audio_apps, enable_denormals_ftz_daz, fix_endpoint_volume, get_endpoint_volume_info,
-    get_start_with_windows, is_main_window_visible, open_classic_sound_panel, open_folder, open_url,
-    open_windows_sound_settings, poll_hotkey_capture, release_single_instance, set_start_with_windows,
-    wait_for_pid_exit, AudioThreadGuard, MicVolumeWorker, SystemBridge, WinEvent,
+    get_start_with_windows, get_windows_ducking_disabled, is_main_window_visible, open_classic_sound_panel,
+    open_folder, open_url, open_windows_sound_settings, poll_hotkey_capture, release_single_instance,
+    set_start_with_windows, wait_for_pid_exit, AudioThreadGuard, MicVolumeWorker, SystemBridge, WasapiOutputStream,
+    WasapiRenderMode, WinEvent,
 };
 
 #[cfg(test)]
@@ -2116,5 +2879,108 @@ mod tests {
             drop(guard);
         });
         jh.join().expect("pro audio thread should exit cleanly");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_ducking_pref_query_does_not_panic() {
+        let _ = get_windows_ducking_disabled();
+    }
+
+    /// Live hardware verification: renders a quiet 997 Hz test tone through `WasapiOutputStream`
+    /// (`SharedCommunications`) into VB-Audio Virtual Cable and verifies `CABLE Output` receives it
+    /// cleanly with steady callbacks and zero errors. Run manually with `--ignored --nocapture`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn live_wasapi_shared_communications_vbcable_roundtrip() {
+        use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let host = cpal::default_host();
+        let vb_out = host
+            .output_devices()
+            .unwrap()
+            .find(|d| {
+                d.description()
+                    .map(|x| x.name().to_ascii_lowercase().contains("vb-audio"))
+                    .unwrap_or(false)
+            })
+            .expect("VB-Audio Virtual Cable output not found");
+        let vb_out_id = vb_out.id().unwrap().to_string();
+
+        let vb_in = host
+            .input_devices()
+            .unwrap()
+            .find(|d| {
+                d.description()
+                    .map(|x| x.name().to_ascii_lowercase().contains("cable output"))
+                    .unwrap_or(false)
+            })
+            .expect("CABLE Output capture device not found");
+        let in_cfg = vb_in.default_input_config().unwrap();
+        let cap_peak = Arc::new(Mutex::new(0.0f32));
+        let cap_peak_c = cap_peak.clone();
+        let cap_stream = vb_in
+            .build_input_stream(
+                in_cfg.config(),
+                move |data: &[f32], _| {
+                    let pk = data.iter().fold(0.0f32, |a, &x| a.max(x.abs()));
+                    let mut g = cap_peak_c.lock().unwrap();
+                    if pk > *g {
+                        *g = pk;
+                    }
+                },
+                |e| panic!("capture error: {e}"),
+                None,
+            )
+            .unwrap();
+        cap_stream.play().unwrap();
+
+        let cb_count = Arc::new(AtomicU32::new(0));
+        let cb_count_c = cb_count.clone();
+        let err_msg = Arc::new(Mutex::new(None::<String>));
+        let err_msg_c = err_msg.clone();
+
+        let stream = WasapiOutputStream::start(
+            &vb_out_id,
+            48_000,
+            WasapiRenderMode::SharedCommunications,
+            move |sr, ch| {
+                let mut phase = 0.0f64;
+                let step = 2.0 * std::f64::consts::PI * 997.0 / sr as f64;
+                Box::new(move |buf: &mut [f32]| {
+                    cb_count_c.fetch_add(1, Ordering::Relaxed);
+                    for frame in buf.chunks_exact_mut(ch) {
+                        let v = 0.12 * (phase.sin() as f32);
+                        phase += step;
+                        frame.fill(v);
+                    }
+                })
+            },
+            move |e| {
+                *err_msg_c.lock().unwrap() = Some(e);
+            },
+        )
+        .expect("WasapiOutputStream::start(SharedCommunications) should succeed");
+
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        let t_drop = std::time::Instant::now();
+        drop(stream);
+        let drop_ms = t_drop.elapsed().as_millis();
+        drop(cap_stream);
+
+        let calls = cb_count.load(Ordering::Relaxed);
+        let peak = *cap_peak.lock().unwrap();
+        let err = err_msg.lock().unwrap().clone();
+        eprintln!(
+            "LIVE SharedCommunications VB-Cable: calls={calls} cable_out_peak={peak:.4} drop_ms={drop_ms} err={err:?} ducking_disabled={}",
+            get_windows_ducking_disabled()
+        );
+        assert!(err.is_none(), "unexpected render error: {err:?}");
+        assert!(calls >= 15, "expected steady WASAPI events, got only {calls}");
+        assert!(peak > 0.08, "expected CABLE Output to receive ~0.12 sine, got peak={peak}");
+        assert!(drop_ms < 250, "drop took too long: {drop_ms} ms");
     }
 }

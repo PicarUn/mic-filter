@@ -1011,6 +1011,39 @@ pub fn built_in_presets() -> Vec<(&'static str, ChainSettings)> {
 }
 
 /// Everything that gets written to `mic_filter_config.json`.
+/// How Mic Filter isolates its Windows playback stream from Windows 11 Process Loopback
+/// (Discord Whole-Screen Share), preventing friends from hearing your mic twice on stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ScreenShareIsolation {
+    /// Uses Shared Communications mode when Windows audio ducking is set to "Do nothing"
+    /// (coexists with OBS/soundboards and also isolates Monitor); otherwise uses WASAPI
+    /// Exclusive Mode on Virtual Cables so Windows never ducks your games or music.
+    #[default]
+    Auto,
+    /// Shared WASAPI stream using `AudioCategory_Communications`. Invisible to Windows
+    /// Process Loopback while sharing Virtual Cable cleanly with OBS/soundboards.
+    SharedCommunications,
+    /// Hardware-direct WASAPI Exclusive Mode on Virtual Cable outputs. Zero Windows ducking
+    /// and invisible to both Process Loopback and legacy loopback, but prevents other apps
+    /// from sharing the Virtual Cable at the same time.
+    Exclusive,
+    /// Standard shared WASAPI output (no isolation).
+    Off,
+}
+
+impl ScreenShareIsolation {
+    pub const ALL: &'static [Self] = &[Self::Auto, Self::SharedCommunications, Self::Exclusive, Self::Off];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (Recommended)",
+            Self::SharedCommunications => "Shared Isolated (OBS-safe)",
+            Self::Exclusive => "Exclusive (VB-Cable)",
+            Self::Off => "Off (Standard)",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -1022,6 +1055,8 @@ pub struct AppConfig {
     pub monitor_device: Option<String>,
     pub monitor_enabled: bool,
     pub monitor_volume_db: f32,
+    /// Isolate Mic Filter's playback stream from Windows 11 Process Loopback (Discord Whole-Screen Share)
+    pub screen_share_isolation: ScreenShareIsolation,
     /// Which channel of the input to use (None = mix all channels)
     pub input_channel: Option<u16>,
     /// Target output buffer in milliseconds
@@ -1086,6 +1121,7 @@ impl Default for AppConfig {
             monitor_device: None,
             monitor_enabled: false,
             monitor_volume_db: 0.0,
+            screen_share_isolation: ScreenShareIsolation::Auto,
             input_channel: None,
             buffer_ms: 30.0,
             auto_start: false,
@@ -1725,5 +1761,17 @@ mod tests {
         assert_eq!(bad.chain.noise.declick_amount, 1.0);
         assert_eq!(bad.chain.highpass.deplosive_amount, 0.0);
         assert_eq!(bad.chain.deesser.debreath_amount, 0.55);
+    }
+
+    #[test]
+    fn screen_share_isolation_defaults_and_round_trips() {
+        let legacy: AppConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.screen_share_isolation, ScreenShareIsolation::Auto);
+        for &mode in ScreenShareIsolation::ALL {
+            let cfg = AppConfig { screen_share_isolation: mode, ..Default::default() };
+            let json = serde_json::to_string(&cfg).unwrap();
+            let back: AppConfig = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.screen_share_isolation, mode);
+        }
     }
 }

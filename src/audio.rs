@@ -8,7 +8,7 @@
 //!                             └──► monitor_ring ──► resample ──► monitor headphones (Pro Audio)
 
 use crate::dsp::{self, db_to_lin, Chain, DcBlocker, LoudnessMeter, Resampler, BLOCK, DFN3_DELAY, FFT_SIZE, STFT_N};
-use crate::settings::{self, AppConfig, ChainSettings, DenoiserEngine};
+use crate::settings::{self, AppConfig, ChainSettings, DenoiserEngine, ScreenShareIsolation};
 use crate::sys_win;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample};
@@ -843,18 +843,53 @@ fn find_device(host: &cpal::Host, id: Option<&str>, input: bool) -> Result<cpal:
 // ---------------------------------------------------------------------------
 // Engine (main input/output + hot-swappable secondary monitor)
 // ---------------------------------------------------------------------------
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActiveIsolation {
+    None,
+    SharedCommunications,
+    Exclusive,
+}
+
+enum OutputStream {
+    Shared(cpal::Stream),
+    #[allow(dead_code)]
+    Isolated(sys_win::WasapiOutputStream),
+}
+
+impl OutputStream {
+    fn play(&self) -> Result<(), String> {
+        match self {
+            Self::Shared(s) => s.play().map_err(|e| e.to_string()),
+            Self::Isolated(_) => Ok(()),
+        }
+    }
+}
+
+pub fn should_isolate_monitor(mode: ScreenShareIsolation) -> bool {
+    match mode {
+        ScreenShareIsolation::SharedCommunications => true,
+        ScreenShareIsolation::Auto => sys_win::get_windows_ducking_disabled(),
+        ScreenShareIsolation::Exclusive | ScreenShareIsolation::Off => false,
+    }
+}
+
 pub struct Engine {
     input: Option<cpal::Stream>,
     dsp_stop: Arc<AtomicBool>,
     dsp_wake: Arc<sys_win::WinEvent>,
     dsp_thread: Option<std::thread::JoinHandle<()>>,
-    _output: cpal::Stream,
-    monitor: Option<cpal::Stream>,
+    _output: OutputStream,
+    monitor: Option<OutputStream>,
     monitor_dev_id: Option<String>,
+    monitor_isolate_wanted: bool,
     shared: Arc<Shared>,
     pub active_input_id: String,
     pub active_output_id: String,
     pub active_monitor_id: Option<String>,
+    pub output_isolation: ActiveIsolation,
+    pub output_isolation_note: Option<String>,
+    pub windows_ducking_disabled: bool,
+    pub monitor_isolated: bool,
     pub info: String,
     pub monitor_info: Option<String>,
 }
@@ -875,13 +910,17 @@ impl Drop for Engine {
 impl Engine {
     /// Start, stop, or switch the secondary headphone monitor without touching
     /// the main output stream.
-    pub fn sync_monitor(&mut self, enabled: bool, device_id: Option<&str>) -> Result<(), String> {
+    pub fn sync_monitor(&mut self, enabled: bool, device_id: Option<&str>, isolate: bool) -> Result<(), String> {
         if !enabled {
             self.stop_monitor();
             return Ok(());
         }
         let wanted = device_id.map(|s| s.to_string());
-        if self.monitor.is_some() && self.monitor_dev_id == wanted && !self.shared.monitor_failed.load(Ordering::Acquire) {
+        if self.monitor.is_some()
+            && self.monitor_dev_id == wanted
+            && self.monitor_isolate_wanted == isolate
+            && !self.shared.monitor_failed.load(Ordering::Acquire)
+        {
             return Ok(());
         }
         // Close existing monitor stream first
@@ -895,16 +934,16 @@ impl Engine {
         let out_rate = cfg.sample_rate();
         let out_ch = cfg.channels() as usize;
 
-        let player = MonitorPlayer {
-            shared: self.shared.clone(),
-            ring: self.shared.monitor_ring.clone(),
-            channels: out_ch,
-            out_rate,
-            to_output: Resampler::new_adaptive(INTERNAL_RATE, out_rate),
+        let make_monitor_player = |shared: Arc<Shared>, sr: u32, ch: usize| MonitorPlayer {
+            ring: shared.monitor_ring.clone(),
+            last_gain: shared.monitor_gain.load(),
+            shared,
+            channels: ch,
+            out_rate: sr,
+            to_output: Resampler::new_adaptive(INTERNAL_RATE, sr),
             primed: false,
             raw_scratch: Vec::with_capacity(8192),
             resampled: Vec::with_capacity(16_384),
-            last_gain: self.shared.monitor_gain.load(),
             err_smooth: 0.0,
             err_int: 0.0,
             rt_guard: None,
@@ -912,24 +951,57 @@ impl Engine {
             fade_in_rem: 0,
         };
 
-        let oc = cfg.config();
-        let stream = match cfg.sample_format() {
-            SampleFormat::F32 => build_monitor::<f32>(&dev, oc, player),
-            SampleFormat::I16 => build_monitor::<i16>(&dev, oc, player),
-            SampleFormat::I32 => build_monitor::<i32>(&dev, oc, player),
-            SampleFormat::U16 => build_monitor::<u16>(&dev, oc, player),
-            SampleFormat::U8 => build_monitor::<u8>(&dev, oc, player),
-            SampleFormat::F64 => build_monitor::<f64>(&dev, oc, player),
-            f => return Err(format!("Unsupported monitor sample format {f}")),
+        let mut isolated_stream: Option<sys_win::WasapiOutputStream> = None;
+        if isolate {
+            if let Some(ref mon_id) = actual_mon_id {
+                let sh_p = self.shared.clone();
+                let sh_e = self.shared.clone();
+                if let Ok(s) = sys_win::WasapiOutputStream::start(
+                    mon_id,
+                    out_rate,
+                    sys_win::WasapiRenderMode::SharedCommunications,
+                    move |sr, ch| {
+                        let mut p = make_monitor_player(sh_p, sr, ch);
+                        Box::new(move |buf: &mut [f32]| p.fill(buf))
+                    },
+                    move |msg| sh_e.report_monitor_error(format!("Monitor stream error: {msg}")),
+                ) {
+                    isolated_stream = Some(s);
+                }
+            }
         }
-        .map_err(|e| format!("Could not open monitor: {e}"))?;
 
-        stream.play().map_err(|e| format!("Could not start monitor: {e}"))?;
+        let (stream, actual_rate, monitor_isolated) = if let Some(s) = isolated_stream {
+            let sr = s.format.sample_rate;
+            (OutputStream::Isolated(s), sr, true)
+        } else {
+            let player = make_monitor_player(self.shared.clone(), out_rate, out_ch);
+            let oc = cfg.config();
+            let s = match cfg.sample_format() {
+                SampleFormat::F32 => build_monitor::<f32>(&dev, oc, player),
+                SampleFormat::I16 => build_monitor::<i16>(&dev, oc, player),
+                SampleFormat::I32 => build_monitor::<i32>(&dev, oc, player),
+                SampleFormat::U16 => build_monitor::<u16>(&dev, oc, player),
+                SampleFormat::U8 => build_monitor::<u8>(&dev, oc, player),
+                SampleFormat::F64 => build_monitor::<f64>(&dev, oc, player),
+                f => return Err(format!("Unsupported monitor sample format {f}")),
+            }
+            .map_err(|e| format!("Could not open monitor: {e}"))?;
+            s.play().map_err(|e| format!("Could not start monitor: {e}"))?;
+            (OutputStream::Shared(s), out_rate, false)
+        };
+
         let name = dev.description().map(|x| x.name().to_string()).unwrap_or_default();
         self.monitor = Some(stream);
         self.monitor_dev_id = wanted;
+        self.monitor_isolate_wanted = isolate;
+        self.monitor_isolated = monitor_isolated;
         self.active_monitor_id = actual_mon_id;
-        self.monitor_info = Some(format!("{name} ({out_rate} Hz)"));
+        self.monitor_info = Some(if monitor_isolated {
+            format!("{name} ({actual_rate} Hz · Isolated)")
+        } else {
+            format!("{name} ({actual_rate} Hz)")
+        });
         self.shared.monitor_active.store(true, Ordering::Release);
         Ok(())
     }
@@ -938,6 +1010,8 @@ impl Engine {
         self.shared.monitor_active.store(false, Ordering::Release);
         self.monitor = None;
         self.monitor_dev_id = None;
+        self.monitor_isolate_wanted = false;
+        self.monitor_isolated = false;
         self.active_monitor_id = None;
         self.monitor_info = None;
         self.shared.monitor_failed.store(false, Ordering::Release);
@@ -945,9 +1019,9 @@ impl Engine {
     }
 
     /// Force-reopen the monitor stream (used when System default playback device changes).
-    pub fn restart_monitor(&mut self, device_id: Option<&str>) -> Result<(), String> {
+    pub fn restart_monitor(&mut self, device_id: Option<&str>, isolate: bool) -> Result<(), String> {
         self.stop_monitor();
-        self.sync_monitor(true, device_id)
+        self.sync_monitor(true, device_id, isolate)
     }
 }
 
@@ -1626,12 +1700,12 @@ pub fn start(shared: Arc<Shared>, cfg: &AppConfig) -> Result<Engine, String> {
         calib_clip_det: ClipDetector::default(),
         ring: ring.clone(),
     };
-    let player = Player {
-        shared: shared.clone(),
+    let make_player = |shared: Arc<Shared>, ring: Arc<Ring>, sr: u32, ch: usize| Player {
+        shared,
         ring,
-        channels: out_ch,
-        out_rate,
-        to_output: Resampler::new_adaptive(INTERNAL_RATE, out_rate),
+        channels: ch,
+        out_rate: sr,
+        to_output: Resampler::new_adaptive(INTERNAL_RATE, sr),
         primed: false,
         raw_scratch: Vec::with_capacity(8192),
         resampled: Vec::with_capacity(16_384),
@@ -1654,17 +1728,104 @@ pub fn start(shared: Arc<Shared>, cfg: &AppConfig) -> Result<Engine, String> {
     }
     .map_err(|e| format!("Could not open input: {e}"))?;
 
-    let oc = out_cfg.config();
-    let output = match out_cfg.sample_format() {
-        SampleFormat::F32 => build_output::<f32>(&out_dev, oc, player),
-        SampleFormat::I16 => build_output::<i16>(&out_dev, oc, player),
-        SampleFormat::I32 => build_output::<i32>(&out_dev, oc, player),
-        SampleFormat::U16 => build_output::<u16>(&out_dev, oc, player),
-        SampleFormat::U8 => build_output::<u8>(&out_dev, oc, player),
-        SampleFormat::F64 => build_output::<f64>(&out_dev, oc, player),
-        f => return Err(format!("Unsupported output sample format {f}")),
+    let name = |d: &cpal::Device| d.description().map(|x| x.name().to_string()).unwrap_or_default();
+    let in_name = name(&in_dev);
+    let out_name = name(&out_dev);
+    let is_vc = is_virtual_cable_output(&out_name);
+    let ducking_disabled = sys_win::get_windows_ducking_disabled();
+
+    let try_wasapi = |mode: sys_win::WasapiRenderMode| -> Result<sys_win::WasapiOutputStream, String> {
+        let sh_p = shared.clone();
+        let ring_p = ring.clone();
+        let sh_e = shared.clone();
+        sys_win::WasapiOutputStream::start(
+            &active_output_id,
+            out_rate,
+            mode,
+            move |sr, ch| {
+                let mut p = make_player(sh_p, ring_p, sr, ch);
+                Box::new(move |buf: &mut [f32]| p.fill(buf))
+            },
+            move |msg| sh_e.report_error(format!("Output stream error: {msg}")),
+        )
+    };
+
+    let mut isolated_out: Option<sys_win::WasapiOutputStream> = None;
+    let mut output_isolation_note: Option<String> = None;
+
+    match cfg.screen_share_isolation {
+        ScreenShareIsolation::Off => {}
+        ScreenShareIsolation::Auto => {
+            if ducking_disabled {
+                match try_wasapi(sys_win::WasapiRenderMode::SharedCommunications) {
+                    Ok(s) => isolated_out = Some(s),
+                    Err(e1) => {
+                        if is_vc {
+                            match try_wasapi(sys_win::WasapiRenderMode::Exclusive) {
+                                Ok(s) => isolated_out = Some(s),
+                                Err(e2) => {
+                                    output_isolation_note =
+                                        Some(format!("Screen-share isolation fell back to standard mode ({e1}; {e2})"));
+                                }
+                            }
+                        } else {
+                            output_isolation_note = Some(format!("Screen-share isolation unavailable ({e1})"));
+                        }
+                    }
+                }
+            } else if is_vc {
+                match try_wasapi(sys_win::WasapiRenderMode::Exclusive) {
+                    Ok(s) => isolated_out = Some(s),
+                    Err(e) => {
+                        output_isolation_note = Some(format!(
+                            "{e}. Set Windows Sound Panel → Communications → \"Do nothing\" for OBS-safe Shared Isolated mode, or enable Exclusive Mode on VB-Cable."
+                        ));
+                    }
+                }
+            }
+        }
+        ScreenShareIsolation::SharedCommunications => match try_wasapi(sys_win::WasapiRenderMode::SharedCommunications) {
+            Ok(s) => isolated_out = Some(s),
+            Err(e) => output_isolation_note = Some(e),
+        },
+        ScreenShareIsolation::Exclusive => {
+            if is_vc {
+                match try_wasapi(sys_win::WasapiRenderMode::Exclusive) {
+                    Ok(s) => isolated_out = Some(s),
+                    Err(e) => output_isolation_note = Some(e),
+                }
+            } else {
+                output_isolation_note = Some(
+                    "Exclusive Mode is limited to Virtual Cable outputs so your desktop speakers and games aren't muted."
+                        .into(),
+                );
+            }
+        }
     }
-    .map_err(|e| format!("Could not open output: {e}"))?;
+
+    let (output, output_isolation, actual_out_rate, actual_out_ch) = if let Some(s) = isolated_out {
+        let iso = match s.mode {
+            sys_win::WasapiRenderMode::SharedCommunications => ActiveIsolation::SharedCommunications,
+            sys_win::WasapiRenderMode::Exclusive => ActiveIsolation::Exclusive,
+        };
+        let sr = s.format.sample_rate;
+        let ch = s.format.channels;
+        (OutputStream::Isolated(s), iso, sr, ch)
+    } else {
+        let player = make_player(shared.clone(), ring, out_rate, out_ch);
+        let oc = out_cfg.config();
+        let s = match out_cfg.sample_format() {
+            SampleFormat::F32 => build_output::<f32>(&out_dev, oc, player),
+            SampleFormat::I16 => build_output::<i16>(&out_dev, oc, player),
+            SampleFormat::I32 => build_output::<i32>(&out_dev, oc, player),
+            SampleFormat::U16 => build_output::<u16>(&out_dev, oc, player),
+            SampleFormat::U8 => build_output::<u8>(&out_dev, oc, player),
+            SampleFormat::F64 => build_output::<f64>(&out_dev, oc, player),
+            f => return Err(format!("Unsupported output sample format {f}")),
+        }
+        .map_err(|e| format!("Could not open output: {e}"))?;
+        (OutputStream::Shared(s), ActiveIsolation::None, out_rate, out_ch)
+    };
 
     let stop_flag = dsp_stop.clone();
     let wake_flag = dsp_wake.clone();
@@ -1673,15 +1834,14 @@ pub fn start(shared: Arc<Shared>, cfg: &AppConfig) -> Result<Engine, String> {
         .spawn(move || processor.run_worker(stop_flag, wake_flag))
         .map_err(|e| format!("Could not start DSP thread: {e}"))?;
 
-    let name = |d: &cpal::Device| d.description().map(|x| x.name().to_string()).unwrap_or_default();
+    let iso_tag = match output_isolation {
+        ActiveIsolation::SharedCommunications => " · Isolated",
+        ActiveIsolation::Exclusive => " · Exclusive",
+        ActiveIsolation::None => "",
+    };
     let info = format!(
-        "{} ({} Hz, {} ch)  →  {} ({} Hz, {} ch)",
-        name(&in_dev),
-        in_rate,
-        in_ch,
-        name(&out_dev),
-        out_rate,
-        out_ch
+        "{} ({} Hz, {} ch)  →  {} ({} Hz, {} ch{})",
+        in_name, in_rate, in_ch, out_name, actual_out_rate, actual_out_ch, iso_tag
     );
     let mut engine = Engine {
         input: Some(input),
@@ -1691,10 +1851,15 @@ pub fn start(shared: Arc<Shared>, cfg: &AppConfig) -> Result<Engine, String> {
         _output: output,
         monitor: None,
         monitor_dev_id: None,
+        monitor_isolate_wanted: false,
         shared,
         active_input_id,
         active_output_id,
         active_monitor_id: None,
+        output_isolation,
+        output_isolation_note,
+        windows_ducking_disabled: ducking_disabled,
+        monitor_isolated: false,
         info,
         monitor_info: None,
     };
@@ -1711,7 +1876,8 @@ pub fn start(shared: Arc<Shared>, cfg: &AppConfig) -> Result<Engine, String> {
         .map_err(|e| format!("Could not start output: {e}"))?;
 
     if cfg.monitor_enabled {
-        if let Err(e) = engine.sync_monitor(true, cfg.monitor_device.as_deref()) {
+        let iso_mon = should_isolate_monitor(cfg.screen_share_isolation);
+        if let Err(e) = engine.sync_monitor(true, cfg.monitor_device.as_deref(), iso_mon) {
             engine.shared.report_monitor_error(e);
         }
     }

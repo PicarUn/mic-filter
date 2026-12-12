@@ -2,7 +2,7 @@
 //! full-panel live visualizers, Auto-Calibrate, dual Peak+RMS meters,
 //! and interactive EQ / Sibilance / Dynamics graphs.
 
-use crate::audio::{self, ChimeKind, DeviceEntry, Engine, RecMode, Shared, MAX_RECORD_SECS};
+use crate::audio::{self, ActiveIsolation, ChimeKind, DeviceEntry, Engine, RecMode, Shared, MAX_RECORD_SECS};
 use crate::dsp::{self, db_to_lin, lin_to_db, SpectrumAnalyzer, FFT_SIZE, SAMPLE_RATE};
 use crate::settings::*;
 use crate::sys_win::{self, SysEvent, SystemBridge, TrayState};
@@ -1036,6 +1036,71 @@ impl MicFilterApp {
             }
         }
 
+        // 3b. Discord Whole-Screen Share Isolation Check
+        if let Some(ref eng) = self.engine {
+            match eng.output_isolation {
+                ActiveIsolation::SharedCommunications => {
+                    if eng.windows_ducking_disabled {
+                        items.push(DiagItem {
+                            title: "Screen-Share Isolation Active (Shared · OBS-safe)".into(),
+                            detail: "Mic Filter outputs in isolated Shared Communications mode so Discord Whole-Screen Share will not echo your mic while OBS and soundboards can still share VB-Cable.".into(),
+                            severity: DiagSeverity::Ok,
+                            action: DiagAction::None,
+                            action_label: String::new(),
+                        });
+                    } else {
+                        items.push(DiagItem {
+                            title: "Screen-Share Isolated, but Windows Ducking is Enabled".into(),
+                            detail: "Shared Isolated mode is active, but Windows Sound Panel → Communications is not set to \"Do nothing\" (other apps may drop in volume). Set Communications to \"Do nothing\" or switch isolation to Auto.".into(),
+                            severity: DiagSeverity::Warn,
+                            action: DiagAction::OpenClassicSound,
+                            action_label: "Open Sound Panel".into(),
+                        });
+                    }
+                }
+                ActiveIsolation::Exclusive => {
+                    items.push(DiagItem {
+                        title: "Screen-Share Isolation Active (WASAPI Exclusive)".into(),
+                        detail: "VB-Cable is running in WASAPI Exclusive Mode so Discord Whole-Screen Share cannot capture your mic output (and Windows never ducks other apps).".into(),
+                        severity: DiagSeverity::Ok,
+                        action: DiagAction::None,
+                        action_label: String::new(),
+                    });
+                }
+                ActiveIsolation::None => {
+                    if let Some(ref note) = eng.output_isolation_note {
+                        items.push(DiagItem {
+                            title: "Screen-Share Isolation Fell Back to Standard".into(),
+                            detail: note.clone(),
+                            severity: DiagSeverity::Warn,
+                            action: DiagAction::OpenClassicSound,
+                            action_label: "Open Sound Panel".into(),
+                        });
+                    } else if routing_to_cable {
+                        items.push(DiagItem {
+                            title: "Screen-Share Isolation Disabled".into(),
+                            detail: "Discord Whole-Screen Share (Windows 11 Process Loopback) may pick up your mic output on VB-Cable. Set Screen-share isolation to Auto in Devices.".into(),
+                            severity: DiagSeverity::Warn,
+                            action: DiagAction::None,
+                            action_label: String::new(),
+                        });
+                    }
+                }
+            }
+        }
+        if self.config.monitor_enabled && mon_dev.as_ref().is_some_and(|d| d.is_default) {
+            let mon_iso = self.engine.as_ref().is_some_and(|e| e.monitor_isolated);
+            if !mon_iso {
+                items.push(DiagItem {
+                    title: "Headphone Monitor Uses Default Speakers".into(),
+                    detail: "Monitor is active on your default Windows playback device, so screen shares or desktop recorders can pick up your monitored voice. Turn Monitor off while streaming or pick a separate headphone output.".into(),
+                    severity: DiagSeverity::Warn,
+                    action: DiagAction::None,
+                    action_label: String::new(),
+                });
+            }
+        }
+
         // 4. Running VoIP / Streaming / Competing DSP App Check
         let running_apps = sys_win::detect_running_audio_apps();
         if running_apps.is_empty() {
@@ -1394,8 +1459,9 @@ impl MicFilterApp {
             && def_out.is_some()
             && def_out != eng.active_monitor_id;
         if need_mon {
+            let iso_mon = audio::should_isolate_monitor(self.config.screen_share_isolation);
             if let Some(eng) = self.engine.as_mut() {
-                if eng.restart_monitor(None).is_ok() && notify_switch {
+                if eng.restart_monitor(None, iso_mon).is_ok() && notify_switch {
                     self.show_notice("Monitor followed new Windows default output.");
                 }
             }
@@ -1730,8 +1796,9 @@ impl MicFilterApp {
     fn sync_monitor_live(&mut self) {
         self.next_monitor_reconnect = None;
         self.shared.monitor_gain.store(db_to_lin(self.config.monitor_volume_db));
+        let iso_mon = audio::should_isolate_monitor(self.config.screen_share_isolation);
         if let Some(eng) = self.engine.as_mut() {
-            if let Err(e) = eng.sync_monitor(self.config.monitor_enabled, self.config.monitor_device.as_deref()) {
+            if let Err(e) = eng.sync_monitor(self.config.monitor_enabled, self.config.monitor_device.as_deref(), iso_mon) {
                 self.error = Some(e);
                 if self.config.auto_reconnect && self.config.monitor_enabled {
                     self.next_monitor_reconnect = Some(Instant::now() + Duration::from_millis(1500));
@@ -2028,7 +2095,8 @@ impl MicFilterApp {
                     let (i, o) = audio::list_devices();
                     self.inputs = i;
                     self.outputs = o;
-                    match eng.sync_monitor(true, self.config.monitor_device.as_deref()) {
+                    let iso_mon = audio::should_isolate_monitor(self.config.screen_share_isolation);
+                    match eng.sync_monitor(true, self.config.monitor_device.as_deref(), iso_mon) {
                         Ok(()) => {
                             self.next_monitor_reconnect = None;
                             self.error = None;
@@ -3330,6 +3398,61 @@ impl MicFilterApp {
                         ui.set_width((ui.available_width() - 4.0).max(160.0));
                         ui.label(RichText::new("Target output (VB-Cable / speakers):").color(th.text_muted).size(11.5));
                         restart |= device_combo(ui, "out_dev", &mut self.config.output_device, &self.outputs);
+
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Screen-share isolation:").color(th.text_muted).size(11.0))
+                                .on_hover_text(
+                                    "Prevents Discord Whole-Screen Share (Windows 11 Process Loopback) from echoing your mic output.\n\
+                                     • Auto: uses OBS-safe Shared Isolated mode when Windows ducking is 'Do nothing', else Exclusive on Virtual Cables.\n\
+                                     • Shared Isolated: coexists with OBS & soundboards on VB-Cable and isolates Monitor too.\n\
+                                     • Exclusive: locks VB-Cable directly (zero Windows ducking, blocks sharing VB-Cable).\n\
+                                     • Off: standard shared output.",
+                                );
+                            let prev_iso = self.config.screen_share_isolation;
+                            egui::ComboBox::from_id_salt("screen_share_iso")
+                                .width((ui.available_width() - 6.0).max(120.0))
+                                .selected_text(self.config.screen_share_isolation.label())
+                                .show_ui(ui, |ui| {
+                                    for &mode in ScreenShareIsolation::ALL {
+                                        ui.selectable_value(&mut self.config.screen_share_isolation, mode, mode.label());
+                                    }
+                                });
+                            if self.config.screen_share_isolation != prev_iso {
+                                restart = true;
+                            }
+                        });
+                        if let Some(ref eng) = self.engine {
+                            match eng.output_isolation {
+                                ActiveIsolation::SharedCommunications => {
+                                    if eng.windows_ducking_disabled {
+                                        ui.label(
+                                            RichText::new("Active: Shared Isolated (hidden from screen share · OBS-safe)")
+                                                .color(th.ok_text)
+                                                .size(10.5),
+                                        );
+                                    } else {
+                                        ui.label(
+                                            RichText::new("Active: Shared Isolated (tip: set Windows Sound → Communications → Do nothing)")
+                                                .color(th.warn_text)
+                                                .size(10.5),
+                                        );
+                                    }
+                                }
+                                ActiveIsolation::Exclusive => {
+                                    ui.label(
+                                        RichText::new("Active: WASAPI Exclusive on Virtual Cable (hidden from screen share)")
+                                            .color(th.ok_text)
+                                            .size(10.5),
+                                    );
+                                }
+                                ActiveIsolation::None => {
+                                    if let Some(ref note) = eng.output_isolation_note {
+                                        ui.label(RichText::new(note).color(th.warn_text).size(10.5));
+                                    }
+                                }
+                            }
+                        }
 
                         ui.add_space(5.0);
                         let before = self.config.monitor_enabled;
