@@ -683,6 +683,7 @@ pub struct MicFilterApp {
     last_mini_slim: bool,
     osd_click_through_applied: Option<bool>,
     osd_init_frames: u8,
+    osd_reset_pos: bool,
     // Mic-Check waveform scrubber state
     rec_wave_peaks: Vec<f32>,
     rec_wave_dur_ms: u32,
@@ -913,6 +914,7 @@ impl MicFilterApp {
             last_mini_slim: false,
             osd_click_through_applied: None,
             osd_init_frames: 0,
+            osd_reset_pos: false,
             rec_wave_peaks: Vec::new(),
             rec_wave_dur_ms: 0,
             dragging_loop_handle: None,
@@ -1571,36 +1573,75 @@ impl MicFilterApp {
         }
     }
 
-    fn maybe_apply_mic_profile(&mut self) {
-        if !self.config.auto_switch_profiles || self.config.device_profiles.is_empty() {
-            return;
-        }
-        let cur_name = self
-            .engine
-            .as_ref()
-            .map(|e| e.active_input_name.clone())
-            .or_else(|| self.resolved_input_entry().map(|d| d.name.clone()));
-        let Some(name) = cur_name else {
-            return;
+    fn expected_input_device_name(&self) -> Option<String> {
+        let find_by = |id: Option<&str>, name: Option<&str>| -> Option<String> {
+            if let Some(id) = id {
+                if let Some(d) = self.inputs.iter().find(|d| d.id == id) {
+                    return Some(d.name.clone());
+                }
+            }
+            if let Some(n) = name.filter(|s| !s.trim().is_empty()) {
+                if let Some(d) = self.inputs.iter().find(|d| d.name.eq_ignore_ascii_case(n)) {
+                    return Some(d.name.clone());
+                }
+            }
+            None
         };
-        if self.last_profile_mic_name.as_deref() == Some(name.as_str()) {
-            return;
+        if self.config.input_device.is_some()
+            || self
+                .config
+                .input_device_name
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+        {
+            if let Some(primary) = find_by(
+                self.config.input_device.as_deref(),
+                self.config.input_device_name.as_deref(),
+            ) {
+                return Some(primary);
+            }
+            if self.config.failover_input_device.is_some()
+                || self
+                    .config
+                    .failover_input_device_name
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+            {
+                return find_by(
+                    self.config.failover_input_device.as_deref(),
+                    self.config.failover_input_device_name.as_deref(),
+                );
+            }
+            None
+        } else {
+            self.inputs.iter().find(|d| d.is_default).map(|d| d.name.clone())
         }
-        self.last_profile_mic_name = Some(name.clone());
+    }
+
+    /// Applies any matching Per-Mic `DeviceProfile` for `name` (deduplicated via
+    /// `self.last_profile_mic_name`). Returns `true` if `self.config.input_channel` changed.
+    fn apply_mic_profile_for(&mut self, name: &str) -> bool {
+        if !self.config.auto_switch_profiles || self.config.device_profiles.is_empty() {
+            return false;
+        }
+        if self.last_profile_mic_name.as_deref() == Some(name) {
+            return false;
+        }
+        self.last_profile_mic_name = Some(name.to_string());
         let found = self
             .config
             .device_profiles
             .iter()
-            .find(|p| p.device_name.eq_ignore_ascii_case(&name))
+            .find(|p| p.device_name.eq_ignore_ascii_case(name))
             .cloned();
+        let mut channel_changed = false;
         if let Some(prof) = found {
             if !prof.preset_name.is_empty() && prof.preset_name != self.preset_sel {
                 self.load_preset_by_name(&prof.preset_name);
             }
-            if let Some(ch) = prof.input_channel {
-                if self.config.input_channel != Some(ch) {
-                    self.config.input_channel = Some(ch);
-                }
+            if self.config.input_channel != prof.input_channel {
+                self.config.input_channel = prof.input_channel;
+                channel_changed = true;
             }
             if let Some(pct) = prof.mic_vol_lock_pct {
                 self.config.mic_vol_lock_pct = pct.clamp(1.0, 100.0);
@@ -1614,6 +1655,24 @@ impl MicFilterApp {
             }
             self.show_notice(format!("Applied mic profile \"{}\" for {}", prof.preset_name, name));
         }
+        channel_changed
+    }
+
+    /// Resolves and applies any matching Per-Mic `DeviceProfile` BEFORE `audio::start()` so
+    /// `input_channel` takes effect on the live `CaptureIngest` stream. If `audio::start()` falls
+    /// back to a failover mic whose profile changes `input_channel`, restarts the stream once
+    /// (guarded against infinite loops).
+    fn start_engine_with_mic_profile(&mut self) -> Result<Engine, String> {
+        if let Some(expected_name) = self.expected_input_device_name() {
+            self.apply_mic_profile_for(&expected_name);
+        }
+        let eng = audio::start(self.shared.clone(), &self.config)?;
+        let active_name = eng.active_input_name.clone();
+        if self.apply_mic_profile_for(&active_name) {
+            drop(eng);
+            return audio::start(self.shared.clone(), &self.config);
+        }
+        Ok(eng)
     }
 
     fn poll_app_profiles(&mut self) {
@@ -2146,14 +2205,13 @@ impl MicFilterApp {
         self.sync_device_names();
         self.shared.buffer_ms.store(self.config.buffer_ms);
         self.shared.monitor_gain.store(db_to_lin(self.config.monitor_volume_db));
-        match audio::start(self.shared.clone(), &self.config) {
+        match self.start_engine_with_mic_profile() {
             Ok(e) => {
                 self.status = e.info.clone();
                 self.error = None;
                 self.last_in_frames = self.shared.input_frames_count();
                 self.last_in_frames_at = Instant::now();
                 self.engine = Some(e);
-                self.maybe_apply_mic_profile();
             }
             Err(e) => {
                 self.status = "Stopped".into();
@@ -2707,7 +2765,7 @@ impl MicFilterApp {
                         self.status = "Blocked — feedback loop detected".into();
                         self.error = Some("Feedback loop prevented: CABLE Output cannot be routed back into VB-Audio Virtual Cable.".into());
                     } else {
-                        match audio::start(self.shared.clone(), &self.config) {
+                        match self.start_engine_with_mic_profile() {
                             Ok(e) => {
                                 self.status = e.info.clone();
                                 self.error = None;
@@ -2719,7 +2777,6 @@ impl MicFilterApp {
                                 self.last_in_frames_at = Instant::now();
                                 self.engine = Some(e);
                                 self.next_reconnect = None;
-                                self.maybe_apply_mic_profile();
                             }
                             Err(e) => {
                                 self.status = "Reconnecting…".into();
@@ -5127,6 +5184,7 @@ impl MicFilterApp {
                     .on_hover_text("Uncheck briefly to drag the OSD pill to any corner of your screen, then re-check to pass clicks through to games.");
                 if ui.small_button("Reset Pos").clicked() {
                     self.config.osd_pos = None;
+                    self.osd_reset_pos = true;
                 }
             });
         }
@@ -6238,6 +6296,7 @@ impl MicFilterApp {
                                 }
                                 row(ui, "Whine notches", |ui| {
                                     for (idx, hz) in c.highpass.whine_notches_hz.iter_mut().enumerate() {
+                                        let prev = *hz;
                                         let r = ui
                                             .add(
                                                 egui::DragValue::new(hz)
@@ -6248,7 +6307,11 @@ impl MicFilterApp {
                                             )
                                             .on_hover_text(format!("Surgical Q=18 zero-latency tonal whine notch #{} (0 Hz = Off; 200–12000 Hz active)", idx + 1));
                                         if r.changed() && *hz > 0.0 && *hz < 200.0 {
-                                            *hz = 0.0;
+                                            if prev <= 0.0 {
+                                                *hz = 200.0;
+                                            } else {
+                                                *hz = 0.0;
+                                            }
                                         }
                                     }
                                     if c.highpass.whine_notches_hz.iter().any(|&f| f > 0.0)
@@ -6617,17 +6680,60 @@ impl MicFilterApp {
                                     slider_def(ui, "Release", &mut c.compressor.release_ms, 10.0..=1000.0, " ms", true, defs.compressor.release_ms, "How quickly gain recovers after a loud syllable.");
                                     pct_slider_def(ui, "RMS / Opto blend", &mut c.compressor.rms_mix, defs.compressor.rms_mix, "0% = snappy peak detector; 100% = smooth 25 ms RMS/opto vocal leveling.");
                                     pct_slider_def(ui, "Parallel mix", &mut c.compressor.wet_mix, defs.compressor.wet_mix, "100% = full compression; 60–85% blends dry vocal punch back in (parallel compression).");
+                                    let eff_makeup = dsp::compressor_effective_makeup_db(&c.compressor);
                                     row(ui, "Auto-makeup", |ui| {
-                                        let eff_makeup = dsp::compressor_effective_makeup_db(&c.compressor);
+                                        let auto_label = if c.compressor.auto_makeup {
+                                            format!("Auto (+{eff_makeup:.1} dB active)")
+                                        } else {
+                                            "Auto (off — using manual makeup)".to_string()
+                                        };
                                         aero_toggle_switch(
                                             ui,
                                             &mut c.compressor.auto_makeup,
-                                            &format!("Auto (+{eff_makeup:.1} dB total)"),
+                                            &auto_label,
                                             false,
-                                            Some("Analytically compensates for compression attenuation (capped at +12 dB) so turning Threshold or Ratio down stays loudness-matched."),
+                                            Some("Automatically computes makeup gain from Threshold & Ratio (capped at +12 dB), replacing manual Makeup gain while enabled."),
                                         );
                                     });
-                                    slider_def(ui, "Makeup gain", &mut c.compressor.makeup_db, 0.0..=24.0, " dB", false, defs.compressor.makeup_db, "Manual post-compressor output boost (adds on top of Auto-makeup when enabled).");
+                                    let auto_on = c.compressor.auto_makeup;
+                                    let makeup_tip = if auto_on {
+                                        format!(
+                                            "Disabled while Auto-makeup is ON (Auto-makeup computes +{eff_makeup:.1} dB automatically). Turn Auto-makeup OFF to adjust manual makeup gain."
+                                        )
+                                    } else {
+                                        "Manual post-compressor output boost (active when Auto-makeup is OFF; Auto-makeup computes makeup gain automatically when enabled).".to_string()
+                                    };
+                                    let th = pal(ui);
+                                    let modified = !auto_on && (c.compressor.makeup_db - defs.compressor.makeup_db).abs() > 0.05;
+                                    let lbl_txt = if auto_on {
+                                        RichText::new("Makeup gain").color(th.text_muted)
+                                    } else if modified {
+                                        RichText::new("• Makeup gain").color(th.heading)
+                                    } else {
+                                        RichText::new("Makeup gain").color(th.text)
+                                    };
+                                    ui.label(lbl_txt).on_hover_text(if modified {
+                                        format!("{makeup_tip}\nModified from default ({:.1} dB) — double-click slider to reset.", defs.compressor.makeup_db)
+                                    } else {
+                                        makeup_tip.clone()
+                                    });
+                                    let mut shown_makeup = if auto_on { eff_makeup } else { c.compressor.makeup_db };
+                                    let resp = ui
+                                        .add_enabled(
+                                            !auto_on,
+                                            egui::Slider::new(&mut shown_makeup, 0.0..=24.0)
+                                                .suffix(" dB")
+                                                .max_decimals(1),
+                                        )
+                                        .on_disabled_hover_text(makeup_tip.clone())
+                                        .on_hover_text(format!("{makeup_tip}\n(Double-click to reset to {:.1} dB)", defs.compressor.makeup_db));
+                                    if !auto_on {
+                                        c.compressor.makeup_db = shown_makeup;
+                                        if resp.double_clicked() {
+                                            c.compressor.makeup_db = defs.compressor.makeup_db;
+                                        }
+                                    }
+                                    ui.end_row();
                                 });
                                 ui.add_space(8.0);
                                 win7_gr_bar(ui, m.compressor, 24.0, mstyle);
@@ -7100,6 +7206,10 @@ impl MicFilterApp {
         let (glass_rgb, glass_op, glass_sheen) = self.glass_style();
         let dark = self.config.dark_mode;
 
+        let default_pos = pos2(24.0, 24.0);
+        let reset_pos = self.osd_reset_pos;
+        let need_ct_update = self.osd_click_through_applied != Some(click_through) || self.osd_init_frames < 4;
+
         let mut vb = egui::ViewportBuilder::default()
             .with_title("Mic Filter OSD")
             .with_decorations(false)
@@ -7107,17 +7217,26 @@ impl MicFilterApp {
             .with_always_on_top()
             .with_taskbar(false)
             .with_resizable(false)
+            .with_mouse_passthrough(click_through)
             .with_inner_size([178.0, 34.0]);
         if let Some([x, y]) = self.config.osd_pos {
             if x.is_finite() && y.is_finite() && x > -4000.0 && x < 7000.0 && y > -4000.0 && y < 4000.0 {
                 vb = vb.with_position([x, y]);
             }
+        } else {
+            vb = vb.with_position([default_pos.x, default_pos.y]);
         }
 
         let mut new_pos: Option<[f32; 2]> = None;
         ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("mic_filter_osd"), vb, |ui, _class| {
             let vctx = ui.ctx().clone();
-            if !click_through {
+            if need_ct_update {
+                vctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(click_through));
+            }
+            if reset_pos {
+                vctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(default_pos));
+            }
+            if !click_through && !reset_pos {
                 vctx.input(|i| {
                     if let Some(r) = i.viewport().outer_rect {
                         let p = [r.min.x.round(), r.min.y.round()];
@@ -7181,12 +7300,15 @@ impl MicFilterApp {
                 });
         });
 
-        if let Some(pos) = new_pos {
+        if reset_pos {
+            self.osd_reset_pos = false;
+            self.config.osd_pos = None;
+        } else if let Some(pos) = new_pos {
             if self.config.osd_pos != Some(pos) {
                 self.config.osd_pos = Some(pos);
             }
         }
-        if self.osd_click_through_applied != Some(click_through) || self.osd_init_frames < 4 {
+        if need_ct_update {
             if sys_win::set_window_click_through("Mic Filter OSD", click_through) {
                 self.osd_click_through_applied = Some(click_through);
             }
@@ -8435,6 +8557,7 @@ impl eframe::App for MicFilterApp {
         } else {
             self.osd_click_through_applied = None;
             self.osd_init_frames = 0;
+            self.osd_reset_pos = false;
         }
 
         // On Windows, eframe still calls App::ui() on hidden/minimized ticks; skip full UI layout & GPU work when invisible.
@@ -10215,22 +10338,60 @@ fn deesser_spectrum_plot(ui: &mut Ui, de: &mut DeEsserSettings, pre_spec: &Spect
         (-72.0 + frac * 72.0).clamp(-60.0, 0.0)
     };
 
-    // 2D direct manipulation: drag horizontally for center freq, vertically for threshold!
+    // Direct manipulation: drag red threshold line vertically for threshold only;
+    // drag anywhere else horizontally for center frequency without jumping threshold.
     let ty_cur = y_of(de.threshold_db);
-    if resp.dragged() || resp.clicked() {
+    let drag_mode_id = resp.id.with("deesser_drag_mode");
+    // 0 = none, 1 = threshold (vertical only), 2 = freq (horizontal only)
+    let mut drag_mode: u8 = ui.ctx().data(|d| d.get_temp::<u8>(drag_mode_id).unwrap_or(0));
+    if resp.drag_started() {
+        let start_pos = ui
+            .ctx()
+            .input(|i| i.pointer.press_origin())
+            .or_else(|| ui.ctx().pointer_interact_pos());
+        drag_mode = if start_pos.is_some_and(|p| (p.y - ty_cur).abs() < 10.0) {
+            1
+        } else {
+            2
+        };
+        ui.ctx().data_mut(|d| d.insert_temp(drag_mode_id, drag_mode));
+    }
+    if resp.dragged() {
         if let Some(pos) = ui.ctx().pointer_interact_pos() {
-            if resp.dragged() || rect.contains(pos) {
-                de.freq = f_of(pos.x).clamp(2000.0, 12000.0);
-                de.threshold_db = (db_of(pos.y) * 2.0).round() * 0.5;
+            match drag_mode {
+                1 => {
+                    de.threshold_db = (db_of(pos.y) * 2.0).round() * 0.5;
+                }
+                _ => {
+                    de.freq = f_of(pos.x).clamp(2000.0, 12000.0);
+                }
+            }
+        }
+    } else if resp.clicked() {
+        if let Some(pos) = ui.ctx().pointer_interact_pos() {
+            if rect.contains(pos) {
+                if (pos.y - ty_cur).abs() < 10.0 {
+                    de.threshold_db = (db_of(pos.y) * 2.0).round() * 0.5;
+                } else {
+                    de.freq = f_of(pos.x).clamp(2000.0, 12000.0);
+                }
             }
         }
     }
-    if resp.hovered() {
+    if resp.drag_stopped() {
+        drag_mode = 0;
+        ui.ctx().data_mut(|d| d.remove_temp::<u8>(drag_mode_id));
+    }
+    if drag_mode == 1 {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+    } else if drag_mode == 2 {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    } else if resp.hovered() {
         if let Some(pos) = ui.ctx().pointer_latest_pos() {
-            if (pos.y - ty_cur).abs() <= 10.0 {
+            if (pos.y - ty_cur).abs() < 10.0 {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
             } else {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
             }
         }
     }
