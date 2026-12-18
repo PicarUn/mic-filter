@@ -6,24 +6,30 @@
 //! and applies updates via atomic same-directory rename-swap without UAC or batch scripts.
 
 use eframe::egui;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
-use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const RELEASES_PAGE_URL: &str = "https://github.com/PicarUn/mic-filter/releases";
 const LATEST_API_URL: &str = "https://api.github.com/repos/PicarUn/mic-filter/releases/latest";
+const ETAG_CACHE_FILENAME: &str = "update_etag.json";
+const MAX_ETAG_BYTES: usize = 256;
 const MAX_JSON_BYTES: u64 = 512 * 1024;
 const MAX_EXE_BYTES: u64 = 128 * 1024 * 1024;
 const MIN_EXE_BYTES: u64 = 512 * 1024;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Default interval between background tray update checks for long-running sessions.
+#[allow(dead_code)]
+pub const PERIODIC_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleaseInfo {
     pub tag: String,
     pub version: String,
@@ -238,25 +244,211 @@ pub fn backup_exe_path(current_exe: &Path) -> PathBuf {
     append_suffix(current_exe, ".old")
 }
 
-/// Remove any leftover `.old` executable from a previous self-update (and stale `.new`/`.part` downloads).
-pub fn cleanup_old_binary_on_startup() {
-    let Ok(cur) = std::env::current_exe() else {
+/// Fallback staging directory used when the install directory (e.g. `Program Files`) is read-only.
+pub fn fallback_updates_dir() -> PathBuf {
+    crate::settings::data_dir().join("updates")
+}
+
+fn sanitize_version_for_filename(version: &str) -> String {
+    let cleaned: String = version
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect();
+    let trimmed = cleaned.trim_matches(['.', '-']);
+    if trimmed.is_empty() {
+        "update".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Staging file path inside `updates_dir` when the executable's install folder is not writable.
+pub fn fallback_staged_exe_path(updates_dir: &Path, version: &str) -> PathBuf {
+    updates_dir.join(format!("MicFilter-v{}.exe", sanitize_version_for_filename(version)))
+}
+
+fn probe_dir_writable(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let probe = dir.join(format!(".mic_filter_write_probe_{}_{seq}.tmp", std::process::id()));
+    match OpenOptions::new().write(true).create_new(true).open(&probe) {
+        Ok(f) => {
+            drop(f);
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Returns `true` if the running executable's directory permits writing staged updates in place.
+#[allow(dead_code)]
+pub fn is_install_dir_writable() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(probe_dir_writable))
+        .unwrap_or(false)
+}
+
+fn same_parent_dir(a: &Path, b: &Path) -> bool {
+    let (Some(pa), Some(pb)) = (a.parent(), b.parent()) else {
+        return false;
+    };
+    if pa == pb {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(pa), fs::canonicalize(pb)) {
+        return ca == cb;
+    }
+    #[cfg(windows)]
+    {
+        pa.to_string_lossy().eq_ignore_ascii_case(&pb.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Returns `true` if `staged_path` was placed in the fallback updates folder instead of beside `current_exe`.
+#[allow(dead_code)]
+pub fn is_fallback_staged_path(staged_path: &Path) -> bool {
+    std::env::current_exe()
+        .ok()
+        .is_some_and(|cur| !same_parent_dir(staged_path, &cur))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StagingTarget {
+    part_path: PathBuf,
+    staged_path: PathBuf,
+    in_place: bool,
+}
+
+fn select_staging_target(cur_exe: &Path, fallback_dir: &Path, version: &str) -> Result<StagingTarget, String> {
+    if cur_exe.parent().is_some_and(probe_dir_writable) {
+        return Ok(StagingTarget {
+            part_path: partial_exe_path(cur_exe),
+            staged_path: staged_exe_path(cur_exe),
+            in_place: true,
+        });
+    }
+    make_fallback_staging_target(fallback_dir, version)
+}
+
+fn make_fallback_staging_target(fallback_dir: &Path, version: &str) -> Result<StagingTarget, String> {
+    fs::create_dir_all(fallback_dir).map_err(|e| {
+        format!(
+            "Install folder is read-only and fallback update folder '{}' could not be created: {e}",
+            fallback_dir.display()
+        )
+    })?;
+    let staged_path = fallback_staged_exe_path(fallback_dir, version);
+    let part_path = append_suffix(&staged_path, ".part");
+    Ok(StagingTarget { part_path, staged_path, in_place: false })
+}
+
+fn format_readonly_install_error(cur_exe: &Path, staged_path: &Path) -> String {
+    let dir_display = cur_exe
+        .parent()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| cur_exe.display().to_string());
+    format!(
+        "Install folder '{dir_display}' is read-only and requires Administrator rights to replace MicFilter.exe. \
+         The SHA-256 verified update is saved at '{}' — copy it over MicFilter.exe as Administrator, \
+         or download from {RELEASES_PAGE_URL}.",
+        staged_path.display()
+    )
+}
+
+fn cleanup_stale_partial_files_in(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    let old = backup_exe_path(&cur);
-    if old.exists() {
-        for _ in 0..8 {
-            if fs::remove_file(&old).is_ok() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(120));
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("part")) {
+            let _ = fs::remove_file(&path);
         }
     }
-    for leftover in [staged_exe_path(&cur), partial_exe_path(&cur)] {
+}
+
+fn cleanup_binary_artifacts_for(current_exe: &Path, fallback_dir: Option<&Path>, remove_backup: bool) -> bool {
+    let mut removed_backup = false;
+    if remove_backup {
+        let old = backup_exe_path(current_exe);
+        if old.exists() {
+            for _ in 0..8 {
+                if fs::remove_file(&old).is_ok() {
+                    removed_backup = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(120));
+            }
+        }
+    }
+    for leftover in [staged_exe_path(current_exe), partial_exe_path(current_exe)] {
         if leftover.exists() {
             let _ = fs::remove_file(&leftover);
         }
     }
+    if let Some(dir) = fallback_dir {
+        cleanup_stale_partial_files_in(dir);
+    }
+    removed_backup
+}
+
+static HEALTHY_CLEANUP_DONE: AtomicBool = AtomicBool::new(false);
+
+/// Remove any leftover `.old` executable from a previous self-update (and stale `.new`/`.part` downloads).
+/// Kept for compatibility; callers migrating to deferred rollback cleanup should call
+/// [`cleanup_stale_downloads_on_startup`] early and [`cleanup_old_binary_after_healthy_start`]
+/// once GUI + audio initialization succeeds.
+pub fn cleanup_old_binary_on_startup() {
+    let Ok(cur) = std::env::current_exe() else {
+        return;
+    };
+    let fb = fallback_updates_dir();
+    let _ = cleanup_binary_artifacts_for(&cur, Some(&fb), true);
+}
+
+/// Remove only stale `.new`/`.part` partial downloads on early startup while preserving
+/// `MicFilter.exe.old` for rollback until [`cleanup_old_binary_after_healthy_start`] is called.
+#[allow(dead_code)]
+pub fn cleanup_stale_downloads_on_startup() {
+    let Ok(cur) = std::env::current_exe() else {
+        return;
+    };
+    let fb = fallback_updates_dir();
+    let _ = cleanup_binary_artifacts_for(&cur, Some(&fb), false);
+}
+
+/// Delete the `MicFilter.exe.old` rollback backup (and any stale `.new`/`.part` artifacts)
+/// once GUI + audio startup has succeeded. Safe to call repeatedly; performs cleanup at most once
+/// per process lifetime and returns `true` if a `.old` backup was removed.
+#[allow(dead_code)]
+pub fn cleanup_old_binary_after_healthy_start() -> bool {
+    if HEALTHY_CLEANUP_DONE.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    let Ok(cur) = std::env::current_exe() else {
+        return false;
+    };
+    let fb = fallback_updates_dir();
+    cleanup_binary_artifacts_for(&cur, Some(&fb), true)
+}
+
+/// Returns `true` if a `MicFilter.exe.old` rollback backup currently exists beside the running executable.
+#[allow(dead_code)]
+pub fn has_rollback_backup() -> bool {
+    std::env::current_exe()
+        .ok()
+        .is_some_and(|cur| backup_exe_path(&cur).exists())
 }
 
 fn verify_pe_header(path: &Path) -> Result<(), String> {
@@ -318,12 +510,8 @@ where
     Err(last_err.unwrap_or_else(|| std::io::Error::other("filesystem operation failed")))
 }
 
-/// Atomically replace the running executable with `staged_path` (same folder rename-swap).
-/// Retries briefly to ride out transient Windows Defender sharing locks and rolls back cleanly on failure.
-pub fn swap_executable_in_place(staged_path: &Path) -> Result<PathBuf, String> {
-    verify_pe_header(staged_path)?;
-    let cur = std::env::current_exe().map_err(|e| format!("Could not locate current executable: {e}"))?;
-    let old = backup_exe_path(&cur);
+fn swap_in_place_same_dir(cur: &Path, staged_path: &Path, user_staged_ref: &Path) -> Result<PathBuf, String> {
+    let old = backup_exe_path(cur);
     if old.exists() {
         let _ = retry_fs_op(|| {
             if !old.exists() {
@@ -332,13 +520,71 @@ pub fn swap_executable_in_place(staged_path: &Path) -> Result<PathBuf, String> {
             fs::remove_file(&old)
         });
     }
-    retry_fs_op(|| fs::rename(&cur, &old))
-        .map_err(|e| format!("Could not move current executable aside: {e}"))?;
-    if let Err(e) = retry_fs_op(|| fs::rename(staged_path, &cur)) {
-        let _ = retry_fs_op(|| fs::rename(&old, &cur));
-        return Err(format!("Could not install new executable: {e}"));
+    retry_fs_op(|| fs::rename(cur, &old)).map_err(|e| {
+        if e.kind() == ErrorKind::PermissionDenied {
+            format_readonly_install_error(cur, user_staged_ref)
+        } else {
+            format!("Could not move current executable aside: {e}")
+        }
+    })?;
+    if let Err(e) = retry_fs_op(|| fs::rename(staged_path, cur)) {
+        let _ = retry_fs_op(|| fs::rename(&old, cur));
+        return Err(if e.kind() == ErrorKind::PermissionDenied {
+            format_readonly_install_error(cur, user_staged_ref)
+        } else {
+            format!("Could not install new executable: {e}")
+        });
     }
-    Ok(cur)
+    Ok(cur.to_path_buf())
+}
+
+fn swap_executable_in_place_for(cur: &Path, staged_path: &Path) -> Result<PathBuf, String> {
+    verify_pe_header(staged_path)?;
+    if same_parent_dir(staged_path, cur) {
+        return swap_in_place_same_dir(cur, staged_path, staged_path);
+    }
+
+    // Staged in fallback directory (e.g. `%LOCALAPPDATA%\Mic Filter\updates`):
+    // if the install directory is not writable right now, return a clear actionable message
+    // without disturbing the running binary or verified staged copy.
+    if !cur.parent().is_some_and(probe_dir_writable) {
+        return Err(format_readonly_install_error(cur, staged_path));
+    }
+
+    // Install directory is writable (e.g. elevated run): copy into the executable's folder
+    // so the final swap remains an atomic same-volume rename.
+    let local_staged = staged_exe_path(cur);
+    fs::copy(staged_path, &local_staged).map_err(|e| {
+        let _ = fs::remove_file(&local_staged);
+        if e.kind() == ErrorKind::PermissionDenied {
+            format_readonly_install_error(cur, staged_path)
+        } else {
+            format!("Could not copy staged update into install folder: {e}")
+        }
+    })?;
+    if let Err(e) = verify_pe_header(&local_staged) {
+        let _ = fs::remove_file(&local_staged);
+        return Err(e);
+    }
+    match swap_in_place_same_dir(cur, &local_staged, staged_path) {
+        Ok(path) => {
+            let _ = fs::remove_file(staged_path);
+            Ok(path)
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&local_staged);
+            Err(e)
+        }
+    }
+}
+
+/// Atomically replace the running executable with `staged_path` (same folder rename-swap).
+/// Retries briefly to ride out transient Windows Defender sharing locks and rolls back cleanly on failure.
+/// If `staged_path` was staged in the fallback folder because the install directory is read-only,
+/// returns an actionable error pointing to the verified staged file instead of raw `Access Denied`.
+pub fn swap_executable_in_place(staged_path: &Path) -> Result<PathBuf, String> {
+    let cur = std::env::current_exe().map_err(|e| format!("Could not locate current executable: {e}"))?;
+    swap_executable_in_place_for(&cur, staged_path)
 }
 
 /// Swap the running executable with `staged_path` and launch the updated binary immediately.
@@ -358,7 +604,12 @@ pub fn swap_and_relaunch(staged_path: &Path) -> Result<(), String> {
         Ok(_) => Ok(()),
         Err(e) => {
             // Roll back so the user is never left without a working binary
-            let _ = fs::rename(&cur, staged_path);
+            let rollback_dst = if same_parent_dir(staged_path, &cur) {
+                staged_path.to_path_buf()
+            } else {
+                staged_exe_path(&cur)
+            };
+            let _ = fs::rename(&cur, &rollback_dst);
             let _ = fs::rename(&old, &cur);
             Err(format!("Could not start updated Mic Filter: {e}"))
         }
@@ -472,11 +723,103 @@ fn parse_release_json(json: &[u8]) -> Result<ReleaseInfo, String> {
 }
 
 // ---------------------------------------------------------------------------
+// ETag conditional request cache (`update_etag.json`)
+// ---------------------------------------------------------------------------
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct EtagCache {
+    etag: String,
+    release: ReleaseInfo,
+}
+
+fn etag_cache_path() -> PathBuf {
+    crate::settings::data_dir().join(ETAG_CACHE_FILENAME)
+}
+
+fn sanitize_etag(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_ETAG_BYTES {
+        return None;
+    }
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn validate_cached_release(info: &ReleaseInfo) -> bool {
+    if info.tag.trim().is_empty() || is_prerelease_tag(&info.tag) {
+        return false;
+    }
+    if parse_semver(&info.version).is_none() {
+        return false;
+    }
+    if info.exe_size > MAX_EXE_BYTES || (info.exe_size > 0 && info.exe_size < MIN_EXE_BYTES) {
+        return false;
+    }
+    if parse_https_url(&info.exe_url).is_err() || parse_https_url(&info.sha256_url).is_err() {
+        return false;
+    }
+    info.html_url.starts_with("https://github.com/")
+}
+
+fn load_etag_cache_from(path: &Path) -> Option<EtagCache> {
+    let meta = fs::metadata(path).ok()?;
+    if meta.len() == 0 || meta.len() > MAX_JSON_BYTES {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    let mut cache: EtagCache = serde_json::from_slice(&bytes).ok()?;
+    cache.etag = sanitize_etag(&cache.etag)?;
+    if !validate_cached_release(&cache.release) {
+        return None;
+    }
+    Some(cache)
+}
+
+fn save_etag_cache_to(path: &Path, cache: &EtagCache) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_vec_pretty(cache).map_err(std::io::Error::other)?;
+    let tmp_path = append_suffix(path, ".tmp");
+    let write_res: std::io::Result<()> = (|| {
+        let mut f = File::create(&tmp_path)?;
+        f.write_all(&json)?;
+        f.sync_all()
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    if let Err(e) = retry_fs_op(|| fs::rename(&tmp_path, path)) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn build_latest_release_headers(cached_etag: Option<&str>) -> String {
+    let mut headers = String::from("Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n");
+    if let Some(etag) = cached_etag.and_then(sanitize_etag) {
+        headers.push_str("If-None-Match: ");
+        headers.push_str(&etag);
+        headers.push_str("\r\n");
+    }
+    headers
+}
+
+// ---------------------------------------------------------------------------
 // Native Windows HTTPS transport via WinHTTP (zero extra dependencies)
 // ---------------------------------------------------------------------------
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum StreamOutcome {
+    Ok { etag: Option<String> },
+    NotModified,
+}
+
 #[cfg(windows)]
 mod http {
-    use super::{parse_https_url, CURRENT_VERSION};
+    use super::{parse_https_url, StreamOutcome, CURRENT_VERSION};
     use std::ffi::c_void;
     use std::ptr::null;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -488,7 +831,7 @@ mod http {
         WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
         WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2, WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3,
         WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_OPTION_SECURE_PROTOCOLS,
-        WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_FLAG_NUMBER64,
+        WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_ETAG, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_FLAG_NUMBER64,
         WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE,
     };
 
@@ -507,11 +850,11 @@ mod http {
         }
     }
 
-    unsafe fn query_location_header(req: *mut c_void) -> Option<String> {
+    unsafe fn query_header_string(req: *mut c_void, query_flag: u32) -> Option<String> {
         let mut byte_len: u32 = 0;
         let _ = WinHttpQueryHeaders(
             req,
-            WINHTTP_QUERY_LOCATION,
+            query_flag,
             null(),
             std::ptr::null_mut(),
             &mut byte_len,
@@ -523,7 +866,7 @@ mod http {
         let mut buf = vec![0u16; (byte_len as usize).div_ceil(2) + 1];
         if WinHttpQueryHeaders(
             req,
-            WINHTTP_QUERY_LOCATION,
+            query_flag,
             null(),
             buf.as_mut_ptr().cast(),
             &mut byte_len,
@@ -534,16 +877,17 @@ mod http {
         }
         let n = (byte_len as usize / 2).min(buf.len());
         let end = buf[..n].iter().position(|&c| c == 0).unwrap_or(n);
-        Some(String::from_utf16_lossy(&buf[..end]).trim().to_string())
+        let value = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+        (!value.is_empty()).then_some(value)
     }
 
-    pub fn get_stream(
+    pub(super) fn get_stream(
         url: &str,
         extra_headers: Option<&str>,
         max_bytes: u64,
         cancel: &AtomicBool,
         mut on_chunk: impl FnMut(&[u8], u64, u64) -> Result<(), String>,
-    ) -> Result<(), String> {
+    ) -> Result<StreamOutcome, String> {
         if cancel.load(Ordering::Acquire) {
             return Err("Update canceled.".into());
         }
@@ -670,7 +1014,7 @@ mod http {
                 );
 
                 if matches!(status, 301 | 302 | 303 | 307 | 308) {
-                    let loc = query_location_header(req.0)
+                    let loc = query_header_string(req.0, WINHTTP_QUERY_LOCATION)
                         .ok_or_else(|| format!("Update server returned HTTP {status} without a Location header."))?;
                     current_url = if loc.starts_with('/') {
                         format!("https://{host}{loc}")
@@ -682,6 +1026,9 @@ mod http {
                     continue;
                 }
 
+                if status == 304 {
+                    return Ok(StreamOutcome::NotModified);
+                }
                 if status == 403 || status == 429 {
                     return Err("GitHub rate limit or access restriction reached — please try again in a few minutes.".into());
                 }
@@ -691,6 +1038,8 @@ mod http {
                 if status != 200 {
                     return Err(format!("Update server returned HTTP {status}."));
                 }
+
+                let etag = query_header_string(req.0, WINHTTP_QUERY_ETAG);
 
                 let mut content_len: u64 = 0;
                 let mut cl_size = std::mem::size_of::<u64>() as u32;
@@ -738,7 +1087,7 @@ mod http {
                     on_chunk(&buf[..read as usize], downloaded, total)?;
                 }
                 super::validate_download_length(downloaded, total)?;
-                return Ok(());
+                return Ok(StreamOutcome::Ok { etag });
             }
             Err("Too many HTTP redirects while downloading update.".into())
         }
@@ -759,35 +1108,81 @@ fn validate_download_length(downloaded: u64, expected_len: u64) -> Result<(), St
 
 #[cfg(not(windows))]
 mod http {
+    use super::StreamOutcome;
     use std::sync::atomic::AtomicBool;
-    pub fn get_stream(
+    pub(super) fn get_stream(
         _url: &str,
         _extra_headers: Option<&str>,
         _max_bytes: u64,
         _cancel: &AtomicBool,
         _on_chunk: impl FnMut(&[u8], u64, u64) -> Result<(), String>,
-    ) -> Result<(), String> {
+    ) -> Result<StreamOutcome, String> {
         Err("Auto-update is only supported on Windows.".into())
     }
 }
 
-fn fetch_bytes(url: &str, headers: Option<&str>, max_bytes: u64, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FetchOutcome {
+    Ok { body: Vec<u8>, etag: Option<String> },
+    NotModified,
+}
+
+fn fetch_bytes_with_etag(
+    url: &str,
+    headers: Option<&str>,
+    max_bytes: u64,
+    cancel: &AtomicBool,
+) -> Result<FetchOutcome, String> {
     let mut out = Vec::new();
-    http::get_stream(url, headers, max_bytes, cancel, |chunk, _, _| {
+    match http::get_stream(url, headers, max_bytes, cancel, |chunk, _, _| {
         out.extend_from_slice(chunk);
         Ok(())
-    })?;
-    Ok(out)
+    })? {
+        StreamOutcome::Ok { etag } => Ok(FetchOutcome::Ok { body: out, etag }),
+        StreamOutcome::NotModified => Ok(FetchOutcome::NotModified),
+    }
+}
+
+fn fetch_bytes(url: &str, headers: Option<&str>, max_bytes: u64, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
+    match fetch_bytes_with_etag(url, headers, max_bytes, cancel)? {
+        FetchOutcome::Ok { body, .. } => Ok(body),
+        FetchOutcome::NotModified => Err("Update server returned HTTP 304 unexpectedly.".into()),
+    }
+}
+
+fn resolve_conditional_fetch(
+    outcome: FetchOutcome,
+    cached: Option<EtagCache>,
+) -> Result<(ReleaseInfo, Option<EtagCache>), String> {
+    match outcome {
+        FetchOutcome::NotModified => match cached {
+            Some(c) => Ok((c.release, None)),
+            None => Err("Update server returned HTTP 304 without cached release data.".into()),
+        },
+        FetchOutcome::Ok { body, etag } => {
+            let release = parse_release_json(&body)?;
+            let updated_cache = etag
+                .as_deref()
+                .and_then(sanitize_etag)
+                .map(|clean_etag| EtagCache { etag: clean_etag, release: release.clone() });
+            Ok((release, updated_cache))
+        }
+    }
+}
+
+fn fetch_latest_release_with_cache(cache_path: &Path, cancel: &AtomicBool) -> Result<ReleaseInfo, String> {
+    let cached = load_etag_cache_from(cache_path);
+    let headers = build_latest_release_headers(cached.as_ref().map(|c| c.etag.as_str()));
+    let outcome = fetch_bytes_with_etag(LATEST_API_URL, Some(&headers), MAX_JSON_BYTES, cancel)?;
+    let (release, updated_cache) = resolve_conditional_fetch(outcome, cached)?;
+    if let Some(new_cache) = updated_cache {
+        let _ = save_etag_cache_to(cache_path, &new_cache);
+    }
+    Ok(release)
 }
 
 fn fetch_latest_release(cancel: &AtomicBool) -> Result<ReleaseInfo, String> {
-    let bytes = fetch_bytes(
-        LATEST_API_URL,
-        Some("Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n"),
-        MAX_JSON_BYTES,
-        cancel,
-    )?;
-    parse_release_json(&bytes)
+    fetch_latest_release_with_cache(&etag_cache_path(), cancel)
 }
 
 fn download_and_verify(
@@ -802,11 +1197,21 @@ fn download_and_verify(
     let expected_sha = parse_sha256_file(&sha_txt)
         .ok_or_else(|| "Published MicFilter.exe.sha256 file has an invalid format.".to_string())?;
 
-    // 2. Stream MicFilter.exe into `<current_exe>.part` (same directory, preserving any existing `.new`)
+    // 2. Choose staging paths: beside `current_exe` when writable, or `data_dir/updates` if read-only.
     let cur = std::env::current_exe().map_err(|e| format!("Could not locate current executable: {e}"))?;
-    let part = partial_exe_path(&cur);
-    let staged = staged_exe_path(&cur);
-    let mut file = File::create(&part).map_err(|e| format!("Could not create partial update file: {e}"))?;
+    let fallback_dir = fallback_updates_dir();
+    let mut target = select_staging_target(&cur, &fallback_dir, &info.version)?;
+    let mut file = match File::create(&target.part_path) {
+        Ok(f) => f,
+        Err(e) if target.in_place && e.kind() == ErrorKind::PermissionDenied => {
+            target = make_fallback_staging_target(&fallback_dir, &info.version)?;
+            File::create(&target.part_path)
+                .map_err(|fe| format!("Could not create fallback update file: {fe}"))?
+        }
+        Err(e) => return Err(format!("Could not create partial update file: {e}")),
+    };
+    let part = target.part_path;
+    let staged = target.staged_path;
     let mut hasher = Sha256::new();
     let fallback_total = info.exe_size;
     let mut last_ui_push: Option<Instant> = None;
@@ -830,6 +1235,10 @@ fn download_and_verify(
             ctx.request_repaint();
         }
         Ok(())
+    })
+    .and_then(|outcome| match outcome {
+        StreamOutcome::Ok { .. } => Ok(()),
+        StreamOutcome::NotModified => Err("Update server returned HTTP 304 unexpectedly.".into()),
     });
     let sync_res = if dl_res.is_ok() {
         file.sync_all().map_err(|e| format!("Disk sync error: {e}"))
@@ -887,11 +1296,32 @@ impl Drop for BusyGuard {
     }
 }
 
+fn should_run_periodic_check(
+    enabled: bool,
+    interval: Duration,
+    busy: bool,
+    state: &UpdateState,
+    last_activity: Instant,
+    now: Instant,
+) -> bool {
+    if !enabled || interval.is_zero() || busy {
+        return false;
+    }
+    if matches!(
+        state,
+        UpdateState::Checking | UpdateState::Downloading { .. } | UpdateState::Ready { .. }
+    ) {
+        return false;
+    }
+    now.saturating_duration_since(last_activity) >= interval
+}
+
 pub struct UpdateManager {
     ctx: egui::Context,
     state: Arc<Mutex<UpdateState>>,
     cancel: Arc<AtomicBool>,
     busy: Arc<AtomicBool>,
+    created_at: Instant,
     last_check: Option<Instant>,
 }
 
@@ -908,6 +1338,7 @@ impl UpdateManager {
             state: Arc::new(Mutex::new(UpdateState::Idle)),
             cancel: Arc::new(AtomicBool::new(false)),
             busy: Arc::new(AtomicBool::new(false)),
+            created_at: Instant::now(),
             last_check: None,
         }
     }
@@ -939,6 +1370,49 @@ impl UpdateManager {
 
     pub fn cancel(&mut self) {
         self.cancel.store(true, Ordering::Release);
+    }
+
+    /// Trigger a silent background check if `enabled` is true, `interval` has elapsed since
+    /// startup or the last check, and no check/download/staged update is already in progress.
+    /// Returns `true` when a check was started.
+    #[allow(dead_code)]
+    pub fn maybe_periodic_check(
+        &mut self,
+        enabled: bool,
+        interval: Duration,
+        auto_download: bool,
+        skip_version: &str,
+    ) -> bool {
+        let snap = self.snapshot();
+        let last = self.last_check.unwrap_or(self.created_at);
+        if !should_run_periodic_check(enabled, interval, self.is_busy(), &snap, last, Instant::now()) {
+            return false;
+        }
+        self.check_now(true, auto_download, skip_version);
+        true
+    }
+
+    /// Time remaining until the next periodic background check is due, or `None` when periodic
+    /// checking is disabled or paused (already checking, downloading, or staged).
+    #[allow(dead_code)]
+    pub fn next_periodic_check_in(&self, enabled: bool, interval: Duration) -> Option<Duration> {
+        if !enabled || interval.is_zero() || self.is_busy() {
+            return None;
+        }
+        if matches!(
+            self.snapshot(),
+            UpdateState::Checking | UpdateState::Downloading { .. } | UpdateState::Ready { .. }
+        ) {
+            return None;
+        }
+        let elapsed = self.last_check.unwrap_or(self.created_at).elapsed();
+        Some(interval.saturating_sub(elapsed))
+    }
+
+    /// Elapsed time since the most recent update check started, if any.
+    #[allow(dead_code)]
+    pub fn last_check_elapsed(&self) -> Option<Duration> {
+        self.last_check.map(|t| t.elapsed())
     }
 
     pub fn check_now(&mut self, silent: bool, auto_download: bool, skip_version: &str) {
@@ -1182,6 +1656,304 @@ mod tests {
             backup_exe_path(Path::new("C:\\Apps\\MicFilter.exe")),
             PathBuf::from("C:\\Apps\\MicFilter.exe.old")
         );
+    }
+
+    struct TempDirGuard(PathBuf);
+    impl TempDirGuard {
+        fn new(tag: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let id = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "mic_filter_updater_test_{tag}_{}_{id}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("create temp test dir");
+            Self(dir)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn sample_release_json(version: &str) -> Vec<u8> {
+        format!(
+            r#"{{
+                "tag_name": "v{version}",
+                "name": "Mic Filter v{version}",
+                "body": "- Hardened updater",
+                "html_url": "https://github.com/PicarUn/mic-filter/releases/tag/v{version}",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                    {{
+                        "name": "MicFilter.exe",
+                        "browser_download_url": "https://github.com/PicarUn/mic-filter/releases/download/v{version}/MicFilter.exe",
+                        "size": 10700000
+                    }},
+                    {{
+                        "name": "MicFilter.exe.sha256",
+                        "browser_download_url": "https://github.com/PicarUn/mic-filter/releases/download/v{version}/MicFilter.exe.sha256",
+                        "size": 79
+                    }}
+                ]
+            }}"#
+        )
+        .into_bytes()
+    }
+
+    fn write_synthetic_pe(path: &Path, marker: u8) {
+        let mut buf = vec![marker; MIN_EXE_BYTES as usize];
+        buf[0..2].copy_from_slice(b"MZ");
+        let pe_off: u32 = 0x80;
+        buf[60..64].copy_from_slice(&pe_off.to_le_bytes());
+        buf[0x80..0x84].copy_from_slice(b"PE\0\0");
+        buf[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes()); // x86_64 COFF machine
+        fs::write(path, &buf).expect("write synthetic PE");
+    }
+
+    #[test]
+    fn etag_cache_round_trip_and_validation() {
+        let tmp = TempDirGuard::new("etag");
+        let cache_path = tmp.path().join("update_etag.json");
+        assert!(load_etag_cache_from(&cache_path).is_none());
+
+        let rel = parse_release_json(&sample_release_json("1.6.0")).unwrap();
+        let entry = EtagCache { etag: "W/\"etag-v160\"".to_string(), release: rel.clone() };
+        save_etag_cache_to(&cache_path, &entry).expect("save etag cache");
+        assert!(!append_suffix(&cache_path, ".tmp").exists());
+        assert_eq!(load_etag_cache_from(&cache_path), Some(entry));
+
+        // Overwrite existing cache atomically
+        let rel2 = parse_release_json(&sample_release_json("1.7.0")).unwrap();
+        let entry2 = EtagCache { etag: "\"etag-v170\"".to_string(), release: rel2 };
+        save_etag_cache_to(&cache_path, &entry2).expect("overwrite etag cache");
+        assert_eq!(load_etag_cache_from(&cache_path), Some(entry2));
+
+        // Corrupt JSON must be ignored gracefully
+        fs::write(&cache_path, b"{not valid json").unwrap();
+        assert!(load_etag_cache_from(&cache_path).is_none());
+
+        // Control characters in ETag (CRLF injection) must be rejected
+        let mut bad_etag = EtagCache { etag: "\"abc\"\r\nX-Injected: 1".to_string(), release: rel.clone() };
+        save_etag_cache_to(&cache_path, &bad_etag).unwrap();
+        assert!(load_etag_cache_from(&cache_path).is_none());
+
+        // Tampered non-GitHub URL in cached release must be rejected
+        bad_etag.etag = "\"clean\"".to_string();
+        bad_etag.release.exe_url = "https://evil.example.com/MicFilter.exe".to_string();
+        save_etag_cache_to(&cache_path, &bad_etag).unwrap();
+        assert!(load_etag_cache_from(&cache_path).is_none());
+
+        // Header builder
+        let no_etag_hdrs = build_latest_release_headers(None);
+        assert!(no_etag_hdrs.contains("Accept: application/vnd.github+json\r\n"));
+        assert!(!no_etag_hdrs.contains("If-None-Match:"));
+
+        let with_etag_hdrs = build_latest_release_headers(Some(" W/\"abc123\" "));
+        assert!(with_etag_hdrs.contains("If-None-Match: W/\"abc123\"\r\n"));
+
+        let bad_hdrs = build_latest_release_headers(Some("\"bad\r\nheader\""));
+        assert!(!bad_hdrs.contains("If-None-Match:"));
+    }
+
+    #[test]
+    fn conditional_fetch_handles_304_and_200_responses() {
+        let rel_160 = parse_release_json(&sample_release_json("1.6.0")).unwrap();
+        let cached = EtagCache { etag: "W/\"160\"".to_string(), release: rel_160.clone() };
+
+        // 304 Not Modified reuses cached release and signals no cache rewrite needed
+        let (got, new_cache) = resolve_conditional_fetch(FetchOutcome::NotModified, Some(cached.clone())).unwrap();
+        assert_eq!(got, rel_160);
+        assert_eq!(new_cache, None);
+        assert!(is_newer_version(&got.version, "1.5.2"));
+
+        // 304 without cached data is an error
+        assert!(resolve_conditional_fetch(FetchOutcome::NotModified, None).is_err());
+
+        // 200 OK with ETag updates the cached release
+        let body_170 = sample_release_json("1.7.0");
+        let (got2, new_cache2) = resolve_conditional_fetch(
+            FetchOutcome::Ok { body: body_170.clone(), etag: Some("W/\"170\"".to_string()) },
+            Some(cached.clone()),
+        )
+        .unwrap();
+        assert_eq!(got2.version, "1.7.0");
+        assert_eq!(
+            new_cache2,
+            Some(EtagCache { etag: "W/\"170\"".to_string(), release: got2.clone() })
+        );
+
+        // 200 OK without ETag still succeeds without writing a cache entry
+        let (got3, new_cache3) = resolve_conditional_fetch(
+            FetchOutcome::Ok { body: body_170, etag: None },
+            Some(cached),
+        )
+        .unwrap();
+        assert_eq!(got3.version, "1.7.0");
+        assert_eq!(new_cache3, None);
+    }
+
+    #[test]
+    fn periodic_check_gating_respects_interval_and_active_states() {
+        let t0 = Instant::now();
+        let interval = Duration::from_secs(6 * 60 * 60);
+        let before = t0 + Duration::from_secs(60);
+        let due = t0 + interval;
+        let rel = parse_release_json(&sample_release_json("1.6.0")).unwrap();
+
+        // Disabled / zero interval / busy never run
+        assert!(!should_run_periodic_check(false, interval, false, &UpdateState::Idle, t0, due));
+        assert!(!should_run_periodic_check(true, Duration::ZERO, false, &UpdateState::Idle, t0, due));
+        assert!(!should_run_periodic_check(true, interval, true, &UpdateState::Idle, t0, due));
+
+        // Before interval does not run; at/after interval runs when Idle/UpToDate/Available/Error
+        assert!(!should_run_periodic_check(true, interval, false, &UpdateState::Idle, t0, before));
+        assert!(should_run_periodic_check(true, interval, false, &UpdateState::Idle, t0, due));
+        assert!(should_run_periodic_check(
+            true,
+            interval,
+            false,
+            &UpdateState::UpToDate { checked_at: t0 },
+            t0,
+            due
+        ));
+        assert!(should_run_periodic_check(
+            true,
+            interval,
+            false,
+            &UpdateState::Available(rel.clone()),
+            t0,
+            due
+        ));
+        assert!(should_run_periodic_check(
+            true,
+            interval,
+            false,
+            &UpdateState::Error("offline".into()),
+            t0,
+            due
+        ));
+
+        // Never spam checks while Checking, Downloading, or already staged (Ready)
+        assert!(!should_run_periodic_check(true, interval, false, &UpdateState::Checking, t0, due));
+        assert!(!should_run_periodic_check(
+            true,
+            interval,
+            false,
+            &UpdateState::Downloading { info: rel.clone(), downloaded: 10, total: 100 },
+            t0,
+            due
+        ));
+        assert!(!should_run_periodic_check(
+            true,
+            interval,
+            false,
+            &UpdateState::Ready { info: rel, staged_path: PathBuf::from("MicFilter.exe.new") },
+            t0,
+            due
+        ));
+
+        let mut mgr = UpdateManager::new(egui::Context::default());
+        assert_eq!(mgr.last_check_elapsed(), None);
+        assert_eq!(mgr.next_periodic_check_in(false, PERIODIC_CHECK_INTERVAL), None);
+        assert!(mgr.next_periodic_check_in(true, PERIODIC_CHECK_INTERVAL).is_some());
+        assert!(!mgr.maybe_periodic_check(false, PERIODIC_CHECK_INTERVAL, false, ""));
+        assert!(!mgr.maybe_periodic_check(true, PERIODIC_CHECK_INTERVAL, false, ""));
+    }
+
+    #[test]
+    fn staging_target_selects_in_place_or_fallback_and_handles_swaps() {
+        let tmp = TempDirGuard::new("staging");
+        let writable_dir = tmp.path().join("writable_install");
+        let fallback_dir = tmp.path().join("appdata_updates");
+        fs::create_dir_all(&writable_dir).unwrap();
+
+        // 1. Writable install dir stages directly beside current_exe
+        let cur_writable = writable_dir.join("MicFilter.exe");
+        let target = select_staging_target(&cur_writable, &fallback_dir, "1.6.0").unwrap();
+        assert!(target.in_place);
+        assert_eq!(target.part_path, writable_dir.join("MicFilter.exe.part"));
+        assert_eq!(target.staged_path, writable_dir.join("MicFilter.exe.new"));
+        assert!(!fallback_dir.exists());
+
+        // 2. Non-writable install dir (parent cannot be written) falls back to `updates` dir
+        let unwritable_parent_file = tmp.path().join("not_a_dir");
+        fs::write(&unwritable_parent_file, b"blocker").unwrap();
+        let cur_readonly = unwritable_parent_file.join("MicFilter.exe");
+        let fb_target = select_staging_target(&cur_readonly, &fallback_dir, "v1.6.0/..\\bad").unwrap();
+        assert!(!fb_target.in_place);
+        assert_eq!(fb_target.staged_path, fallback_dir.join("MicFilter-v1.6.0..bad.exe"));
+        assert_eq!(fb_target.part_path, fallback_dir.join("MicFilter-v1.6.0..bad.exe.part"));
+        assert!(fallback_dir.is_dir());
+
+        // 3. Attempting to apply fallback-staged PE to unwritable dir returns actionable admin error
+        let fb_staged = fallback_staged_exe_path(&fallback_dir, "1.6.0");
+        write_synthetic_pe(&fb_staged, 0x22);
+        let err = swap_executable_in_place_for(&cur_readonly, &fb_staged).unwrap_err();
+        assert!(err.contains("Administrator"), "unexpected error: {err}");
+        assert!(err.contains(&fb_staged.display().to_string()), "missing staged path: {err}");
+        assert!(err.contains(RELEASES_PAGE_URL), "missing releases link: {err}");
+        assert!(fb_staged.exists(), "fallback staged binary must remain intact");
+
+        // 4. Normal same-directory atomic swap works identically on writable dir
+        write_synthetic_pe(&cur_writable, 0x11);
+        let in_place_staged = staged_exe_path(&cur_writable);
+        write_synthetic_pe(&in_place_staged, 0x33);
+        let swapped = swap_executable_in_place_for(&cur_writable, &in_place_staged).unwrap();
+        assert_eq!(swapped, cur_writable);
+        assert_eq!(fs::read(&cur_writable).unwrap()[100], 0x33);
+        assert_eq!(fs::read(backup_exe_path(&cur_writable)).unwrap()[100], 0x11);
+        assert!(!in_place_staged.exists());
+
+        // 5. Fallback-staged binary can also be applied when install dir IS writable (e.g. elevated run)
+        let swapped_fb = swap_executable_in_place_for(&cur_writable, &fb_staged).unwrap();
+        assert_eq!(swapped_fb, cur_writable);
+        assert_eq!(fs::read(&cur_writable).unwrap()[100], 0x22);
+        assert_eq!(fs::read(backup_exe_path(&cur_writable)).unwrap()[100], 0x33);
+        assert!(!fb_staged.exists());
+    }
+
+    #[test]
+    fn deferred_cleanup_preserves_old_backup_until_healthy_start() {
+        let tmp = TempDirGuard::new("cleanup");
+        let app_dir = tmp.path().join("app");
+        let fb_dir = tmp.path().join("updates");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::create_dir_all(&fb_dir).unwrap();
+
+        let cur = app_dir.join("MicFilter.exe");
+        let old = backup_exe_path(&cur);
+        let new_file = staged_exe_path(&cur);
+        let part_file = partial_exe_path(&cur);
+        let fb_part = fb_dir.join("MicFilter-v1.6.0.exe.part");
+        let fb_ready = fb_dir.join("MicFilter-v1.6.0.exe");
+
+        for p in [&cur, &old, &new_file, &part_file, &fb_part, &fb_ready] {
+            fs::write(p, b"test").unwrap();
+        }
+
+        // Early startup cleanup removes stale `.new`/`.part` but preserves `.old` and completed fallback `.exe`
+        assert!(!cleanup_binary_artifacts_for(&cur, Some(&fb_dir), false));
+        assert!(old.exists(), ".old rollback backup must survive early startup");
+        assert!(cur.exists());
+        assert!(!new_file.exists());
+        assert!(!part_file.exists());
+        assert!(!fb_part.exists());
+        assert!(fb_ready.exists(), "verified fallback .exe must not be deleted");
+
+        // Post-healthy-startup cleanup deletes `.old`
+        assert!(cleanup_binary_artifacts_for(&cur, Some(&fb_dir), true));
+        assert!(!old.exists(), ".old rollback backup must be deleted after healthy start");
+        assert!(fb_ready.exists());
+
+        // Subsequent cleanup returns false cleanly
+        assert!(!cleanup_binary_artifacts_for(&cur, Some(&fb_dir), true));
     }
 
     #[test]
