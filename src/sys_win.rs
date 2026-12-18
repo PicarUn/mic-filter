@@ -326,11 +326,12 @@ mod imp {
         DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows, FindWindowW, GetCursorPos,
         GetMessageW, GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId, IsWindow, IsWindowVisible, KillTimer,
         PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SendMessageTimeoutW,
-        SetForegroundWindow, SetTimer, SetWindowLongW, TrackPopupMenu, TranslateMessage, GWL_EXSTYLE, HICON,
-        ICONINFO, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SMTO_ABORTIFHUNG, SW_SHOWNORMAL,
-        TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, WM_APP, WM_COPYDATA, WM_DESTROY, WM_HOTKEY, WM_INPUT,
-        WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
-        WS_EX_LAYERED, WS_EX_TRANSPARENT,
+        SetForegroundWindow, SetTimer, SetWindowLongW, SetWindowPos, TrackPopupMenu, TranslateMessage, GWL_EXSTYLE,
+        HICON, ICONINFO, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SMTO_ABORTIFHUNG,
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNORMAL, TPM_BOTTOMALIGN,
+        TPM_LEFTALIGN, TPM_RETURNCMD, WM_APP, WM_COPYDATA, WM_DESTROY, WM_HOTKEY, WM_INPUT, WM_LBUTTONDBLCLK,
+        WM_LBUTTONUP, WM_MBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+        WS_EX_TRANSPARENT,
     };
 
     const TRAY_CLASS_NAME: &str = "MicFilterTrayWndClass";
@@ -2605,13 +2606,24 @@ mod imp {
                 return false;
             }
             let ex = GetWindowLongW(ctx.found, GWL_EXSTYLE) as u32;
+            // winit uses DwmEnableBlurBehindWindow (not WS_EX_LAYERED) for transparent viewports,
+            // and toggles WS_EX_LAYERED | WS_EX_TRANSPARENT together for click-through.
             let next = if click_through {
                 ex | WS_EX_LAYERED | WS_EX_TRANSPARENT
             } else {
-                ex & !WS_EX_TRANSPARENT
+                ex & !(WS_EX_LAYERED | WS_EX_TRANSPARENT)
             };
             if next != ex {
                 SetWindowLongW(ctx.found, GWL_EXSTYLE, next as i32);
+                SetWindowPos(
+                    ctx.found,
+                    null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
             }
             true
         }
@@ -3709,7 +3721,9 @@ mod imp {
             if prev_hw != -1 && (prev_hw != 0) != new_muted && shared.mute_mirror_active.load(Ordering::Acquire) {
                 shared.ext_mute_change.store(new_mute_i8, Ordering::Release);
             }
-            shared.callback_fired.store(true, Ordering::Release);
+            if let Ok(mut g) = shared.task.lock() {
+                g.callback_fired = true;
+            }
             // Wake the worker thread immediately (<1 ms) to revert any external AGC volume hijack.
             shared.cv.notify_one();
         }
@@ -3936,6 +3950,7 @@ mod imp {
         apply_now_silent: bool,
         apply_mute_now: bool,
         reset_blocks: bool,
+        callback_fired: bool,
         stop: bool,
         gen: u64,
     }
@@ -3945,7 +3960,6 @@ mod imp {
         cv: std::sync::Condvar,
         live_pct: AtomicU32, // f32 bits; < 0.0 means unavailable
         blocks: AtomicU32,
-        callback_fired: AtomicBool,
         mute_mirror_active: AtomicBool,
         ext_mute_change: AtomicI8,    // -1 = none, 0 = unmuted, 1 = muted
         last_known_hw_mute: AtomicI8, // -1 = unknown, 0 = unmuted, 1 = muted
@@ -3969,6 +3983,7 @@ mod imp {
                 apply_now_silent: lock_enabled,
                 apply_mute_now: false,
                 reset_blocks: false,
+                callback_fired: false,
                 stop: false,
                 gen: 1,
             };
@@ -3977,7 +3992,6 @@ mod imp {
                 cv: std::sync::Condvar::new(),
                 live_pct: AtomicU32::new((-1.0f32).to_bits()),
                 blocks: AtomicU32::new(0),
-                callback_fired: AtomicBool::new(false),
                 mute_mirror_active: AtomicBool::new(false),
                 ext_mute_change: AtomicI8::new(-1),
                 last_known_hw_mute: AtomicI8::new(-1),
@@ -4116,22 +4130,18 @@ mod imp {
             let snap = {
                 let mut g = match shared.task.lock() {
                     Ok(g) => g,
-                    Err(_) => {
-                        drop(sub);
-                        return;
-                    }
+                    Err(_) => break,
                 };
                 if g.stop {
-                    drop(sub);
-                    return;
+                    break;
                 }
                 let s = g.clone();
                 g.apply_now_silent = false;
                 g.apply_mute_now = false;
                 g.reset_blocks = false;
+                g.callback_fired = false;
                 s
             };
-            shared.callback_fired.store(false, Ordering::Release);
 
             if snap.reset_blocks {
                 shared.blocks.store(0, Ordering::Relaxed);
@@ -4238,14 +4248,10 @@ mod imp {
 
             let g = match shared.task.lock() {
                 Ok(g) => g,
-                Err(_) => {
-                    drop(sub);
-                    return;
-                }
+                Err(_) => break,
             };
             if g.stop {
-                drop(sub);
-                return;
+                break;
             }
             // Only apply COM results if no newer sync/hint superseded this generation.
             if g.gen == snap.gen {
@@ -4268,12 +4274,15 @@ mod imp {
                 || g.apply_now_silent
                 || g.apply_mute_now
                 || g.reset_blocks
-                || shared.callback_fired.load(Ordering::Acquire)
+                || g.callback_fired
             {
                 continue;
             }
             let _ = shared.cv.wait_timeout(g, wait);
         }
+        // Release COM subscription outside `shared.task` lock so `UnregisterControlChangeNotify`
+        // can never deadlock with an in-flight `OnNotify` callback acquiring `shared.task`.
+        drop(sub);
     }
 }
 
@@ -4584,6 +4593,40 @@ mod tests {
         assert!(exes.windows(2).all(|w| w[0] < w[1]), "expected sorted, unique process names");
         assert!(exes.iter().all(|n| *n == n.to_ascii_lowercase()));
         assert!(!set_window_click_through("__MicFilter_NonExistent_Test_Window__", true));
+
+        // Verify set_window_click_through toggles WS_EX_LAYERED | WS_EX_TRANSPARENT cleanly
+        // and clears both flags when disabled.
+        unsafe {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, GetWindowLongW, GWL_EXSTYLE, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+                WS_OVERLAPPEDWINDOW,
+            };
+            let title = format!("__MicFilter_ClickThrough_Test_{}__", std::process::id());
+            let cls: Vec<u16> = "STATIC".encode_utf16().chain(std::iter::once(0)).collect();
+            let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+            let hwnd = CreateWindowExW(
+                0,
+                cls.as_ptr(),
+                title_w.as_ptr(),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                64,
+                32,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null(), "expected test window creation to succeed");
+            assert!(set_window_click_through(&title, true));
+            let ex_on = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            assert_eq!(ex_on & (WS_EX_LAYERED | WS_EX_TRANSPARENT), WS_EX_LAYERED | WS_EX_TRANSPARENT);
+            assert!(set_window_click_through(&title, false));
+            let ex_off = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            assert_eq!(ex_off & (WS_EX_LAYERED | WS_EX_TRANSPARENT), 0);
+            DestroyWindow(hwnd);
+        }
     }
 
     #[cfg(windows)]
