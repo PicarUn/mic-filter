@@ -409,6 +409,7 @@ static HEALTHY_CLEANUP_DONE: AtomicBool = AtomicBool::new(false);
 /// Kept for compatibility; callers migrating to deferred rollback cleanup should call
 /// [`cleanup_stale_downloads_on_startup`] early and [`cleanup_old_binary_after_healthy_start`]
 /// once GUI + audio initialization succeeds.
+#[allow(dead_code)]
 pub fn cleanup_old_binary_on_startup() {
     let Ok(cur) = std::env::current_exe() else {
         return;
