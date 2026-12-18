@@ -22,6 +22,132 @@ pub enum SysEvent {
     Quit,
 }
 
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SysExtEvent {
+    PowerResume,
+    HotkeyConflict(String),
+    CliCommand(String),
+    RestartEngine,
+    ToggleAntiAgc,
+}
+
+/// Parse a `RAWKEYBOARD` event (`vkey`, `make_code`, `flags`) into `(normalized_vk, is_down)`.
+/// Distinguishes left/right Shift (`0xA0`/`0xA1`), Ctrl (`0xA2`/`0xA3`), and Alt (`0xA4`/`0xA5`).
+#[allow(dead_code)]
+pub(crate) fn parse_raw_keyboard_vk(vkey: u16, make_code: u16, flags: u16) -> Option<(u16, bool)> {
+    const RI_KEY_BREAK_U16: u16 = 0x0001;
+    const RI_KEY_E0_U16: u16 = 0x0002;
+    if vkey == 0 || vkey == 0xFF {
+        return None;
+    }
+    let is_down = (flags & RI_KEY_BREAK_U16) == 0;
+    let is_e0 = (flags & RI_KEY_E0_U16) != 0;
+    let vk = match vkey {
+        0x10 => {
+            // VK_SHIFT: scancode 0x36 is Right Shift, 0x2A is Left Shift
+            if make_code == 0x36 { 0xA1 } else { 0xA0 }
+        }
+        0x11 => {
+            // VK_CONTROL: E0 flag marks Right Ctrl
+            if is_e0 { 0xA3 } else { 0xA2 }
+        }
+        0x12 => {
+            // VK_MENU (Alt): E0 flag marks Right Alt
+            if is_e0 { 0xA5 } else { 0xA4 }
+        }
+        other => other,
+    };
+    Some((vk, is_down))
+}
+
+/// Parse `RAWMOUSE::usButtonFlags` into up to 6 `(vk, is_down)` transitions for
+/// `Mouse3` (`0x04`), `Mouse4` (`0x05`), and `Mouse5` (`0x06`).
+#[allow(dead_code)]
+pub(crate) fn parse_raw_mouse_buttons(button_flags: u16) -> ([Option<(u16, bool)>; 6], usize) {
+    const BTN3_DOWN: u16 = 0x0010;
+    const BTN3_UP: u16 = 0x0020;
+    const BTN4_DOWN: u16 = 0x0040;
+    const BTN4_UP: u16 = 0x0080;
+    const BTN5_DOWN: u16 = 0x0100;
+    const BTN5_UP: u16 = 0x0200;
+
+    let mut out = [None; 6];
+    let mut len = 0usize;
+    for (mask, vk, down) in [
+        (BTN3_DOWN, 0x04u16, true),
+        (BTN3_UP, 0x04u16, false),
+        (BTN4_DOWN, 0x05u16, true),
+        (BTN4_UP, 0x05u16, false),
+        (BTN5_DOWN, 0x06u16, true),
+        (BTN5_UP, 0x06u16, false),
+    ] {
+        if (button_flags & mask) != 0 {
+            out[len] = Some((vk, down));
+            len += 1;
+        }
+    }
+    (out, len)
+}
+
+/// Convert a Windows DWM `AccentColor` DWORD (`0xAABBGGRR`) into `[r, g, b]`.
+#[allow(dead_code)]
+pub(crate) fn parse_dwm_accent_abgr(abgr: u32) -> [u8; 3] {
+    [(abgr & 0xFF) as u8, ((abgr >> 8) & 0xFF) as u8, ((abgr >> 16) & 0xFF) as u8]
+}
+
+/// Normalize a Windows executable path or `HKCU\...\Run` command line for case-insensitive comparison.
+#[allow(dead_code)]
+pub(crate) fn normalize_exe_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let exe_part = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next().unwrap_or(rest)
+    } else {
+        trimmed
+    };
+    let clean = exe_part.trim().strip_prefix(r"\\?\").unwrap_or(exe_part.trim());
+    clean.to_ascii_lowercase()
+}
+
+/// Build the dynamic tray tooltip string combining base status, active preset, and extra metadata.
+#[allow(dead_code)]
+pub(crate) fn format_tray_tooltip(base: &str, active_preset: &str, tooltip_extra: &str) -> String {
+    let extra = tooltip_extra.trim();
+    let preset = active_preset.trim();
+    if !extra.is_empty() {
+        format!("{base}\n{extra}")
+    } else if !preset.is_empty() {
+        format!("{base} · {preset}")
+    } else {
+        base.to_string()
+    }
+}
+
+/// Encode a tray tooltip cleanly into a NUL-terminated `[u16; 128]` buffer (`NOTIFYICONDATAW::szTip`),
+/// truncating on scalar character boundaries at most 127 UTF-16 code units.
+#[allow(dead_code)]
+pub(crate) fn encode_tray_tip_utf16(tip: &str) -> [u16; 128] {
+    let mut buf = [0u16; 128];
+    let mut pos = 0usize;
+    let total_units: usize = tip.chars().map(char::len_utf16).sum();
+    let max_units = if total_units > 127 { 126 } else { 127 };
+    for ch in tip.chars() {
+        let mut tmp = [0u16; 2];
+        let enc = ch.encode_utf16(&mut tmp);
+        if pos + enc.len() > max_units {
+            break;
+        }
+        buf[pos..pos + enc.len()].copy_from_slice(enc);
+        pos += enc.len();
+    }
+    if total_units > 127 && pos < 127 {
+        buf[pos] = '\u{2026}' as u16; // '…'
+        pos += 1;
+    }
+    buf[pos] = 0;
+    buf
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrayState {
     pub running: bool,
@@ -143,9 +269,10 @@ pub fn generate_aero_orb_rgba(size: u32, rgb: [u8; 3]) -> Vec<u8> {
 #[cfg(windows)]
 mod imp {
     use super::*;
+    use crate::settings::{is_mouse_vk, is_standalone_mod_vk};
     use std::os::windows::ffi::OsStrExt;
     use std::ptr::{null, null_mut};
-    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI8, AtomicIsize, AtomicU16, AtomicU32, Ordering};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
     use windows_sys::core::GUID;
@@ -165,7 +292,7 @@ mod imp {
         DIB_RGB_COLORS, HBITMAP,
     };
     use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+        CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData, COPYDATASTRUCT,
     };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -183,7 +310,12 @@ mod imp {
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
-        VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+        VK_CONTROL, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT,
+        VK_RWIN, VK_SHIFT,
+    };
+    use windows_sys::Win32::UI::Input::{
+        GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RIDEV_INPUTSINK,
+        RIDEV_REMOVE, RID_INPUT, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE,
     };
     use windows_sys::Win32::UI::Shell::{
         ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD,
@@ -191,12 +323,14 @@ mod imp {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AllowSetForegroundWindow, AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-        DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows, FindWindowW, GetCursorPos, GetMessageW,
-        GetWindowTextW, GetWindowThreadProcessId, IsWindow, IsWindowVisible, KillTimer, PostMessageW, PostQuitMessage,
-        RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer, TrackPopupMenu, TranslateMessage, HICON,
-        ICONINFO, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SW_SHOWNORMAL, TPM_BOTTOMALIGN,
-        TPM_LEFTALIGN, TPM_RETURNCMD, WM_APP, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP,
-        WM_TIMER, WNDCLASSW,
+        DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows, FindWindowW, GetCursorPos,
+        GetMessageW, GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId, IsWindow, IsWindowVisible, KillTimer,
+        PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SendMessageTimeoutW,
+        SetForegroundWindow, SetTimer, SetWindowLongW, TrackPopupMenu, TranslateMessage, GWL_EXSTYLE, HICON,
+        ICONINFO, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SMTO_ABORTIFHUNG, SW_SHOWNORMAL,
+        TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, WM_APP, WM_COPYDATA, WM_DESTROY, WM_HOTKEY, WM_INPUT,
+        WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+        WS_EX_LAYERED, WS_EX_TRANSPARENT,
     };
 
     const TRAY_CLASS_NAME: &str = "MicFilterTrayWndClass";
@@ -207,7 +341,11 @@ mod imp {
     const WM_STOP: u32 = WM_APP + 3;
     const WM_WAKE: u32 = WM_APP + 4;
     const WM_BALLOON: u32 = WM_APP + 5;
+    const WM_DEV_NOTIFY: u32 = WM_APP + 6;
     const WM_DEVICECHANGE: u32 = 0x0219;
+    const PBT_APMRESUMESUSPEND: usize = 0x0007;
+    const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+    const COPYDATA_CLI_MAGIC: usize = 0x4D49_4346; // "MICF"
     static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
     const HK_MUTE: i32 = 1;
@@ -215,12 +353,15 @@ mod imp {
     const HK_PRESET_NEXT: i32 = 3;
     const HK_PRESET_PREV: i32 = 4;
     const TIMER_PTT: usize = 1;
+    const TIMER_DEV_DEBOUNCE: usize = 2;
 
     const CMD_SHOW: u32 = 1001;
     const CMD_MUTE: u32 = 1002;
     const CMD_BYPASS: u32 = 1003;
     const CMD_MONITOR: u32 = 1004;
     const CMD_QUIT: u32 = 1005;
+    const CMD_ANTI_AGC: u32 = 1006;
+    const CMD_RESTART_ENGINE: u32 = 1007;
     const CMD_PRESET_BASE: u32 = 2000;
 
     const CF_UNICODETEXT: u32 = 13;
@@ -481,24 +622,107 @@ mod imp {
         found
     }
 
+    /// Return a sorted, deduplicated list of unique lowercase `.exe` filenames of currently
+    /// running Windows processes (used for per-app automatic profile switching).
+    #[allow(dead_code)]
+    pub fn detect_running_exe_names() -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap.is_null() || snap as isize == -1 {
+                return names;
+            }
+            let mut pe: PROCESSENTRY32W = std::mem::zeroed();
+            pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            if Process32FirstW(snap, &mut pe) != 0 {
+                loop {
+                    let len = pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(pe.szExeFile.len());
+                    if len > 0 {
+                        let name = String::from_utf16_lossy(&pe.szExeFile[..len]).to_ascii_lowercase();
+                        if !name.is_empty() {
+                            names.push(name);
+                        }
+                    }
+                    if Process32NextW(snap, &mut pe) == 0 {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snap);
+        }
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+
     const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
     const RUN_VALUE: &str = "MicFilter";
 
-    /// Check whether Mic Filter is registered to launch automatically at Windows login (HKCU Run).
-    pub fn get_start_with_windows() -> bool {
-        unsafe {
-            let subkey = wide(RUN_SUBKEY);
-            let mut key: HKEY = null_mut();
-            if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut key) != 0 {
-                return false;
-            }
-            let val = wide(RUN_VALUE);
-            let mut ty = 0u32;
-            let mut len = 0u32;
-            let status = RegQueryValueExW(key, val.as_ptr(), null(), &mut ty, null_mut(), &mut len);
-            RegCloseKey(key);
-            status == 0 && (ty == REG_SZ || ty == REG_EXPAND_SZ) && len > 2
+    unsafe fn read_run_registry_value() -> Option<String> {
+        let subkey = wide(RUN_SUBKEY);
+        let mut key: HKEY = null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut key) != 0 {
+            return None;
         }
+        let val = wide(RUN_VALUE);
+        let mut ty = 0u32;
+        let mut byte_len = 0u32;
+        let status = RegQueryValueExW(key, val.as_ptr(), null(), &mut ty, null_mut(), &mut byte_len);
+        if status != 0 || (ty != REG_SZ && ty != REG_EXPAND_SZ) || !(2..=8192).contains(&byte_len) {
+            RegCloseKey(key);
+            return None;
+        }
+        let mut buf = vec![0u16; (byte_len as usize).div_ceil(2)];
+        let mut read_len = (buf.len() * std::mem::size_of::<u16>()) as u32;
+        let status2 = RegQueryValueExW(key, val.as_ptr(), null(), &mut ty, buf.as_mut_ptr().cast(), &mut read_len);
+        RegCloseKey(key);
+        if status2 != 0 {
+            return None;
+        }
+        let units = (read_len as usize / 2).min(buf.len());
+        let nul_pos = buf[..units].iter().position(|&c| c == 0).unwrap_or(units);
+        Some(String::from_utf16_lossy(&buf[..nul_pos]))
+    }
+
+    fn current_exe_normalized() -> Option<String> {
+        let exe = std::env::current_exe().ok()?;
+        let s = exe.to_string_lossy();
+        let norm = normalize_exe_path(&s);
+        if norm.is_empty() { None } else { Some(norm) }
+    }
+
+    /// Check whether Mic Filter is registered to launch automatically at Windows login (HKCU Run)
+    /// AND points to the currently running executable path.
+    pub fn get_start_with_windows() -> bool {
+        let Some(reg_val) = (unsafe { read_run_registry_value() }) else {
+            return false;
+        };
+        let reg_norm = normalize_exe_path(&reg_val);
+        if reg_norm.is_empty() {
+            return false;
+        }
+        match current_exe_normalized() {
+            Some(cur) => reg_norm == cur,
+            None => true,
+        }
+    }
+
+    /// If `HKCU\...\Run\MicFilter` exists and points to a stale/moved executable path,
+    /// rewrite it to the current executable path and return `true`. Returns `false` if no entry
+    /// exists, it already matches, or updating fails.
+    #[allow(dead_code)]
+    pub fn heal_start_with_windows_path() -> bool {
+        let Some(reg_val) = (unsafe { read_run_registry_value() }) else {
+            return false;
+        };
+        let reg_norm = normalize_exe_path(&reg_val);
+        let Some(cur) = current_exe_normalized() else {
+            return false;
+        };
+        if reg_norm.is_empty() || reg_norm == cur {
+            return false;
+        }
+        set_start_with_windows(true).is_ok()
     }
 
     /// Enable or disable automatic launch at Windows login under `HKCU\...\Run` (no admin/UAC required).
@@ -587,6 +811,83 @@ mod imp {
         }
     }
 
+    /// Forward a CLI control command (e.g. `"--toggle-mute"`, `"--preset Broadcast Warm"`) to an
+    /// already-running Mic Filter instance over `WM_COPYDATA`. Returns `true` if acknowledged.
+    #[allow(dead_code)]
+    pub fn send_cli_to_running_instance(cmd: &str) -> bool {
+        let trimmed = cmd.trim();
+        if trimmed.is_empty() || trimmed.len() > 4096 {
+            return false;
+        }
+        unsafe {
+            let cls = wide(TRAY_CLASS_NAME);
+            let existing = FindWindowW(cls.as_ptr(), null());
+            if existing.is_null() {
+                return false;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(existing, &mut pid);
+            if pid != 0 {
+                AllowSetForegroundWindow(pid);
+            }
+            let bytes = trimmed.as_bytes();
+            let cds = COPYDATASTRUCT {
+                dwData: COPYDATA_CLI_MAGIC,
+                cbData: bytes.len() as u32,
+                lpData: bytes.as_ptr() as *mut std::ffi::c_void,
+            };
+            let mut result: usize = 0;
+            let ok = SendMessageTimeoutW(
+                existing,
+                WM_COPYDATA,
+                0,
+                &cds as *const COPYDATASTRUCT as LPARAM,
+                SMTO_ABORTIFHUNG,
+                2000,
+                &mut result,
+            );
+            ok != 0 && result != 0
+        }
+    }
+
+    unsafe fn read_hkcu_dword(subkey: &str, value_name: &str) -> Option<u32> {
+        let sk = wide(subkey);
+        let vn = wide(value_name);
+        let mut hkey: HKEY = null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, sk.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+            return None;
+        }
+        let mut ty: u32 = 0;
+        let mut data: u32 = 0;
+        let mut cb: u32 = std::mem::size_of::<u32>() as u32;
+        let rc = RegQueryValueExW(
+            hkey,
+            vn.as_ptr(),
+            null_mut(),
+            &mut ty,
+            (&mut data as *mut u32).cast(),
+            &mut cb,
+        );
+        RegCloseKey(hkey);
+        if rc == 0 && ty == REG_DWORD { Some(data) } else { None }
+    }
+
+    /// Query Windows Dark Mode preference (`AppsUseLightTheme == 0` -> `true`) and the DWM
+    /// system accent color (`HKCU\Software\Microsoft\Windows\DWM\AccentColor`, `0xAABBGGRR` -> `[r, g, b]`).
+    #[allow(dead_code)]
+    pub fn get_windows_theme_and_accent() -> (bool, Option<[u8; 3]>) {
+        unsafe {
+            let dark_mode = read_hkcu_dword(
+                "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                "AppsUseLightTheme",
+            )
+            .is_some_and(|v| v == 0);
+            let accent = read_hkcu_dword("Software\\Microsoft\\Windows\\DWM", "AccentColor")
+                .map(parse_dwm_accent_abgr);
+            (dark_mode, accent)
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Win32 Clipboard Helpers (zero external crates)
     // -----------------------------------------------------------------------
@@ -661,13 +962,207 @@ mod imp {
     }
 
     // -----------------------------------------------------------------------
-    // Tray + Global Hotkeys + PTT/PTM Timer + Device Change + Notifications
+    // Core Audio IMMNotificationClient (Zero-Polling Endpoint Notifications)
     // -----------------------------------------------------------------------
+    const IID_IUNKNOWN: GUID = GUID::from_u128(0x00000000_0000_0000_c000_000000000046);
+    const IID_IMM_NOTIFICATION_CLIENT: GUID = GUID::from_u128(0x7991eec9_7e89_4d85_8390_6c703cec60c0);
+    const E_NOINTERFACE: i32 = -2_147_467_262; // 0x80004002
+    const E_POINTER: i32 = -2_147_467_261; // 0x80004003
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct PropertyKey {
+        fmtid: GUID,
+        pid: u32,
+    }
+
+    #[repr(C)]
+    struct ImmNotificationClientVtbl {
+        query_interface:
+            unsafe extern "system" fn(*mut DeviceNotifyClient, *const GUID, *mut *mut std::ffi::c_void) -> i32,
+        add_ref: unsafe extern "system" fn(*mut DeviceNotifyClient) -> u32,
+        release: unsafe extern "system" fn(*mut DeviceNotifyClient) -> u32,
+        on_device_state_changed: unsafe extern "system" fn(*mut DeviceNotifyClient, *const u16, u32) -> i32,
+        on_device_added: unsafe extern "system" fn(*mut DeviceNotifyClient, *const u16) -> i32,
+        on_device_removed: unsafe extern "system" fn(*mut DeviceNotifyClient, *const u16) -> i32,
+        on_default_device_changed: unsafe extern "system" fn(*mut DeviceNotifyClient, u32, u32, *const u16) -> i32,
+        on_property_value_changed: unsafe extern "system" fn(*mut DeviceNotifyClient, *const u16, PropertyKey) -> i32,
+    }
+
+    #[repr(C)]
+    struct DeviceNotifyClient {
+        vtbl: *const ImmNotificationClientVtbl,
+        ref_count: AtomicU32,
+        hwnd: AtomicIsize,
+    }
+
+    static IMM_NOTIFY_VTBL: ImmNotificationClientVtbl = ImmNotificationClientVtbl {
+        query_interface: dev_notify_qi,
+        add_ref: dev_notify_add_ref,
+        release: dev_notify_release,
+        on_device_state_changed: dev_notify_state_changed,
+        on_device_added: dev_notify_added,
+        on_device_removed: dev_notify_removed,
+        on_default_device_changed: dev_notify_default_changed,
+        on_property_value_changed: dev_notify_prop_changed,
+    };
+
+    unsafe extern "system" fn dev_notify_qi(
+        this: *mut DeviceNotifyClient,
+        riid: *const GUID,
+        ppv: *mut *mut std::ffi::c_void,
+    ) -> i32 {
+        if ppv.is_null() {
+            return E_POINTER;
+        }
+        *ppv = null_mut();
+        if this.is_null() || riid.is_null() {
+            return E_NOINTERFACE;
+        }
+        if guid_eq(&*riid, &IID_IUNKNOWN) || guid_eq(&*riid, &IID_IMM_NOTIFICATION_CLIENT) {
+            dev_notify_add_ref(this);
+            *ppv = this.cast();
+            0
+        } else {
+            E_NOINTERFACE
+        }
+    }
+
+    unsafe extern "system" fn dev_notify_add_ref(this: *mut DeviceNotifyClient) -> u32 {
+        if this.is_null() {
+            return 0;
+        }
+        (*this).ref_count.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    unsafe extern "system" fn dev_notify_release(this: *mut DeviceNotifyClient) -> u32 {
+        if this.is_null() {
+            return 0;
+        }
+        let prev = (*this).ref_count.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            drop(Box::from_raw(this));
+            0
+        } else {
+            prev.saturating_sub(1)
+        }
+    }
+
+    #[inline]
+    unsafe fn dev_notify_ping(this: *mut DeviceNotifyClient) -> i32 {
+        if !this.is_null() {
+            let h = (*this).hwnd.load(Ordering::Acquire);
+            if h != 0 {
+                PostMessageW(h as HWND, WM_DEV_NOTIFY, 0, 0);
+            }
+        }
+        0
+    }
+
+    unsafe extern "system" fn dev_notify_state_changed(
+        this: *mut DeviceNotifyClient,
+        _dev_id: *const u16,
+        _new_state: u32,
+    ) -> i32 {
+        dev_notify_ping(this)
+    }
+
+    unsafe extern "system" fn dev_notify_added(this: *mut DeviceNotifyClient, _dev_id: *const u16) -> i32 {
+        dev_notify_ping(this)
+    }
+
+    unsafe extern "system" fn dev_notify_removed(this: *mut DeviceNotifyClient, _dev_id: *const u16) -> i32 {
+        dev_notify_ping(this)
+    }
+
+    unsafe extern "system" fn dev_notify_default_changed(
+        this: *mut DeviceNotifyClient,
+        _flow: u32,
+        _role: u32,
+        _dev_id: *const u16,
+    ) -> i32 {
+        dev_notify_ping(this)
+    }
+
+    unsafe extern "system" fn dev_notify_prop_changed(
+        this: *mut DeviceNotifyClient,
+        _dev_id: *const u16,
+        _key: PropertyKey,
+    ) -> i32 {
+        dev_notify_ping(this)
+    }
+
+    struct DeviceNotifyGuard {
+        enumerator: ComPtr,
+        client: *mut DeviceNotifyClient,
+        registered: bool,
+    }
+
+    impl DeviceNotifyGuard {
+        unsafe fn register(hwnd: HWND) -> Option<Self> {
+            let mut enum_raw: *mut std::ffi::c_void = null_mut();
+            let hr = CoCreateInstance(
+                &CLSID_MM_DEVICE_ENUMERATOR,
+                null_mut(),
+                CLSCTX_ALL,
+                &IID_IMM_DEVICE_ENUMERATOR,
+                &mut enum_raw,
+            );
+            if hr < 0 || enum_raw.is_null() {
+                return None;
+            }
+            let enumerator = ComPtr(enum_raw);
+            let client = Box::into_raw(Box::new(DeviceNotifyClient {
+                vtbl: &IMM_NOTIFY_VTBL,
+                ref_count: AtomicU32::new(1),
+                hwnd: AtomicIsize::new(hwnd as isize),
+            }));
+            let vtbl = *(enumerator.0 as *const *const usize);
+            type RegFn = unsafe extern "system" fn(*mut std::ffi::c_void, *mut std::ffi::c_void) -> i32;
+            let reg: RegFn = std::mem::transmute(*vtbl.add(6));
+            let hr_reg = reg(enumerator.0, client.cast());
+            if hr_reg < 0 {
+                dev_notify_release(client);
+                return None;
+            }
+            Some(Self { enumerator, client, registered: true })
+        }
+    }
+
+    impl Drop for DeviceNotifyGuard {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.client.is_null() {
+                    (*self.client).hwnd.store(0, Ordering::Release);
+                    if self.registered && !self.enumerator.0.is_null() {
+                        let vtbl = *(self.enumerator.0 as *const *const usize);
+                        type UnregFn = unsafe extern "system" fn(*mut std::ffi::c_void, *mut std::ffi::c_void) -> i32;
+                        let unreg: UnregFn = std::mem::transmute(*vtbl.add(7));
+                        let _ = unreg(self.enumerator.0, self.client.cast());
+                    }
+                    dev_notify_release(self.client);
+                    self.client = null_mut();
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Tray + Global Hotkeys + Raw Input PTT/PTM + Power/Device/CLI Events
+    // -----------------------------------------------------------------------
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    struct TrayMeta {
+        tooltip_extra: String,
+        anti_agc_enabled: bool,
+    }
+
     struct SharedTray {
         state: Mutex<TrayState>,
+        meta: Mutex<TrayMeta>,
         pending_balloon: Mutex<Option<(String, String, bool)>>,
         stop_requested: AtomicBool,
         tx: Sender<SysEvent>,
+        ext_tx: Sender<SysExtEvent>,
         ctx: egui::Context,
     }
 
@@ -690,6 +1185,11 @@ mod imp {
         cur_paused: bool,
         ptt_last_held: Option<Instant>,
         ptt_last_sent_muted: Option<bool>,
+        raw_mouse_registered: bool,
+        raw_kbd_registered: bool,
+        raw_key_down: [bool; 256],
+        dev_debounce_armed: bool,
+        last_power_resume: Option<Instant>,
     }
 
     // Stored in a thread-local because only this dedicated thread runs `wnd_proc`.
@@ -701,18 +1201,23 @@ mod imp {
         hwnd: Arc<AtomicIsize>,
         shared: Arc<SharedTray>,
         rx: Receiver<SysEvent>,
+        ext_rx: Receiver<SysExtEvent>,
         last_state: TrayState,
+        last_meta: TrayMeta,
         thread: Option<std::thread::JoinHandle<()>>,
     }
 
     impl SystemBridge {
         pub fn new(ctx: egui::Context, initial: TrayState) -> Self {
             let (tx, rx) = mpsc::channel();
+            let (ext_tx, ext_rx) = mpsc::channel();
             let shared = Arc::new(SharedTray {
                 state: Mutex::new(initial.clone()),
+                meta: Mutex::new(TrayMeta::default()),
                 pending_balloon: Mutex::new(None),
                 stop_requested: AtomicBool::new(false),
                 tx,
+                ext_tx,
                 ctx,
             });
             let hwnd_cell = Arc::new(AtomicIsize::new(0));
@@ -724,12 +1229,29 @@ mod imp {
                 .spawn(move || unsafe { run_thread(sh2, hw2) })
                 .ok();
 
-            Self { hwnd: hwnd_cell, shared, rx, last_state: initial, thread }
+            Self {
+                hwnd: hwnd_cell,
+                shared,
+                rx,
+                ext_rx,
+                last_state: initial,
+                last_meta: TrayMeta::default(),
+                thread,
+            }
         }
 
         pub fn poll(&self) -> Vec<SysEvent> {
             let mut out = Vec::new();
             while let Ok(ev) = self.rx.try_recv() {
+                out.push(ev);
+            }
+            out
+        }
+
+        #[allow(dead_code)]
+        pub fn poll_ext(&self) -> Vec<SysExtEvent> {
+            let mut out = Vec::new();
+            while let Ok(ev) = self.ext_rx.try_recv() {
                 out.push(ev);
             }
             out
@@ -742,6 +1264,26 @@ mod imp {
             self.last_state = state.clone();
             if let Ok(mut guard) = self.shared.state.lock() {
                 *guard = state;
+            }
+            let h = self.hwnd.load(Ordering::Acquire);
+            if h != 0 {
+                unsafe {
+                    PostMessageW(h as HWND, WM_SYNC, 0, 0);
+                }
+            }
+        }
+
+        /// Update dynamic tray tooltip metadata (e.g. active preset / device status) and the
+        /// Anti-AGC checkmark in the tray popup menu.
+        #[allow(dead_code)]
+        pub fn set_tray_meta(&mut self, tooltip_extra: String, anti_agc_enabled: bool) {
+            let next = TrayMeta { tooltip_extra, anti_agc_enabled };
+            if next == self.last_meta {
+                return;
+            }
+            self.last_meta = next.clone();
+            if let Ok(mut guard) = self.shared.meta.lock() {
+                *guard = next;
             }
             let h = self.hwnd.load(Ordering::Acquire);
             if h != 0 {
@@ -789,6 +1331,9 @@ mod imp {
     }
 
     fn hotkey_spec(choice: HotkeyChoice) -> Option<(u32, u32)> {
+        if choice.uses_raw_input() {
+            return None;
+        }
         let (m, vk) = choice.spec()?;
         let mut mods = MOD_NOREPEAT;
         if m & HK_MOD_CTRL != 0 {
@@ -810,34 +1355,68 @@ mod imp {
         (GetAsyncKeyState(vk) as u16 & 0x8000) != 0
     }
 
-    /// Check whether the configured mute hotkey is currently held down (used for PTT / Push-to-Mute).
-    unsafe fn is_hotkey_held(choice: HotkeyChoice) -> bool {
-        let Some((mods, vk)) = choice.spec() else {
-            return false;
-        };
-        if !key_down(vk as i32) {
+    unsafe fn vk_down_with_override(vk: u16, ov: Option<(u16, bool)>) -> bool {
+        if let Some((ov_vk, ov_down)) = ov {
+            if ov_vk == vk {
+                return ov_down;
+            }
+        }
+        key_down(vk as i32)
+    }
+
+    unsafe fn mods_held_with_override(req_mods: u8, ov: Option<(u16, bool)>) -> bool {
+        if req_mods & HK_MOD_CTRL != 0
+            && !(vk_down_with_override(VK_LCONTROL, ov) || vk_down_with_override(VK_RCONTROL, ov))
+        {
             return false;
         }
-        if mods & HK_MOD_CTRL != 0 && !key_down(VK_CONTROL as i32) {
+        if req_mods & HK_MOD_ALT != 0
+            && !(vk_down_with_override(VK_LMENU, ov) || vk_down_with_override(VK_RMENU, ov))
+        {
             return false;
         }
-        if mods & HK_MOD_ALT != 0 && !key_down(VK_MENU as i32) {
+        if req_mods & HK_MOD_SHIFT != 0
+            && !(vk_down_with_override(VK_LSHIFT, ov) || vk_down_with_override(VK_RSHIFT, ov))
+        {
             return false;
         }
-        if mods & HK_MOD_SHIFT != 0 && !key_down(VK_SHIFT as i32) {
-            return false;
-        }
-        if mods & HK_MOD_WIN != 0 && !(key_down(VK_LWIN as i32) || key_down(VK_RWIN as i32)) {
+        if req_mods & HK_MOD_WIN != 0 && !(vk_down_with_override(VK_LWIN, ov) || vk_down_with_override(VK_RWIN, ov)) {
             return false;
         }
         true
     }
 
-    /// Poll for a newly pressed non-modifier key combo while the UI is recording a custom hotkey.
-    /// Returns `Some(Ok(HotkeyChoice))` when a key is pressed, `Some(Err(()))` if Escape cancels.
+    /// Check whether the configured hotkey is currently held down (used for PTT / Push-to-Mute).
+    unsafe fn is_hotkey_held_with_override(choice: HotkeyChoice, ov: Option<(u16, bool)>) -> bool {
+        let Some((mods, vk)) = choice.spec() else {
+            return false;
+        };
+        if !vk_down_with_override(vk, ov) {
+            return false;
+        }
+        mods_held_with_override(mods, ov)
+    }
+
+    fn is_modifier_vk(vk: u16) -> bool {
+        matches!(
+            vk,
+            0x10..=0x12 | 0x5B | 0x5C | 0xA0..=0xA5
+        )
+    }
+
+    static PENDING_STANDALONE_MOD: AtomicU16 = AtomicU16::new(0);
+    static PENDING_MOD_CANCELLED: AtomicBool = AtomicBool::new(false);
+
+    /// Poll for a newly pressed key/mouse combo while the UI is recording a custom hotkey.
+    /// Supports keyboard keys, `Mouse3`/`Mouse4`/`Mouse5` (`0x04..=0x06`), and standalone
+    /// right-side modifiers (`Right Shift` `0xA1`, `Right Ctrl` `0xA3`, `Right Alt` `0xA5`,
+    /// captured cleanly on release when not combined with another key).
+    /// Returns `Some(Ok(HotkeyChoice))` when captured, `Some(Err(()))` if Escape cancels.
     pub fn poll_hotkey_capture() -> Option<Result<HotkeyChoice, ()>> {
         unsafe {
             if key_down(VK_ESCAPE as i32) {
+                PENDING_STANDALONE_MOD.store(0, Ordering::Relaxed);
+                PENDING_MOD_CANCELLED.store(false, Ordering::Relaxed);
                 return Some(Err(()));
             }
             let mut mods = 0u8;
@@ -853,12 +1432,41 @@ mod imp {
             if key_down(VK_LWIN as i32) || key_down(VK_RWIN as i32) {
                 mods |= HK_MOD_WIN;
             }
+            // Mouse3 / Mouse4 / Mouse5 (0x04..=0x06)
+            for vk in 0x04u16..=0x06u16 {
+                if is_bindable_vk(vk) && key_down(vk as i32) {
+                    PENDING_STANDALONE_MOD.store(0, Ordering::Relaxed);
+                    PENDING_MOD_CANCELLED.store(true, Ordering::Relaxed);
+                    return Some(Ok(HotkeyChoice::Custom { mods, vk }));
+                }
+            }
+            // Regular keyboard keys (skip standalone right-side modifiers so Right Ctrl + M still works)
             for vk in 0x08u16..=0xDEu16 {
-                if !is_bindable_vk(vk) {
+                if !is_bindable_vk(vk) || is_standalone_mod_vk(vk) {
                     continue;
                 }
                 if key_down(vk as i32) {
+                    PENDING_STANDALONE_MOD.store(0, Ordering::Relaxed);
+                    PENDING_MOD_CANCELLED.store(true, Ordering::Relaxed);
                     return Some(Ok(HotkeyChoice::Custom { mods, vk }));
+                }
+            }
+            // Standalone right-side modifiers (captured cleanly on release without combining)
+            let right_mods = [VK_RSHIFT, VK_RCONTROL, VK_RMENU];
+            let pending = PENDING_STANDALONE_MOD.load(Ordering::Relaxed);
+            if pending != 0 {
+                if !key_down(pending as i32) {
+                    PENDING_STANDALONE_MOD.store(0, Ordering::Relaxed);
+                    return Some(Ok(HotkeyChoice::Custom { mods: 0, vk: pending }));
+                }
+            } else {
+                let any_right_down = right_mods.iter().copied().find(|&vk| key_down(vk as i32));
+                if let Some(rvk) = any_right_down {
+                    if !PENDING_MOD_CANCELLED.load(Ordering::Relaxed) {
+                        PENDING_STANDALONE_MOD.store(rvk, Ordering::Relaxed);
+                    }
+                } else {
+                    PENDING_MOD_CANCELLED.store(false, Ordering::Relaxed);
                 }
             }
             None
@@ -956,7 +1564,7 @@ mod imp {
         hicon
     }
 
-    unsafe fn apply_tray_visual(hwnd: HWND, action: u32, icons: &Icons, st: &TrayState) {
+    unsafe fn apply_tray_visual(hwnd: HWND, action: u32, icons: &Icons, st: &TrayState, meta: &TrayMeta) {
         let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
         nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
         nid.hWnd = hwnd;
@@ -972,7 +1580,7 @@ mod imp {
         } else {
             icons.active
         };
-        let tip = if !st.running {
+        let base = if !st.running {
             "Mic Filter — Stopped"
         } else if st.muted {
             "Mic Filter — MUTED"
@@ -981,10 +1589,208 @@ mod imp {
         } else {
             "Mic Filter — Active"
         };
-        let w = wide(tip);
-        let n = w.len().min(nid.szTip.len() - 1);
-        nid.szTip[..n].copy_from_slice(&w[..n]);
+        let tip = format_tray_tooltip(base, &st.active_preset, &meta.tooltip_extra);
+        nid.szTip = encode_tray_tip_utf16(&tip);
         Shell_NotifyIconW(action, &nid);
+    }
+
+    unsafe fn sync_raw_input(hwnd: HWND, tctx: &mut ThreadCtx, need_mouse: bool, need_kbd: bool) {
+        let rid_size = std::mem::size_of::<RAWINPUTDEVICE>() as u32;
+        if need_mouse != tctx.raw_mouse_registered {
+            let dev = RAWINPUTDEVICE {
+                usUsagePage: 0x01,
+                usUsage: 0x02,
+                dwFlags: if need_mouse { RIDEV_INPUTSINK } else { RIDEV_REMOVE },
+                hwndTarget: if need_mouse { hwnd } else { null_mut() },
+            };
+            let ok = RegisterRawInputDevices(&dev, 1, rid_size) != 0;
+            tctx.raw_mouse_registered = if need_mouse { ok } else { false };
+        }
+        if need_kbd != tctx.raw_kbd_registered {
+            let dev = RAWINPUTDEVICE {
+                usUsagePage: 0x01,
+                usUsage: 0x06,
+                dwFlags: if need_kbd { RIDEV_INPUTSINK } else { RIDEV_REMOVE },
+                hwndTarget: if need_kbd { hwnd } else { null_mut() },
+            };
+            let ok = RegisterRawInputDevices(&dev, 1, rid_size) != 0;
+            tctx.raw_kbd_registered = if need_kbd { ok } else { false };
+        }
+        if !tctx.raw_mouse_registered && !tctx.raw_kbd_registered {
+            tctx.raw_key_down = [false; 256];
+        }
+    }
+
+    fn raw_input_covers_choice(tctx: &ThreadCtx, choice: HotkeyChoice) -> bool {
+        let Some((mods, vk)) = choice.spec() else {
+            return false;
+        };
+        if is_mouse_vk(vk) {
+            tctx.raw_mouse_registered && (mods == 0 || tctx.raw_kbd_registered)
+        } else {
+            tctx.raw_kbd_registered
+        }
+    }
+
+    unsafe fn evaluate_ptt_state(
+        hwnd: HWND,
+        tctx: &mut ThreadCtx,
+        st: &TrayState,
+        ov: Option<(u16, bool)>,
+    ) -> Option<(Arc<SharedTray>, bool)> {
+        if st.hotkeys_paused || st.mute_mode == MuteMode::Toggle || st.mute_hotkey == HotkeyChoice::None {
+            KillTimer(hwnd, TIMER_PTT);
+            return None;
+        }
+        let held = is_hotkey_held_with_override(st.mute_hotkey, ov);
+        let now = Instant::now();
+        let raw_active = raw_input_covers_choice(tctx, st.mute_hotkey);
+        let desired_muted = match st.mute_mode {
+            MuteMode::PushToMute => {
+                if raw_active {
+                    if held {
+                        SetTimer(hwnd, TIMER_PTT, 250, None);
+                    } else {
+                        KillTimer(hwnd, TIMER_PTT);
+                    }
+                }
+                held
+            }
+            MuteMode::PushToTalk => {
+                if held {
+                    tctx.ptt_last_held = Some(now);
+                    if raw_active {
+                        SetTimer(hwnd, TIMER_PTT, 250, None);
+                    }
+                    false
+                } else if let Some(t) = tctx.ptt_last_held {
+                    let release_dur = Duration::from_millis(st.ptt_release_ms as u64);
+                    let elapsed = now.duration_since(t);
+                    if elapsed >= release_dur {
+                        if raw_active {
+                            KillTimer(hwnd, TIMER_PTT);
+                        }
+                        true
+                    } else {
+                        if raw_active {
+                            let rem_ms = release_dur
+                                .saturating_sub(elapsed)
+                                .as_millis()
+                                .clamp(10, 5000) as u32;
+                            SetTimer(hwnd, TIMER_PTT, rem_ms, None);
+                        }
+                        false
+                    }
+                } else {
+                    if raw_active {
+                        KillTimer(hwnd, TIMER_PTT);
+                    }
+                    true
+                }
+            }
+            MuteMode::Toggle => return None,
+        };
+        if tctx.ptt_last_sent_muted != Some(desired_muted) {
+            tctx.ptt_last_sent_muted = Some(desired_muted);
+            if desired_muted != st.muted {
+                return Some((tctx.shared.clone(), desired_muted));
+            }
+        }
+        None
+    }
+
+    unsafe fn handle_raw_input_event(
+        hwnd: HWND,
+        tctx: &mut ThreadCtx,
+        vk: u16,
+        is_down: bool,
+    ) -> Option<(Arc<SharedTray>, SysEvent)> {
+        let idx = vk as usize;
+        if idx >= tctx.raw_key_down.len() {
+            return None;
+        }
+        let was_down = tctx.raw_key_down[idx];
+        tctx.raw_key_down[idx] = is_down;
+
+        let st = tctx.shared.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if st.hotkeys_paused {
+            return None;
+        }
+
+        // Zero-jitter Push-to-Talk / Push-to-Mute transitions
+        if st.mute_mode != MuteMode::Toggle {
+            if let Some((req_mods, mute_vk)) = st.mute_hotkey.spec() {
+                if vk == mute_vk || (req_mods != 0 && is_modifier_vk(vk)) {
+                    if let Some((sh, desired_muted)) = evaluate_ptt_state(hwnd, tctx, &st, Some((vk, is_down))) {
+                        return Some((sh, SysEvent::SetMuted(desired_muted)));
+                    }
+                }
+            }
+        }
+
+        // Toggle bindings handled via Raw Input (Mouse3/4/5 & standalone right-side modifiers)
+        if !is_down || was_down {
+            return None;
+        }
+
+        let mut candidates: [(Option<(u8, u16)>, SysEvent); 4] = [
+            (
+                if st.mute_mode == MuteMode::Toggle && st.mute_hotkey.uses_raw_input() {
+                    st.mute_hotkey.spec()
+                } else {
+                    None
+                },
+                SysEvent::ToggleMute,
+            ),
+            (
+                if st.bypass_hotkey.uses_raw_input() && !st.bypass_hotkey.conflicts_with(st.mute_hotkey) {
+                    st.bypass_hotkey.spec()
+                } else {
+                    None
+                },
+                SysEvent::ToggleBypass,
+            ),
+            (
+                if st.preset_next_hotkey.uses_raw_input()
+                    && !st.preset_next_hotkey.conflicts_with(st.mute_hotkey)
+                    && !st.preset_next_hotkey.conflicts_with(st.bypass_hotkey)
+                {
+                    st.preset_next_hotkey.spec()
+                } else {
+                    None
+                },
+                SysEvent::NextPreset,
+            ),
+            (
+                if st.preset_prev_hotkey.uses_raw_input()
+                    && !st.preset_prev_hotkey.conflicts_with(st.mute_hotkey)
+                    && !st.preset_prev_hotkey.conflicts_with(st.bypass_hotkey)
+                    && !st.preset_prev_hotkey.conflicts_with(st.preset_next_hotkey)
+                {
+                    st.preset_prev_hotkey.spec()
+                } else {
+                    None
+                },
+                SysEvent::PrevPreset,
+            ),
+        ];
+
+        // Check bindings that require modifiers before unmodified bindings on the same VK.
+        let ov = Some((vk, true));
+        for require_mods in [true, false] {
+            for (spec_opt, ev) in &mut candidates {
+                let Some((req_mods, req_vk)) = *spec_opt else {
+                    continue;
+                };
+                if (req_mods != 0) != require_mods {
+                    continue;
+                }
+                if req_vk == vk && mods_held_with_override(req_mods, ov) {
+                    return Some((tctx.shared.clone(), ev.clone()));
+                }
+            }
+        }
+        None
     }
 
     unsafe fn sync_hotkeys(hwnd: HWND, tctx: &mut ThreadCtx, st: &TrayState) {
@@ -1010,39 +1816,92 @@ mod imp {
                 };
             }
 
+            let mut need_raw_mouse = false;
+            let mut need_raw_kbd = false;
+            let mut mark_raw = |choice: HotkeyChoice| {
+                if let Some((mods, vk)) = choice.spec() {
+                    if is_mouse_vk(vk) {
+                        need_raw_mouse = true;
+                        if mods != 0 {
+                            need_raw_kbd = true;
+                        }
+                    } else {
+                        need_raw_kbd = true;
+                    }
+                }
+            };
+
             if !st.hotkeys_paused {
+                let try_reg = |id: i32, slot_name: &str, choice: HotkeyChoice| {
+                    if let Some((mods, vk)) = hotkey_spec(choice) {
+                        if RegisterHotKey(hwnd, id, mods, vk) == 0 {
+                            emit_ext(
+                                &tctx.shared,
+                                SysExtEvent::HotkeyConflict(format!(
+                                    "{slot_name} ({}) is already in use by another app",
+                                    choice.label()
+                                )),
+                            );
+                        }
+                    }
+                };
+
                 match st.mute_mode {
                     MuteMode::Toggle => {
-                        if let Some((mods, vk)) = hotkey_spec(st.mute_hotkey) {
-                            RegisterHotKey(hwnd, HK_MUTE, mods, vk);
+                        if st.mute_hotkey.uses_raw_input() {
+                            mark_raw(st.mute_hotkey);
+                        } else {
+                            try_reg(HK_MUTE, "Mute hotkey", st.mute_hotkey);
                         }
                     }
                     MuteMode::PushToMute | MuteMode::PushToTalk => {
                         if st.mute_hotkey != HotkeyChoice::None {
-                            SetTimer(hwnd, TIMER_PTT, 20, None);
+                            mark_raw(st.mute_hotkey);
                         }
                     }
                 }
 
                 if !st.bypass_hotkey.conflicts_with(st.mute_hotkey) {
-                    if let Some((mods, vk)) = hotkey_spec(st.bypass_hotkey) {
-                        RegisterHotKey(hwnd, HK_BYPASS, mods, vk);
+                    if st.bypass_hotkey.uses_raw_input() {
+                        mark_raw(st.bypass_hotkey);
+                    } else {
+                        try_reg(HK_BYPASS, "Bypass hotkey", st.bypass_hotkey);
                     }
                 }
                 if !st.preset_next_hotkey.conflicts_with(st.mute_hotkey)
                     && !st.preset_next_hotkey.conflicts_with(st.bypass_hotkey)
                 {
-                    if let Some((mods, vk)) = hotkey_spec(st.preset_next_hotkey) {
-                        RegisterHotKey(hwnd, HK_PRESET_NEXT, mods, vk);
+                    if st.preset_next_hotkey.uses_raw_input() {
+                        mark_raw(st.preset_next_hotkey);
+                    } else {
+                        try_reg(HK_PRESET_NEXT, "Next Preset hotkey", st.preset_next_hotkey);
                     }
                 }
                 if !st.preset_prev_hotkey.conflicts_with(st.mute_hotkey)
                     && !st.preset_prev_hotkey.conflicts_with(st.bypass_hotkey)
                     && !st.preset_prev_hotkey.conflicts_with(st.preset_next_hotkey)
                 {
-                    if let Some((mods, vk)) = hotkey_spec(st.preset_prev_hotkey) {
-                        RegisterHotKey(hwnd, HK_PRESET_PREV, mods, vk);
+                    if st.preset_prev_hotkey.uses_raw_input() {
+                        mark_raw(st.preset_prev_hotkey);
+                    } else {
+                        try_reg(HK_PRESET_PREV, "Previous Preset hotkey", st.preset_prev_hotkey);
                     }
+                }
+            }
+
+            sync_raw_input(hwnd, tctx, need_raw_mouse, need_raw_kbd);
+
+            if !st.hotkeys_paused
+                && st.mute_mode != MuteMode::Toggle
+                && st.mute_hotkey != HotkeyChoice::None
+            {
+                if raw_input_covers_choice(tctx, st.mute_hotkey) {
+                    if let Some((sh, desired_muted)) = evaluate_ptt_state(hwnd, tctx, st, None) {
+                        emit(&sh, SysEvent::SetMuted(desired_muted));
+                    }
+                } else {
+                    // Fallback 20 ms polling if Raw Input registration was denied by the OS.
+                    SetTimer(hwnd, TIMER_PTT, 20, None);
                 }
             }
 
@@ -1076,8 +1935,14 @@ mod imp {
         shared.ctx.request_repaint();
     }
 
+    unsafe fn emit_ext(shared: &SharedTray, ev: SysExtEvent) {
+        let _ = shared.ext_tx.send(ev);
+        shared.ctx.request_repaint();
+    }
+
     unsafe fn show_menu(hwnd: HWND, shared: &SharedTray) {
         let st = shared.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let meta = shared.meta.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let menu = CreatePopupMenu();
         if menu.is_null() {
             return;
@@ -1086,6 +1951,8 @@ mod imp {
         let mute_lbl = wide("Mute Mic");
         let bypass_lbl = wide("Bypass Filters");
         let mon_lbl = wide("Monitor Headphones");
+        let anti_agc_lbl = wide("Anti-AGC Lock");
+        let restart_lbl = wide("Restart Audio Engine");
         let presets_lbl = wide("Presets");
         let quit_lbl = wide("Quit");
 
@@ -1108,6 +1975,12 @@ mod imp {
             MF_STRING | if st.monitor { MF_CHECKED } else { MF_UNCHECKED },
             CMD_MONITOR as usize,
             mon_lbl.as_ptr(),
+        );
+        AppendMenuW(
+            menu,
+            MF_STRING | if meta.anti_agc_enabled { MF_CHECKED } else { MF_UNCHECKED },
+            CMD_ANTI_AGC as usize,
+            anti_agc_lbl.as_ptr(),
         );
 
         // Native Presets submenu
@@ -1134,6 +2007,7 @@ mod imp {
         };
 
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        AppendMenuW(menu, MF_STRING, CMD_RESTART_ENGINE as usize, restart_lbl.as_ptr());
         AppendMenuW(menu, MF_STRING, CMD_QUIT as usize, quit_lbl.as_ptr());
 
         let mut pt = POINT { x: 0, y: 0 };
@@ -1156,9 +2030,31 @@ mod imp {
                 CMD_MUTE => emit(shared, SysEvent::ToggleMute),
                 CMD_BYPASS => emit(shared, SysEvent::ToggleBypass),
                 CMD_MONITOR => emit(shared, SysEvent::ToggleMonitor),
+                CMD_ANTI_AGC => emit_ext(shared, SysExtEvent::ToggleAntiAgc),
+                CMD_RESTART_ENGINE => emit_ext(shared, SysExtEvent::RestartEngine),
                 CMD_QUIT => emit(shared, SysEvent::Quit),
                 _ => {}
             }
+        }
+    }
+
+    unsafe fn arm_device_debounce(hwnd: HWND) {
+        let should_arm = CTX.with(|c| {
+            let Ok(mut guard) = c.try_borrow_mut() else {
+                return false;
+            };
+            let Some(tctx) = guard.as_mut() else {
+                return false;
+            };
+            if tctx.dev_debounce_armed {
+                false
+            } else {
+                tctx.dev_debounce_armed = true;
+                true
+            }
+        });
+        if should_arm {
+            SetTimer(hwnd, TIMER_DEV_DEBOUNCE, 250, None);
         }
     }
 
@@ -1169,12 +2065,13 @@ mod imp {
                 c.try_borrow().ok().and_then(|g| {
                     g.as_ref().map(|t| {
                         let st = t.shared.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                        (t.icons, st)
+                        let meta = t.shared.meta.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        (t.icons, st, meta)
                     })
                 })
             });
-            if let Some((icons, st)) = snap {
-                apply_tray_visual(hwnd, NIM_ADD, &icons, &st);
+            if let Some((icons, st, meta)) = snap {
+                apply_tray_visual(hwnd, NIM_ADD, &icons, &st, &meta);
             }
             return 0;
         }
@@ -1186,6 +2083,7 @@ mod imp {
                 if let Some(shared) = shared {
                     match mouse_msg {
                         WM_LBUTTONUP | WM_LBUTTONDBLCLK => emit(&shared, SysEvent::Show),
+                        WM_MBUTTONUP => emit(&shared, SysEvent::ToggleMute),
                         WM_RBUTTONUP => show_menu(hwnd, &shared),
                         _ => {}
                     }
@@ -1199,6 +2097,30 @@ mod imp {
                 }
                 0
             }
+            WM_COPYDATA => {
+                if lparam == 0 {
+                    return 0;
+                }
+                let cds = &*(lparam as *const COPYDATASTRUCT);
+                if cds.dwData != COPYDATA_CLI_MAGIC || cds.lpData.is_null() || cds.cbData == 0 || cds.cbData > 4096 {
+                    return 0;
+                }
+                let slice = std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize);
+                let Ok(cmd) = std::str::from_utf8(slice) else {
+                    return 0;
+                };
+                let cmd = cmd.trim().to_string();
+                if cmd.is_empty() {
+                    return 0;
+                }
+                let shared = CTX.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().map(|t| t.shared.clone())));
+                if let Some(shared) = shared {
+                    emit_ext(&shared, SysExtEvent::CliCommand(cmd));
+                    1
+                } else {
+                    0
+                }
+            }
             WM_BALLOON => {
                 let pending = CTX.with(|c| {
                     c.try_borrow()
@@ -1210,15 +2132,88 @@ mod imp {
                 }
                 0
             }
-            WM_DEVICECHANGE => {
-                // DBT_DEVNODES_CHANGED (0x0007), DBT_DEVICEARRIVAL (0x8000), DBT_DEVICEREMOVECOMPLETE (0x8004)
-                if matches!(wparam, 0x0007 | 0x8000 | 0x8004) {
-                    let shared = CTX.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().map(|t| t.shared.clone())));
+            WM_POWERBROADCAST => {
+                if wparam == PBT_APMRESUMESUSPEND || wparam == PBT_APMRESUMEAUTOMATIC {
+                    let shared = CTX.with(|c| {
+                        let Ok(mut guard) = c.try_borrow_mut() else {
+                            return None;
+                        };
+                        let tctx = guard.as_mut()?;
+                        let now = Instant::now();
+                        if tctx
+                            .last_power_resume
+                            .is_some_and(|prev| now.duration_since(prev) < Duration::from_millis(1000))
+                        {
+                            return None;
+                        }
+                        tctx.last_power_resume = Some(now);
+                        Some(tctx.shared.clone())
+                    });
                     if let Some(shared) = shared {
-                        emit(&shared, SysEvent::DevicesChanged);
+                        emit_ext(&shared, SysExtEvent::PowerResume);
                     }
                 }
                 1
+            }
+            WM_DEV_NOTIFY => {
+                arm_device_debounce(hwnd);
+                0
+            }
+            WM_DEVICECHANGE => {
+                // DBT_DEVNODES_CHANGED (0x0007), DBT_DEVICEARRIVAL (0x8000), DBT_DEVICEREMOVECOMPLETE (0x8004)
+                if matches!(wparam, 0x0007 | 0x8000 | 0x8004) {
+                    arm_device_debounce(hwnd);
+                }
+                1
+            }
+            WM_INPUT => {
+                let mut raw: RAWINPUT = std::mem::zeroed();
+                let mut size = std::mem::size_of::<RAWINPUT>() as u32;
+                let hdr_size = std::mem::size_of::<RAWINPUTHEADER>() as u32;
+                let n = GetRawInputData(
+                    lparam as HRAWINPUT,
+                    RID_INPUT,
+                    (&mut raw as *mut RAWINPUT).cast(),
+                    &mut size,
+                    hdr_size,
+                );
+                if n != u32::MAX && (n as usize) >= std::mem::size_of::<RAWINPUTHEADER>() {
+                    if raw.header.dwType == RIM_TYPEMOUSE {
+                        let btn_flags = raw.data.mouse.Anonymous.Anonymous.usButtonFlags;
+                        if btn_flags != 0 {
+                            let (events, count) = parse_raw_mouse_buttons(btn_flags);
+                            for ev_opt in events.iter().take(count) {
+                                if let Some((vk, is_down)) = *ev_opt {
+                                    let out = CTX.with(|c| {
+                                        let Ok(mut guard) = c.try_borrow_mut() else {
+                                            return None;
+                                        };
+                                        let tctx = guard.as_mut()?;
+                                        handle_raw_input_event(hwnd, tctx, vk, is_down)
+                                    });
+                                    if let Some((shared, ev)) = out {
+                                        emit(&shared, ev);
+                                    }
+                                }
+                            }
+                        }
+                    } else if raw.header.dwType == RIM_TYPEKEYBOARD {
+                        let kb = raw.data.keyboard;
+                        if let Some((vk, is_down)) = parse_raw_keyboard_vk(kb.VKey, kb.MakeCode, kb.Flags) {
+                            let out = CTX.with(|c| {
+                                let Ok(mut guard) = c.try_borrow_mut() else {
+                                    return None;
+                                };
+                                let tctx = guard.as_mut()?;
+                                handle_raw_input_event(hwnd, tctx, vk, is_down)
+                            });
+                            if let Some((shared, ev)) = out {
+                                emit(&shared, ev);
+                            }
+                        }
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_HOTKEY => {
                 let shared = CTX.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().map(|t| t.shared.clone())));
@@ -1240,39 +2235,24 @@ mod imp {
                             return None;
                         };
                         let tctx = guard.as_mut()?;
-                        let (mute_mode, mute_hk, ptt_ms, muted, paused) = {
-                            let g = tctx.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                            (g.mute_mode, g.mute_hotkey, g.ptt_release_ms, g.muted, g.hotkeys_paused)
-                        };
-                        if paused || mute_mode == MuteMode::Toggle || mute_hk == HotkeyChoice::None {
-                            return None;
-                        }
-                        let held = is_hotkey_held(mute_hk);
-                        let now = Instant::now();
-                        let desired_muted = match mute_mode {
-                            MuteMode::PushToMute => held,
-                            MuteMode::PushToTalk => {
-                                if held {
-                                    tctx.ptt_last_held = Some(now);
-                                    false
-                                } else if let Some(t) = tctx.ptt_last_held {
-                                    now.duration_since(t) >= Duration::from_millis(ptt_ms as u64)
-                                } else {
-                                    true
-                                }
-                            }
-                            MuteMode::Toggle => return None,
-                        };
-                        if tctx.ptt_last_sent_muted != Some(desired_muted) {
-                            tctx.ptt_last_sent_muted = Some(desired_muted);
-                            if desired_muted != muted {
-                                return Some((tctx.shared.clone(), desired_muted));
-                            }
-                        }
-                        None
+                        let st = tctx.shared.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        evaluate_ptt_state(hwnd, tctx, &st, None)
                     });
                     if let Some((shared, desired_muted)) = pending_emit {
                         emit(&shared, SysEvent::SetMuted(desired_muted));
+                    }
+                } else if wparam == TIMER_DEV_DEBOUNCE {
+                    KillTimer(hwnd, TIMER_DEV_DEBOUNCE);
+                    let shared = CTX.with(|c| {
+                        let Ok(mut guard) = c.try_borrow_mut() else {
+                            return None;
+                        };
+                        let tctx = guard.as_mut()?;
+                        tctx.dev_debounce_armed = false;
+                        Some(tctx.shared.clone())
+                    });
+                    if let Some(shared) = shared {
+                        emit(&shared, SysEvent::DevicesChanged);
                     }
                 }
                 0
@@ -1286,11 +2266,12 @@ mod imp {
                     };
                     let tctx = guard.as_mut()?;
                     let st = tctx.shared.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let meta = tctx.shared.meta.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     sync_hotkeys(hwnd, tctx, &st);
-                    Some((tctx.icons, st))
+                    Some((tctx.icons, st, meta))
                 });
-                if let Some((icons, st)) = visual {
-                    apply_tray_visual(hwnd, NIM_MODIFY, &icons, &st);
+                if let Some((icons, st, meta)) = visual {
+                    apply_tray_visual(hwnd, NIM_MODIFY, &icons, &st, &meta);
                 }
                 0
             }
@@ -1300,10 +2281,18 @@ mod imp {
             }
             WM_DESTROY => {
                 KillTimer(hwnd, TIMER_PTT);
+                KillTimer(hwnd, TIMER_DEV_DEBOUNCE);
                 UnregisterHotKey(hwnd, HK_MUTE);
                 UnregisterHotKey(hwnd, HK_BYPASS);
                 UnregisterHotKey(hwnd, HK_PRESET_NEXT);
                 UnregisterHotKey(hwnd, HK_PRESET_PREV);
+                CTX.with(|c| {
+                    if let Ok(mut guard) = c.try_borrow_mut() {
+                        if let Some(tctx) = guard.as_mut() {
+                            sync_raw_input(hwnd, tctx, false, false);
+                        }
+                    }
+                });
                 let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
                 nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
                 nid.hWnd = hwnd;
@@ -1320,6 +2309,10 @@ mod imp {
         if shared.stop_requested.load(Ordering::SeqCst) {
             return;
         }
+        // Initialize STA COM on the tray message-pump thread for IMMNotificationClient.
+        let hr_com = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+        let _com = ComInit(hr_com >= 0);
+
         let tb = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
         if tb != 0 {
             WM_TASKBAR_CREATED.store(tb, Ordering::Relaxed);
@@ -1352,6 +2345,8 @@ mod imp {
             return;
         }
 
+        let _dev_notify = DeviceNotifyGuard::register(hwnd);
+
         let icons = Icons {
             active: make_circle_icon(34, 152, 232, true),
             muted: make_circle_icon(216, 48, 48, false),
@@ -1370,9 +2365,15 @@ mod imp {
             cur_paused: false,
             ptt_last_held: None,
             ptt_last_sent_muted: None,
+            raw_mouse_registered: false,
+            raw_kbd_registered: false,
+            raw_key_down: [false; 256],
+            dev_debounce_armed: false,
+            last_power_resume: None,
         };
         let latest = shared.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        apply_tray_visual(hwnd, NIM_ADD, &tctx.icons, &latest);
+        let meta = shared.meta.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        apply_tray_visual(hwnd, NIM_ADD, &tctx.icons, &latest, &meta);
         sync_hotkeys(hwnd, &mut tctx, &latest);
         CTX.with(|c| *c.borrow_mut() = Some(tctx));
 
@@ -1393,6 +2394,9 @@ mod imp {
                 DispatchMessageW(&msg);
             }
         }
+
+        // Unregister IMMNotificationClient before destroying icons and calling CoUninitialize.
+        drop(_dev_notify);
 
         CTX.with(|c| {
             if let Some(tctx) = c.borrow_mut().take() {
@@ -1553,6 +2557,61 @@ mod imp {
                     let _ = DwmEnableBlurBehindWindow(hwnd, &bb);
                     DeleteObject(region);
                 }
+            }
+            true
+        }
+    }
+
+    struct FindTitleCtx<'a> {
+        pid: u32,
+        target: &'a str,
+        found: HWND,
+    }
+
+    unsafe extern "system" fn enum_find_by_title(hwnd: HWND, lparam: LPARAM) -> i32 {
+        let ctx = &mut *(lparam as *mut FindTitleCtx<'_>);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == ctx.pid {
+            let mut buf = [0u16; 128];
+            let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+            if len > 0 {
+                let title = String::from_utf16_lossy(&buf[..len as usize]);
+                if title == ctx.target {
+                    ctx.found = hwnd;
+                    return 0;
+                }
+            }
+        }
+        1
+    }
+
+    /// Enable or disable OS-level click-through (`WS_EX_TRANSPARENT | WS_EX_LAYERED`) on a
+    /// top-level window belonging to this process whose title matches `window_title`
+    /// (used for floating status OSD overlays). Returns `true` if the window was found.
+    #[allow(dead_code)]
+    pub fn set_window_click_through(window_title: &str, click_through: bool) -> bool {
+        if window_title.is_empty() {
+            return false;
+        }
+        unsafe {
+            let mut ctx = FindTitleCtx {
+                pid: GetCurrentProcessId(),
+                target: window_title,
+                found: null_mut(),
+            };
+            EnumWindows(Some(enum_find_by_title), &mut ctx as *mut _ as LPARAM);
+            if ctx.found.is_null() {
+                return false;
+            }
+            let ex = GetWindowLongW(ctx.found, GWL_EXSTYLE) as u32;
+            let next = if click_through {
+                ex | WS_EX_LAYERED | WS_EX_TRANSPARENT
+            } else {
+                ex & !WS_EX_TRANSPARENT
+            };
+            if next != ex {
+                SetWindowLongW(ctx.found, GWL_EXSTYLE, next as i32);
             }
             true
         }
@@ -1726,6 +2785,46 @@ mod imp {
             );
             RegCloseKey(hkey);
             rc == 0 && ty == REG_DWORD && data == 3
+        }
+    }
+
+    /// Set Windows Sound Panel -> Communications -> "When Windows detects communications activity"
+    /// to "Do nothing" (`REG_DWORD = 3` at `HKCU\Software\Microsoft\Multimedia\Audio\UserDuckingPreference`).
+    #[allow(dead_code)]
+    pub fn set_windows_ducking_disabled() -> Result<(), String> {
+        unsafe {
+            let subkey = wide("Software\\Microsoft\\Multimedia\\Audio");
+            let val_name = wide("UserDuckingPreference");
+            let mut hkey: HKEY = null_mut();
+            let st = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                null(),
+                &mut hkey,
+                null_mut(),
+            );
+            if st != 0 {
+                return Err(format!("Could not open Windows audio ducking registry key (err {st})."));
+            }
+            let val: u32 = 3;
+            let bytes = val.to_le_bytes();
+            let wr = RegSetValueExW(
+                hkey,
+                val_name.as_ptr(),
+                0,
+                REG_DWORD,
+                bytes.as_ptr(),
+                bytes.len() as u32,
+            );
+            RegCloseKey(hkey);
+            if wr != 0 {
+                return Err(format!("Could not write UserDuckingPreference (err {wr})."));
+            }
+            Ok(())
         }
     }
 
@@ -2215,14 +3314,30 @@ mod imp {
 
                     let mut f32_buf = vec![0.0f32; max_samples];
                     let handles = [stop_ev_t.0, audio_ev.0];
+                    const WAIT_TIMEOUT_U32: u32 = 0x0000_0102;
+                    let mut consecutive_timeouts: u32 = 0;
                     while !stop_t.load(Ordering::Acquire) {
                         let wait = WaitForMultipleObjects(2, handles.as_ptr(), 0, 200);
                         if wait == 0 || stop_t.load(Ordering::Acquire) {
                             break;
                         }
-                        if wait != 1 {
+                        if wait == WAIT_TIMEOUT_U32 {
+                            consecutive_timeouts = consecutive_timeouts.saturating_add(1);
+                            if consecutive_timeouts >= 15 {
+                                if !stop_t.load(Ordering::Acquire) {
+                                    on_error("WASAPI output stream stalled (no buffer events)".into());
+                                }
+                                break;
+                            }
                             continue;
                         }
+                        if wait != 1 {
+                            if !stop_t.load(Ordering::Acquire) {
+                                on_error(format!("WASAPI output wait failed (code 0x{wait:08X})"));
+                            }
+                            break;
+                        }
+                        consecutive_timeouts = 0;
                         let frames_to_write = match mode {
                             WasapiRenderMode::SharedCommunications => {
                                 let mut pad = 0u32;
@@ -2455,6 +3570,7 @@ mod imp {
     }
 
     /// Read the Windows capture endpoint volume percentage (`0.0..=100.0`).
+    #[allow(dead_code)]
     pub fn get_mic_volume_pct(cpal_device_id: Option<&str>) -> Option<f32> {
         get_endpoint_volume_info(cpal_device_id, true).map(|i| i.volume_pct)
     }
@@ -2462,6 +3578,7 @@ mod imp {
     /// Ensure the Windows capture endpoint volume stays locked to `target_pct` (`1.0..=100.0`).
     /// Returns `Some((current_pct, corrected))` where `corrected` is `true` if another app had
     /// moved the volume slider and we restored it.
+    #[allow(dead_code)]
     pub fn enforce_mic_volume_lock(cpal_device_id: Option<&str>, target_pct: f32) -> Option<(f32, bool)> {
         unsafe {
             let guard = open_endpoint_volume(cpal_device_id, true)?;
@@ -2476,7 +3593,7 @@ mod imp {
                 return None;
             }
             let target = (target_pct.clamp(1.0, 100.0)) / 100.0;
-            if (scalar - target).abs() > 0.014 && set_scalar(vol.0, target, null()) >= 0 {
+            if (scalar - target).abs() > 0.014 && set_scalar(vol.0, target, &MIC_FILTER_VOL_EVENT_CTX) >= 0 {
                 let mut after = target;
                 let _ = get_scalar(vol.0, &mut after);
                 if !after.is_finite() {
@@ -2491,15 +3608,333 @@ mod imp {
     }
 
     // -----------------------------------------------------------------------
-    // Off-thread WASAPI Mic Volume / Anti-AGC Guard Worker (zero UI blocking)
+    // Event-Driven WASAPI Mic Volume / Anti-AGC + Hardware Mute Sync Worker
+    // (`IAudioEndpointVolumeCallback`, <5 ms hijack revert, zero 500 ms poll)
     // -----------------------------------------------------------------------
+    const IID_IAUDIO_ENDPOINT_VOLUME_CALLBACK: GUID = GUID::from_u128(0x657804fa_d6ad_4496_8a60_352752af4f89);
+    const MIC_FILTER_VOL_EVENT_CTX: GUID = GUID::from_u128(0x6d696366_696c_7465_725f_766f6c637478);
+
+    #[repr(C)]
+    struct AudioVolumeNotificationData {
+        guid_event_context: GUID,
+        b_muted: i32,
+        f_master_volume: f32,
+        n_channels: u32,
+        af_channel_volumes: [f32; 1],
+    }
+
+    #[repr(C)]
+    struct EndpointVolCallbackVtbl {
+        query_interface:
+            unsafe extern "system" fn(*mut EndpointVolCallback, *const GUID, *mut *mut std::ffi::c_void) -> i32,
+        add_ref: unsafe extern "system" fn(*mut EndpointVolCallback) -> u32,
+        release: unsafe extern "system" fn(*mut EndpointVolCallback) -> u32,
+        on_notify: unsafe extern "system" fn(*mut EndpointVolCallback, *mut AudioVolumeNotificationData) -> i32,
+    }
+
+    #[repr(C)]
+    struct EndpointVolCallback {
+        vtbl: *const EndpointVolCallbackVtbl,
+        ref_count: AtomicU32,
+        active: AtomicBool,
+        shared: Arc<VolShared>,
+    }
+
+    static ENDPOINT_VOL_CB_VTBL: EndpointVolCallbackVtbl = EndpointVolCallbackVtbl {
+        query_interface: endpoint_vol_cb_qi,
+        add_ref: endpoint_vol_cb_add_ref,
+        release: endpoint_vol_cb_release,
+        on_notify: endpoint_vol_cb_on_notify,
+    };
+
+    unsafe extern "system" fn endpoint_vol_cb_qi(
+        this: *mut EndpointVolCallback,
+        riid: *const GUID,
+        ppv: *mut *mut std::ffi::c_void,
+    ) -> i32 {
+        if ppv.is_null() {
+            return E_POINTER;
+        }
+        *ppv = null_mut();
+        if this.is_null() || riid.is_null() {
+            return E_NOINTERFACE;
+        }
+        if guid_eq(&*riid, &IID_IUNKNOWN) || guid_eq(&*riid, &IID_IAUDIO_ENDPOINT_VOLUME_CALLBACK) {
+            endpoint_vol_cb_add_ref(this);
+            *ppv = this.cast();
+            0
+        } else {
+            E_NOINTERFACE
+        }
+    }
+
+    unsafe extern "system" fn endpoint_vol_cb_add_ref(this: *mut EndpointVolCallback) -> u32 {
+        if this.is_null() {
+            return 0;
+        }
+        (*this).ref_count.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    unsafe extern "system" fn endpoint_vol_cb_release(this: *mut EndpointVolCallback) -> u32 {
+        if this.is_null() {
+            return 0;
+        }
+        let prev = (*this).ref_count.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            drop(Box::from_raw(this));
+            0
+        } else {
+            prev.saturating_sub(1)
+        }
+    }
+
+    unsafe extern "system" fn endpoint_vol_cb_on_notify(
+        this: *mut EndpointVolCallback,
+        p_notify: *mut AudioVolumeNotificationData,
+    ) -> i32 {
+        if this.is_null() || p_notify.is_null() || !(*this).active.load(Ordering::Acquire) {
+            return 0;
+        }
+        let notify = &*p_notify;
+        let shared = &(*this).shared;
+        if notify.f_master_volume.is_finite() {
+            let pct = (notify.f_master_volume.clamp(0.0, 1.0) * 100.0).round();
+            shared.live_pct.store(pct.to_bits(), Ordering::Relaxed);
+        }
+        let is_self = guid_eq(&notify.guid_event_context, &MIC_FILTER_VOL_EVENT_CTX);
+        let new_muted = notify.b_muted != 0;
+        let new_mute_i8 = if new_muted { 1i8 } else { 0i8 };
+        let prev_hw = shared.last_known_hw_mute.swap(new_mute_i8, Ordering::AcqRel);
+        if !is_self {
+            if prev_hw != -1 && (prev_hw != 0) != new_muted && shared.mute_mirror_active.load(Ordering::Acquire) {
+                shared.ext_mute_change.store(new_mute_i8, Ordering::Release);
+            }
+            shared.callback_fired.store(true, Ordering::Release);
+            // Wake the worker thread immediately (<1 ms) to revert any external AGC volume hijack.
+            shared.cv.notify_one();
+        }
+        0
+    }
+
+    unsafe fn open_capture_endpoint_vol_and_id(cpal_device_id: Option<&str>) -> Option<(ComPtr, String)> {
+        let mut enum_raw: *mut std::ffi::c_void = null_mut();
+        let hr = CoCreateInstance(
+            &CLSID_MM_DEVICE_ENUMERATOR,
+            null_mut(),
+            CLSCTX_ALL,
+            &IID_IMM_DEVICE_ENUMERATOR,
+            &mut enum_raw,
+        );
+        if hr < 0 || enum_raw.is_null() {
+            return None;
+        }
+        let enumerator = ComPtr(enum_raw);
+        let enum_vtbl = *(enumerator.0 as *const *const usize);
+
+        let mut dev_raw: *mut std::ffi::c_void = null_mut();
+        if let Some(id) = cpal_device_id {
+            let mm_id = id.strip_prefix("wasapi:").unwrap_or(id);
+            let w = wide(mm_id);
+            type GetDevFn =
+                unsafe extern "system" fn(*mut std::ffi::c_void, *const u16, *mut *mut std::ffi::c_void) -> i32;
+            let get_dev: GetDevFn = std::mem::transmute(*enum_vtbl.add(5));
+            if get_dev(enumerator.0, w.as_ptr(), &mut dev_raw) < 0 || dev_raw.is_null() {
+                return None;
+            }
+        } else {
+            type GetDefFn =
+                unsafe extern "system" fn(*mut std::ffi::c_void, u32, u32, *mut *mut std::ffi::c_void) -> i32;
+            let get_def: GetDefFn = std::mem::transmute(*enum_vtbl.add(4));
+            // eCapture = 1, eConsole = 0
+            if get_def(enumerator.0, 1, 0, &mut dev_raw) < 0 || dev_raw.is_null() {
+                return None;
+            }
+        }
+        let device = ComPtr(dev_raw);
+        let dev_vtbl = *(device.0 as *const *const usize);
+
+        type GetStateFn = unsafe extern "system" fn(*mut std::ffi::c_void, *mut u32) -> i32;
+        let get_state: GetStateFn = std::mem::transmute(*dev_vtbl.add(6));
+        let mut dev_state = 0u32;
+        if get_state(device.0, &mut dev_state) < 0 || dev_state != 1 {
+            return None;
+        }
+
+        // Resolve the actual endpoint ID so default-mic switches can be detected cleanly.
+        let mut resolved_id = String::new();
+        type GetIdFn = unsafe extern "system" fn(*mut std::ffi::c_void, *mut *mut u16) -> i32;
+        let get_id: GetIdFn = std::mem::transmute(*dev_vtbl.add(5));
+        let mut id_ptr: *mut u16 = null_mut();
+        if get_id(device.0, &mut id_ptr) >= 0 && !id_ptr.is_null() {
+            let _id_guard = CoTaskMemGuard(id_ptr.cast());
+            let mut len = 0usize;
+            while len < 512 && *id_ptr.add(len) != 0 {
+                len += 1;
+            }
+            resolved_id = String::from_utf16_lossy(std::slice::from_raw_parts(id_ptr, len));
+        }
+
+        let mut vol_raw: *mut std::ffi::c_void = null_mut();
+        type ActivateFn = unsafe extern "system" fn(
+            *mut std::ffi::c_void,
+            *const GUID,
+            u32,
+            *mut std::ffi::c_void,
+            *mut *mut std::ffi::c_void,
+        ) -> i32;
+        let activate: ActivateFn = std::mem::transmute(*dev_vtbl.add(3));
+        if activate(device.0, &IID_IAUDIO_ENDPOINT_VOLUME, CLSCTX_ALL, null_mut(), &mut vol_raw) < 0
+            || vol_raw.is_null()
+        {
+            return None;
+        }
+        Some((ComPtr(vol_raw), resolved_id))
+    }
+
+    unsafe fn default_capture_endpoint_id() -> Option<String> {
+        let mut enum_raw: *mut std::ffi::c_void = null_mut();
+        let hr = CoCreateInstance(
+            &CLSID_MM_DEVICE_ENUMERATOR,
+            null_mut(),
+            CLSCTX_ALL,
+            &IID_IMM_DEVICE_ENUMERATOR,
+            &mut enum_raw,
+        );
+        if hr < 0 || enum_raw.is_null() {
+            return None;
+        }
+        let enumerator = ComPtr(enum_raw);
+        let enum_vtbl = *(enumerator.0 as *const *const usize);
+        type GetDefFn = unsafe extern "system" fn(*mut std::ffi::c_void, u32, u32, *mut *mut std::ffi::c_void) -> i32;
+        let get_def: GetDefFn = std::mem::transmute(*enum_vtbl.add(4));
+        let mut dev_raw: *mut std::ffi::c_void = null_mut();
+        if get_def(enumerator.0, 1, 0, &mut dev_raw) < 0 || dev_raw.is_null() {
+            return None;
+        }
+        let device = ComPtr(dev_raw);
+        let dev_vtbl = *(device.0 as *const *const usize);
+        type GetIdFn = unsafe extern "system" fn(*mut std::ffi::c_void, *mut *mut u16) -> i32;
+        let get_id: GetIdFn = std::mem::transmute(*dev_vtbl.add(5));
+        let mut id_ptr: *mut u16 = null_mut();
+        if get_id(device.0, &mut id_ptr) < 0 || id_ptr.is_null() {
+            return None;
+        }
+        let _id_guard = CoTaskMemGuard(id_ptr.cast());
+        let mut len = 0usize;
+        while len < 512 && *id_ptr.add(len) != 0 {
+            len += 1;
+        }
+        Some(String::from_utf16_lossy(std::slice::from_raw_parts(id_ptr, len)))
+    }
+
+    struct EndpointVolSub {
+        requested_device_id: Option<String>,
+        resolved_endpoint_id: String,
+        vol: ComPtr,
+        cb: *mut EndpointVolCallback,
+        registered: bool,
+    }
+
+    impl EndpointVolSub {
+        unsafe fn open(device_id: Option<String>, shared: Arc<VolShared>) -> Option<Self> {
+            let (vol, resolved_endpoint_id) = open_capture_endpoint_vol_and_id(device_id.as_deref())?;
+            let vtbl = *(vol.0 as *const *const usize);
+
+            // Seed initial hardware mute state so the first volume-only callback isn't misread as a mute flip.
+            type GetMuteFn = unsafe extern "system" fn(*mut std::ffi::c_void, *mut i32) -> i32;
+            let get_mute: GetMuteFn = std::mem::transmute(*vtbl.add(15));
+            let mut muted = 0i32;
+            if get_mute(vol.0, &mut muted) >= 0 {
+                shared
+                    .last_known_hw_mute
+                    .store(if muted != 0 { 1 } else { 0 }, Ordering::Release);
+            } else {
+                shared.last_known_hw_mute.store(-1, Ordering::Release);
+            }
+
+            let cb = Box::into_raw(Box::new(EndpointVolCallback {
+                vtbl: &ENDPOINT_VOL_CB_VTBL,
+                ref_count: AtomicU32::new(1),
+                active: AtomicBool::new(true),
+                shared,
+            }));
+            type RegFn = unsafe extern "system" fn(*mut std::ffi::c_void, *mut std::ffi::c_void) -> i32;
+            let reg: RegFn = std::mem::transmute(*vtbl.add(3));
+            let registered = reg(vol.0, cb.cast()) >= 0;
+            if !registered {
+                (*cb).active.store(false, Ordering::Release);
+                endpoint_vol_cb_release(cb);
+                return Some(Self {
+                    requested_device_id: device_id,
+                    resolved_endpoint_id,
+                    vol,
+                    cb: null_mut(),
+                    registered: false,
+                });
+            }
+            Some(Self {
+                requested_device_id: device_id,
+                resolved_endpoint_id,
+                vol,
+                cb,
+                registered: true,
+            })
+        }
+
+        unsafe fn get_scalar(&self) -> Result<f32, i32> {
+            let vtbl = *(self.vol.0 as *const *const usize);
+            type GetScalarFn = unsafe extern "system" fn(*mut std::ffi::c_void, *mut f32) -> i32;
+            let get_scalar: GetScalarFn = std::mem::transmute(*vtbl.add(9));
+            let mut scalar = 0.0f32;
+            let hr = get_scalar(self.vol.0, &mut scalar);
+            if hr >= 0 && scalar.is_finite() { Ok(scalar) } else { Err(hr) }
+        }
+
+        unsafe fn set_scalar(&self, scalar: f32) -> Result<(), i32> {
+            let vtbl = *(self.vol.0 as *const *const usize);
+            type SetScalarFn = unsafe extern "system" fn(*mut std::ffi::c_void, f32, *const GUID) -> i32;
+            let set_scalar: SetScalarFn = std::mem::transmute(*vtbl.add(7));
+            let hr = set_scalar(self.vol.0, scalar, &MIC_FILTER_VOL_EVENT_CTX);
+            if hr >= 0 { Ok(()) } else { Err(hr) }
+        }
+
+        unsafe fn set_mute(&self, muted: bool) -> Result<(), i32> {
+            let vtbl = *(self.vol.0 as *const *const usize);
+            type SetMuteFn = unsafe extern "system" fn(*mut std::ffi::c_void, i32, *const GUID) -> i32;
+            let set_mute: SetMuteFn = std::mem::transmute(*vtbl.add(14));
+            let hr = set_mute(self.vol.0, if muted { 1 } else { 0 }, &MIC_FILTER_VOL_EVENT_CTX);
+            if hr >= 0 { Ok(()) } else { Err(hr) }
+        }
+    }
+
+    impl Drop for EndpointVolSub {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.cb.is_null() {
+                    (*self.cb).active.store(false, Ordering::Release);
+                    if self.registered && !self.vol.0.is_null() {
+                        let vtbl = *(self.vol.0 as *const *const usize);
+                        type UnregFn = unsafe extern "system" fn(*mut std::ffi::c_void, *mut std::ffi::c_void) -> i32;
+                        let unreg: UnregFn = std::mem::transmute(*vtbl.add(4));
+                        let _ = unreg(self.vol.0, self.cb.cast());
+                    }
+                    endpoint_vol_cb_release(self.cb);
+                    self.cb = null_mut();
+                }
+            }
+        }
+    }
+
     #[derive(Clone, PartialEq)]
     struct VolTask {
         device_id: Option<String>,
         lock_enabled: bool,
         target_pct: f32,
         poll_live: bool,
+        mute_mirror_enabled: bool,
+        app_muted: bool,
         apply_now_silent: bool,
+        apply_mute_now: bool,
         reset_blocks: bool,
         stop: bool,
         gen: u64,
@@ -2508,8 +3943,12 @@ mod imp {
     struct VolShared {
         task: Mutex<VolTask>,
         cv: std::sync::Condvar,
-        live_pct: std::sync::atomic::AtomicU32, // f32 bits; < 0.0 means unavailable
-        blocks: std::sync::atomic::AtomicU32,
+        live_pct: AtomicU32, // f32 bits; < 0.0 means unavailable
+        blocks: AtomicU32,
+        callback_fired: AtomicBool,
+        mute_mirror_active: AtomicBool,
+        ext_mute_change: AtomicI8,    // -1 = none, 0 = unmuted, 1 = muted
+        last_known_hw_mute: AtomicI8, // -1 = unknown, 0 = unmuted, 1 = muted
     }
 
     pub struct MicVolumeWorker {
@@ -2525,7 +3964,10 @@ mod imp {
                 lock_enabled,
                 target_pct,
                 poll_live,
+                mute_mirror_enabled: false,
+                app_muted: false,
                 apply_now_silent: lock_enabled,
+                apply_mute_now: false,
                 reset_blocks: false,
                 stop: false,
                 gen: 1,
@@ -2533,8 +3975,12 @@ mod imp {
             let shared = Arc::new(VolShared {
                 task: Mutex::new(init.clone()),
                 cv: std::sync::Condvar::new(),
-                live_pct: std::sync::atomic::AtomicU32::new((-1.0f32).to_bits()),
-                blocks: std::sync::atomic::AtomicU32::new(0),
+                live_pct: AtomicU32::new((-1.0f32).to_bits()),
+                blocks: AtomicU32::new(0),
+                callback_fired: AtomicBool::new(false),
+                mute_mirror_active: AtomicBool::new(false),
+                ext_mute_change: AtomicI8::new(-1),
+                last_known_hw_mute: AtomicI8::new(-1),
             });
             let sh = shared.clone();
             let thread = std::thread::Builder::new()
@@ -2562,6 +4008,8 @@ mod imp {
             self.last_sent.poll_live = poll_live;
             if dev_changed {
                 self.shared.live_pct.store((-1.0f32).to_bits(), Ordering::Relaxed);
+                self.shared.last_known_hw_mute.store(-1, Ordering::Release);
+                self.shared.ext_mute_change.store(-1, Ordering::Release);
             }
             if let Ok(mut g) = self.shared.task.lock() {
                 g.device_id = dev;
@@ -2571,12 +4019,50 @@ mod imp {
                 if slider_or_toggle {
                     g.apply_now_silent = true;
                 }
+                if dev_changed && g.mute_mirror_enabled {
+                    g.apply_mute_now = true;
+                }
                 if dev_changed || !lock_enabled {
                     g.reset_blocks = true;
                 }
                 g.gen = g.gen.wrapping_add(1);
             }
             self.shared.cv.notify_one();
+        }
+
+        /// Mirror Mic Filter's mute state to the Windows capture endpoint (`SetMute`) when
+        /// `enabled` is true, and track external hardware/OS mute changes via `take_external_mute_change`.
+        #[allow(dead_code)]
+        pub fn sync_mute_mirror(&mut self, enabled: bool, app_muted: bool) {
+            if self.last_sent.mute_mirror_enabled == enabled && self.last_sent.app_muted == app_muted {
+                return;
+            }
+            self.last_sent.mute_mirror_enabled = enabled;
+            self.last_sent.app_muted = app_muted;
+            self.shared.mute_mirror_active.store(enabled, Ordering::Release);
+            if !enabled {
+                self.shared.ext_mute_change.store(-1, Ordering::Release);
+            }
+            if let Ok(mut g) = self.shared.task.lock() {
+                g.mute_mirror_enabled = enabled;
+                g.app_muted = app_muted;
+                if enabled {
+                    g.apply_mute_now = true;
+                }
+                g.gen = g.gen.wrapping_add(1);
+            }
+            self.shared.cv.notify_one();
+        }
+
+        /// Consume the latest external Windows capture endpoint mute state change (e.g. USB headset
+        /// hardware mute button or Windows Sound Mixer toggle) when mute mirroring is enabled.
+        #[allow(dead_code)]
+        pub fn take_external_mute_change(&self) -> Option<bool> {
+            match self.shared.ext_mute_change.swap(-1, Ordering::AcqRel) {
+                0 => Some(false),
+                1 => Some(true),
+                _ => None,
+            }
         }
 
         pub fn reset_blocks(&self) {
@@ -2619,48 +4105,146 @@ mod imp {
     }
 
     fn run_vol_worker(shared: Arc<VolShared>) {
-        // Keep COM initialized once for the worker thread's lifetime to avoid repeated teardown every 500 ms.
+        // MTA COM allows IAudioEndpointVolumeCallback::OnNotify to fire immediately with zero STA message-pump blocking.
         let _thread_com = unsafe {
-            let hr = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+            let hr = CoInitializeEx(null(), COINIT_MULTITHREADED as u32);
             ComInit(hr >= 0)
         };
+        let mut sub: Option<EndpointVolSub> = None;
+
         loop {
             let snap = {
                 let mut g = match shared.task.lock() {
                     Ok(g) => g,
-                    Err(_) => return,
+                    Err(_) => {
+                        drop(sub);
+                        return;
+                    }
                 };
                 if g.stop {
+                    drop(sub);
                     return;
                 }
                 let s = g.clone();
                 g.apply_now_silent = false;
+                g.apply_mute_now = false;
                 g.reset_blocks = false;
                 s
             };
+            shared.callback_fired.store(false, Ordering::Release);
+
             if snap.reset_blocks {
                 shared.blocks.store(0, Ordering::Relaxed);
             }
-            let result = if snap.lock_enabled {
-                Some(enforce_mic_volume_lock(snap.device_id.as_deref(), snap.target_pct))
-            } else if snap.poll_live {
-                Some(get_mic_volume_pct(snap.device_id.as_deref()).map(|v| (v, false)))
+
+            let want_sub = snap.lock_enabled || snap.poll_live || snap.mute_mirror_enabled;
+            let mut result: Option<Option<(f32, bool)>> = None;
+
+            if !want_sub {
+                sub = None;
             } else {
-                None
+                // Re-acquire if device selection changed or (for default mic) the Windows default endpoint changed.
+                let need_reopen = match sub.as_ref() {
+                    None => true,
+                    Some(s) => {
+                        if s.requested_device_id != snap.device_id {
+                            true
+                        } else if s.requested_device_id.is_none() && !s.resolved_endpoint_id.is_empty() {
+                            unsafe { default_capture_endpoint_id() }
+                                .is_some_and(|cur| cur != s.resolved_endpoint_id)
+                        } else {
+                            false
+                        }
+                    }
+                };
+                if need_reopen {
+                    drop(sub.take());
+                    sub = unsafe { EndpointVolSub::open(snap.device_id.clone(), shared.clone()) };
+                }
+
+                if let Some(s) = sub.as_ref() {
+                    let mut handle_broken = false;
+                    if snap.mute_mirror_enabled && (snap.apply_mute_now || need_reopen) {
+                        unsafe {
+                            if s.set_mute(snap.app_muted).is_err() {
+                                handle_broken = true;
+                            } else {
+                                shared
+                                    .last_known_hw_mute
+                                    .store(if snap.app_muted { 1 } else { 0 }, Ordering::Release);
+                            }
+                        }
+                    }
+
+                    if !handle_broken {
+                        if snap.lock_enabled {
+                            let res = unsafe {
+                                match s.get_scalar() {
+                                    Ok(scalar) => {
+                                        let target = (snap.target_pct.clamp(1.0, 100.0)) / 100.0;
+                                        if (scalar - target).abs() > 0.014 {
+                                            if s.set_scalar(target).is_ok() {
+                                                let after = s.get_scalar().unwrap_or(target);
+                                                let moved = (after - scalar).abs() >= 0.005;
+                                                Some(((after.clamp(0.0, 1.0) * 100.0).round(), moved))
+                                            } else {
+                                                handle_broken = true;
+                                                None
+                                            }
+                                        } else {
+                                            Some(((scalar.clamp(0.0, 1.0) * 100.0).round(), false))
+                                        }
+                                    }
+                                    Err(_) => {
+                                        handle_broken = true;
+                                        None
+                                    }
+                                }
+                            };
+                            result = Some(res);
+                        } else if snap.poll_live {
+                            let res = unsafe {
+                                match s.get_scalar() {
+                                    Ok(scalar) => Some(((scalar.clamp(0.0, 1.0) * 100.0).round(), false)),
+                                    Err(_) => {
+                                        handle_broken = true;
+                                        None
+                                    }
+                                }
+                            };
+                            result = Some(res);
+                        }
+                    }
+
+                    if handle_broken {
+                        sub = None;
+                    }
+                } else if snap.lock_enabled || snap.poll_live {
+                    result = Some(None);
+                }
+            }
+
+            let wait = if !want_sub {
+                Duration::from_secs(30)
+            } else if sub.as_ref().is_some_and(|s| s.registered) {
+                // Event-driven via IAudioEndpointVolumeCallback; only run a slow 5 s sanity check.
+                Duration::from_secs(5)
+            } else if snap.lock_enabled {
+                // Callback registration failed or device unplugged; retry periodically.
+                Duration::from_millis(1000)
+            } else {
+                Duration::from_millis(2000)
             };
 
-            let wait = if snap.lock_enabled {
-                Duration::from_millis(500)
-            } else if snap.poll_live {
-                Duration::from_millis(2000)
-            } else {
-                Duration::from_secs(30)
-            };
             let g = match shared.task.lock() {
                 Ok(g) => g,
-                Err(_) => return,
+                Err(_) => {
+                    drop(sub);
+                    return;
+                }
             };
             if g.stop {
+                drop(sub);
                 return;
             }
             // Only apply COM results if no newer sync/hint superseded this generation.
@@ -2679,7 +4263,13 @@ mod imp {
                     }
                 }
             }
-            if g.stop || g.gen != snap.gen || g.apply_now_silent || g.reset_blocks {
+            if g.stop
+                || g.gen != snap.gen
+                || g.apply_now_silent
+                || g.apply_mute_now
+                || g.reset_blocks
+                || shared.callback_fired.load(Ordering::Acquire)
+            {
                 continue;
             }
             let _ = shared.cv.wait_timeout(g, wait);
@@ -2720,6 +4310,10 @@ mod imp {
     pub fn get_windows_ducking_disabled() -> bool {
         false
     }
+    #[allow(dead_code)]
+    pub fn set_windows_ducking_disabled() -> Result<(), String> {
+        Err("Windows audio ducking setting is only supported on Windows.".into())
+    }
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum WasapiRenderMode {
         SharedCommunications,
@@ -2756,12 +4350,28 @@ mod imp {
     }
     pub fn release_single_instance() {}
     pub fn wait_for_pid_exit(_pid: u32, _timeout_ms: u32) {}
+    #[allow(dead_code)]
+    pub fn send_cli_to_running_instance(_cmd: &str) -> bool {
+        false
+    }
     pub fn open_url(_url: &str) {}
     pub fn open_folder(_path: &std::path::Path) {}
     pub fn open_windows_sound_settings() {}
     pub fn open_classic_sound_panel() {}
     pub fn detect_running_audio_apps() -> Vec<&'static str> {
         Vec::new()
+    }
+    #[allow(dead_code)]
+    pub fn detect_running_exe_names() -> Vec<String> {
+        Vec::new()
+    }
+    #[allow(dead_code)]
+    pub fn get_windows_theme_and_accent() -> (bool, Option<[u8; 3]>) {
+        (false, None)
+    }
+    #[allow(dead_code)]
+    pub fn set_window_click_through(_window_title: &str, _click_through: bool) -> bool {
+        false
     }
     #[derive(Clone, Copy, Debug)]
     pub struct EndpointVolumeInfo {
@@ -2775,6 +4385,10 @@ mod imp {
         Err("Audio endpoint control is only supported on Windows.".into())
     }
     pub fn get_start_with_windows() -> bool {
+        false
+    }
+    #[allow(dead_code)]
+    pub fn heal_start_with_windows_path() -> bool {
         false
     }
     pub fn set_start_with_windows(_enable: bool) -> Result<(), String> {
@@ -2794,7 +4408,13 @@ mod imp {
         pub fn poll(&self) -> Vec<SysEvent> {
             Vec::new()
         }
+        #[allow(dead_code)]
+        pub fn poll_ext(&self) -> Vec<SysExtEvent> {
+            Vec::new()
+        }
         pub fn update(&mut self, _state: TrayState) {}
+        #[allow(dead_code)]
+        pub fn set_tray_meta(&mut self, _tooltip_extra: String, _anti_agc_enabled: bool) {}
         pub fn notify(&self, _title: &str, _body: &str, _warning: bool) {}
         pub fn shutdown(&mut self) {}
     }
@@ -2817,6 +4437,12 @@ mod imp {
             Self
         }
         pub fn sync(&mut self, _device_id: Option<&str>, _lock_enabled: bool, _target_pct: f32, _poll_live: bool) {}
+        #[allow(dead_code)]
+        pub fn sync_mute_mirror(&mut self, _enabled: bool, _app_muted: bool) {}
+        #[allow(dead_code)]
+        pub fn take_external_mute_change(&self) -> Option<bool> {
+            None
+        }
         pub fn reset_blocks(&self) {}
         pub fn live_pct(&self) -> Option<f32> {
             None
@@ -2828,13 +4454,15 @@ mod imp {
     }
 }
 
+#[allow(unused_imports)]
 pub use imp::{
     acquire_single_instance, apply_aero_glass, boost_audio_thread_priority, clipboard_get_text, clipboard_set_text,
-    detect_running_audio_apps, enable_denormals_ftz_daz, fix_endpoint_volume, get_endpoint_volume_info,
-    get_start_with_windows, get_windows_ducking_disabled, is_main_window_visible, open_classic_sound_panel,
-    open_folder, open_url, open_windows_sound_settings, poll_hotkey_capture, release_single_instance,
-    set_start_with_windows, wait_for_pid_exit, AudioThreadGuard, MicVolumeWorker, SystemBridge, WasapiOutputStream,
-    WasapiRenderMode, WinEvent,
+    detect_running_audio_apps, detect_running_exe_names, enable_denormals_ftz_daz, fix_endpoint_volume,
+    get_endpoint_volume_info, get_start_with_windows, get_windows_ducking_disabled, get_windows_theme_and_accent,
+    heal_start_with_windows_path, is_main_window_visible, open_classic_sound_panel, open_folder, open_url,
+    open_windows_sound_settings, poll_hotkey_capture, release_single_instance, send_cli_to_running_instance,
+    set_start_with_windows, set_window_click_through, set_windows_ducking_disabled, wait_for_pid_exit,
+    AudioThreadGuard, MicVolumeWorker, SystemBridge, WasapiOutputStream, WasapiRenderMode, WinEvent,
 };
 
 #[cfg(test)]
@@ -2885,6 +4513,143 @@ mod tests {
     #[test]
     fn windows_ducking_pref_query_does_not_panic() {
         let _ = get_windows_ducking_disabled();
+    }
+
+    #[test]
+    fn raw_input_vk_and_mouse_button_parsing() {
+        // Left vs Right Shift via MakeCode
+        assert_eq!(parse_raw_keyboard_vk(0x10, 0x2A, 0), Some((0xA0, true)));
+        assert_eq!(parse_raw_keyboard_vk(0x10, 0x36, 0), Some((0xA1, true)));
+        assert_eq!(parse_raw_keyboard_vk(0x10, 0x36, 0x0001), Some((0xA1, false)));
+        // Left vs Right Ctrl / Alt via RI_KEY_E0
+        assert_eq!(parse_raw_keyboard_vk(0x11, 0x1D, 0), Some((0xA2, true)));
+        assert_eq!(parse_raw_keyboard_vk(0x11, 0x1D, 0x0002), Some((0xA3, true)));
+        assert_eq!(parse_raw_keyboard_vk(0x12, 0x38, 0), Some((0xA4, true)));
+        assert_eq!(parse_raw_keyboard_vk(0x12, 0x38, 0x0003), Some((0xA5, false)));
+        // Regular key and ignored fake/prefix keys
+        assert_eq!(parse_raw_keyboard_vk(0x4D, 0x32, 0), Some((0x4D, true)));
+        assert_eq!(parse_raw_keyboard_vk(0xFF, 0, 0), None);
+        assert_eq!(parse_raw_keyboard_vk(0, 0, 0), None);
+
+        // Mouse3 / Mouse4 / Mouse5 transitions
+        let (evs, n) = parse_raw_mouse_buttons(0x0040 | 0x0200); // Mouse4 down + Mouse5 up
+        assert_eq!(n, 2);
+        assert_eq!(evs[0], Some((0x05, true)));
+        assert_eq!(evs[1], Some((0x06, false)));
+
+        let (evs2, n2) = parse_raw_mouse_buttons(0x0010); // Middle button down
+        assert_eq!(n2, 1);
+        assert_eq!(evs2[0], Some((0x04, true)));
+
+        let (_, n3) = parse_raw_mouse_buttons(0x0001); // Left button ignored
+        assert_eq!(n3, 0);
+    }
+
+    #[test]
+    fn dwm_accent_path_norm_and_tray_tooltip_helpers() {
+        assert_eq!(parse_dwm_accent_abgr(0xFF_E0_88_22), [0x22, 0x88, 0xE0]);
+        assert_eq!(
+            normalize_exe_path(r#""\\?\C:\Portable Apps\MicFilter.exe""#),
+            r"c:\portable apps\micfilter.exe"
+        );
+        assert_eq!(
+            normalize_exe_path(r#""C:\Tools\MicFilter.exe" --minimized"#),
+            r"c:\tools\micfilter.exe"
+        );
+
+        assert_eq!(format_tray_tooltip("Mic Filter — Active", "Studio", ""), "Mic Filter — Active · Studio");
+        assert_eq!(
+            format_tray_tooltip("Mic Filter — Active", "Studio", "Preset: Studio | Shure MV7"),
+            "Mic Filter — Active\nPreset: Studio | Shure MV7"
+        );
+
+        let long_tip = "Mic Filter — Active\n".to_string() + &"🎙️".repeat(80);
+        let enc = encode_tray_tip_utf16(&long_tip);
+        assert_eq!(enc[127], 0, "tray tooltip must be NUL-terminated");
+        let nul_pos = enc.iter().position(|&u| u == 0).unwrap();
+        assert!(nul_pos <= 127);
+        assert_eq!(enc[nul_pos - 1], '\u{2026}' as u16);
+        assert!(String::from_utf16(&enc[..nul_pos]).is_ok(), "must not split UTF-16 surrogate pairs");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_theme_accent_and_running_exes_work() {
+        let (_dark, accent) = get_windows_theme_and_accent();
+        if let Some(rgb) = accent {
+            assert_eq!(rgb.len(), 3);
+        }
+        let exes = detect_running_exe_names();
+        assert!(!exes.is_empty(), "expected at least one running process");
+        assert!(exes.windows(2).all(|w| w[0] < w[1]), "expected sorted, unique process names");
+        assert!(exes.iter().all(|n| *n == n.to_ascii_lowercase()));
+        assert!(!set_window_click_through("__MicFilter_NonExistent_Test_Window__", true));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sys_ext_event_plumbing_and_volume_worker_lifecycle() {
+        let initial = TrayState {
+            running: false,
+            muted: false,
+            bypass: false,
+            monitor: false,
+            visible: false,
+            mute_hotkey: HotkeyChoice::None,
+            mute_mode: MuteMode::Toggle,
+            ptt_release_ms: 0,
+            bypass_hotkey: HotkeyChoice::None,
+            preset_next_hotkey: HotkeyChoice::None,
+            preset_prev_hotkey: HotkeyChoice::None,
+            hotkeys_paused: true,
+            active_preset: "Default".into(),
+            presets: vec!["Default".into()],
+        };
+
+        assert!(!send_cli_to_running_instance(""), "empty CLI command must be rejected");
+
+        // Check whether a real Mic Filter tray window is already running on this machine.
+        let existing_hwnd = unsafe {
+            let cls: Vec<u16> = "MicFilterTrayWndClass".encode_utf16().chain(std::iter::once(0)).collect();
+            windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW(cls.as_ptr(), std::ptr::null())
+        };
+
+        let mut bridge = SystemBridge::new(egui::Context::default(), initial);
+        bridge.set_tray_meta("Test Preset".into(), true);
+        if existing_hwnd.is_null() {
+            // Wait briefly for our test tray HWND to register, then verify end-to-end WM_COPYDATA delivery.
+            let mut delivered = false;
+            for _ in 0..25 {
+                if send_cli_to_running_instance("--toggle-mute") {
+                    delivered = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            assert!(delivered, "WM_COPYDATA CLI command should be acknowledged by test SystemBridge");
+            let mut got_cli = false;
+            for _ in 0..10 {
+                if bridge
+                    .poll_ext()
+                    .into_iter()
+                    .any(|e| e == SysExtEvent::CliCommand("--toggle-mute".into()))
+                {
+                    got_cli = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            assert!(got_cli, "SystemBridge::poll_ext should receive CliCommand from WM_COPYDATA");
+        } else {
+            let _ = bridge.poll_ext();
+        }
+        bridge.shutdown();
+
+        // Verify MicVolumeWorker event-driven COM lifecycle + mute mirror API without altering host mic state.
+        let mut worker = MicVolumeWorker::new(None, false, 80.0, true);
+        worker.sync_mute_mirror(false, false);
+        assert_eq!(worker.take_external_mute_change(), None);
+        drop(worker);
     }
 
     /// Live hardware verification: renders a quiet 997 Hz test tone through `WasapiOutputStream`
