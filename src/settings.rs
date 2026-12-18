@@ -99,12 +99,18 @@ pub struct NoiseSettings {
     pub max_reduction_db: f32,
     pub vad_gate: bool,
     pub vad_threshold: f32,
+    /// Minimum attenuation floor (dB) when the VAD gate closes (`-80.0` = hard mute, `-36.0` = natural floor).
+    pub vad_gate_floor_db: f32,
     /// Short-window transient softener for wet mouth clicks, lip smacks, and sharp mechanical key ticks (0 ms latency).
     pub declick_enabled: bool,
     pub declick_amount: f32,
+    /// Extend De-Click into the 400–2400 Hz mid-band (VAD-gated) to soften mechanical keyboard "thock" and desk taps.
+    pub declick_midband: bool,
     /// Spectral Noise-Print ("Learn Room Noise") subtraction (ReaFIR-style)
     pub noise_print_enabled: bool,
     pub noise_print_amount: f32,
+    /// Slowly adapt the spectral noise-print during confirmed silence pauses (e.g. ramping PC/GPU fans).
+    pub noise_print_adaptive: bool,
     /// Room De-Reverb (echo/reflection tail reducer)
     pub dereverb_enabled: bool,
     pub dereverb_amount: f32,
@@ -119,10 +125,13 @@ impl Default for NoiseSettings {
             max_reduction_db: 60.0,
             vad_gate: false,
             vad_threshold: 0.5,
+            vad_gate_floor_db: -36.0,
             declick_enabled: false,
             declick_amount: 0.50,
+            declick_midband: true,
             noise_print_enabled: false,
             noise_print_amount: 0.75,
+            noise_print_adaptive: false,
             dereverb_enabled: false,
             dereverb_amount: 0.45,
             dereverb_decay_ms: 300.0,
@@ -164,6 +173,9 @@ pub struct HighPassSettings {
     /// Optional narrow notch filter at 50/60 Hz + harmonics to remove electrical ground-loop hum
     pub hum_filter: HumFilter,
     pub hum_harmonics: u8,
+    /// Up to 3 zero-latency surgical high-Q notch frequencies (Hz, 0.0 = off, 200..=12000 Hz)
+    /// for GPU coil whine or 1 kHz USB power whine.
+    pub whine_notches_hz: [f32; 3],
     /// Dynamic P/B plosive air-blast catcher (ducks 20-160 Hz ONLY on sudden low-end thumps)
     pub deplosive_enabled: bool,
     pub deplosive_amount: f32,
@@ -176,6 +188,7 @@ impl Default for HighPassSettings {
             steep: true,
             hum_filter: HumFilter::Off,
             hum_harmonics: 3,
+            whine_notches_hz: [0.0; 3],
             deplosive_enabled: false,
             deplosive_amount: 0.55,
         }
@@ -200,6 +213,11 @@ pub struct ExpanderSettings {
     /// Optional sidechain detector high-pass (0 = Off, 20..=250 Hz) so desk rumble/fan thrum
     /// never holds the gate open, letting you use lower thresholds for distant speech.
     pub sc_hpf_hz: f32,
+    /// Modulate expander threshold using neural VAD speech probability so non-speech transients
+    /// (keyboards/taps) stay closed while soft speech opens easily.
+    pub vad_assist: bool,
+    /// Strength of VAD-assisted threshold modulation (`0.0..=1.0`).
+    pub vad_assist_amount: f32,
 }
 impl Default for ExpanderSettings {
     fn default() -> Self {
@@ -214,6 +232,8 @@ impl Default for ExpanderSettings {
             hold_ms: 80.0,
             lookahead_ms: 3.0,
             sc_hpf_hz: 100.0,
+            vad_assist: false,
+            vad_assist_amount: 0.6,
         }
     }
 }
@@ -329,6 +349,12 @@ pub struct CompressorSettings {
     pub makeup_db: f32,
     /// Optional sidechain detector high-pass (0 = Off, 20..=250 Hz) so plosives don't pump compression.
     pub sc_hpf_hz: f32,
+    /// Detector blend: `0.0` = Peak, `1.0` = RMS / Opto for smoother vocal density.
+    pub rms_mix: f32,
+    /// Parallel compression wet/dry mix (`0.0` = dry, `1.0` = 100% compressed).
+    pub wet_mix: f32,
+    /// Automatically compensate average gain reduction instead of relying only on fixed `makeup_db`.
+    pub auto_makeup: bool,
     /// VAD-gated Auto-Leveler (slow vocal rider targeting a consistent LUFS level during speech only).
     pub leveler_enabled: bool,
     pub leveler_target_lufs: f32,
@@ -347,6 +373,9 @@ impl Default for CompressorSettings {
             knee_db: 6.0,
             makeup_db: 6.0,
             sc_hpf_hz: 100.0,
+            rms_mix: 0.0,
+            wet_mix: 1.0,
+            auto_makeup: false,
             leveler_enabled: false,
             leveler_target_lufs: -16.0,
             leveler_max_boost_db: 12.0,
@@ -362,10 +391,12 @@ pub struct LimiterSettings {
     pub enabled: bool,
     pub ceiling_db: f32,
     pub release_ms: f32,
+    /// 4x oversampled True-Peak (inter-sample peak) detection to prevent Opus/DAC clipping.
+    pub true_peak: bool,
 }
 impl Default for LimiterSettings {
     fn default() -> Self {
-        Self { enabled: true, ceiling_db: -1.0, release_ms: 80.0 }
+        Self { enabled: true, ceiling_db: -1.0, release_ms: 80.0, true_peak: true }
     }
 }
 
@@ -444,6 +475,21 @@ impl ChainSettings {
             ModuleKind::Limiter => self.limiter = d.limiter,
         }
     }
+    /// Return `incoming` sanitized while preserving the user's microphone/room calibration
+    /// (input gain, electrical hum notches, tonal whine notches, and spectral noise-print settings).
+    #[allow(dead_code)]
+    pub fn with_preserved_calibration(&self, mut incoming: ChainSettings) -> ChainSettings {
+        incoming.input_gain_db = self.input_gain_db;
+        incoming.highpass.hum_filter = self.highpass.hum_filter;
+        incoming.highpass.hum_harmonics = self.highpass.hum_harmonics;
+        incoming.highpass.whine_notches_hz = self.highpass.whine_notches_hz;
+        incoming.noise.noise_print_enabled = self.noise.noise_print_enabled;
+        incoming.noise.noise_print_amount = self.noise.noise_print_amount;
+        incoming.noise.noise_print_adaptive = self.noise.noise_print_adaptive;
+        incoming.sanitize();
+        incoming
+    }
+
     /// Make sure every module appears exactly once and all floats are finite & in safe DSP bounds
     /// (protects against hand-edited configs or crafted clipboard preset strings).
     pub fn sanitize(&mut self) {
@@ -462,6 +508,7 @@ impl ChainSettings {
         self.noise.strength = clean_f32(self.noise.strength, d.noise.strength, 0.0, 1.0);
         self.noise.max_reduction_db = clean_f32(self.noise.max_reduction_db, d.noise.max_reduction_db, 0.0, 60.0);
         self.noise.vad_threshold = clean_f32(self.noise.vad_threshold, d.noise.vad_threshold, 0.0, 1.0);
+        self.noise.vad_gate_floor_db = clean_f32(self.noise.vad_gate_floor_db, d.noise.vad_gate_floor_db, -80.0, -6.0);
         self.noise.declick_amount = clean_f32(self.noise.declick_amount, d.noise.declick_amount, 0.0, 1.0);
         self.noise.noise_print_amount = clean_f32(self.noise.noise_print_amount, d.noise.noise_print_amount, 0.0, 1.0);
         self.noise.dereverb_amount = clean_f32(self.noise.dereverb_amount, d.noise.dereverb_amount, 0.0, 1.0);
@@ -469,6 +516,13 @@ impl ChainSettings {
 
         self.highpass.freq = clean_f32(self.highpass.freq, d.highpass.freq, 20.0, 400.0);
         self.highpass.hum_harmonics = self.highpass.hum_harmonics.clamp(1, 3);
+        for hz in &mut self.highpass.whine_notches_hz {
+            if !hz.is_finite() || *hz <= 0.0 {
+                *hz = 0.0;
+            } else {
+                *hz = hz.clamp(200.0, 12000.0);
+            }
+        }
         self.highpass.deplosive_amount = clean_f32(self.highpass.deplosive_amount, d.highpass.deplosive_amount, 0.0, 1.0);
 
         self.expander.threshold_db = clean_f32(self.expander.threshold_db, d.expander.threshold_db, -90.0, -10.0);
@@ -480,6 +534,7 @@ impl ChainSettings {
         self.expander.hold_ms = clean_f32(self.expander.hold_ms, d.expander.hold_ms, 0.0, 500.0);
         self.expander.lookahead_ms = clean_f32(self.expander.lookahead_ms, d.expander.lookahead_ms, 0.0, 10.0);
         self.expander.sc_hpf_hz = clean_f32(self.expander.sc_hpf_hz, d.expander.sc_hpf_hz, 0.0, 250.0);
+        self.expander.vad_assist_amount = clean_f32(self.expander.vad_assist_amount, d.expander.vad_assist_amount, 0.0, 1.0);
         self.eq.warmth = clean_f32(self.eq.warmth, d.eq.warmth, 0.0, 1.0);
         self.eq.clarity = clean_f32(self.eq.clarity, d.eq.clarity, 0.0, 1.0);
         if self.eq.solo.is_some_and(|s| s as usize >= EQ_BANDS) {
@@ -504,6 +559,8 @@ impl ChainSettings {
         self.compressor.knee_db = clean_f32(self.compressor.knee_db, d.compressor.knee_db, 0.0, 24.0);
         self.compressor.makeup_db = clean_f32(self.compressor.makeup_db, d.compressor.makeup_db, 0.0, 24.0);
         self.compressor.sc_hpf_hz = clean_f32(self.compressor.sc_hpf_hz, d.compressor.sc_hpf_hz, 0.0, 250.0);
+        self.compressor.rms_mix = clean_f32(self.compressor.rms_mix, d.compressor.rms_mix, 0.0, 1.0);
+        self.compressor.wet_mix = clean_f32(self.compressor.wet_mix, d.compressor.wet_mix, 0.0, 1.0);
         self.compressor.leveler_target_lufs = clean_f32(self.compressor.leveler_target_lufs, d.compressor.leveler_target_lufs, -24.0, -10.0);
         self.compressor.leveler_max_boost_db = clean_f32(self.compressor.leveler_max_boost_db, d.compressor.leveler_max_boost_db, 0.0, 24.0);
         self.compressor.leveler_max_cut_db = clean_f32(self.compressor.leveler_max_cut_db, d.compressor.leveler_max_cut_db, 0.0, 18.0);
@@ -692,32 +749,49 @@ pub enum HotkeyChoice {
     Custom { mods: u8, vk: u16 },
 }
 
-/// Whether a Windows virtual-key code is a safe, bindable keyboard key (excludes mouse buttons,
-/// Escape, modifier-only keys, and unassigned VKs).
+/// Whether a Windows virtual-key code is a bindable mouse button (`Mouse3` / `Mouse4` / `Mouse5`).
+pub fn is_mouse_vk(vk: u16) -> bool {
+    matches!(vk, 0x04..=0x06)
+}
+
+/// Whether a Windows virtual-key code is a standalone right-side modifier key
+/// (`Right Shift` `0xA1`, `Right Ctrl` `0xA3`, `Right Alt` `0xA5`).
+pub fn is_standalone_mod_vk(vk: u16) -> bool {
+    matches!(vk, 0xA1 | 0xA3 | 0xA5)
+}
+
+/// Whether a Windows virtual-key code is a safe, bindable keyboard, mouse side/middle button,
+/// or standalone right-side modifier key (excludes Left/Right mouse clicks, Escape, left/generic
+/// modifier-only keys, and unassigned VKs).
 pub fn is_bindable_vk(vk: u16) -> bool {
-    matches!(
-        vk,
-        0x08          // Backspace
-        | 0x09        // Tab
-        | 0x0D        // Enter
-        | 0x13        // Pause
-        | 0x14        // Caps Lock
-        | 0x20..=0x28 // Space, PageUp/Down, End, Home, Arrows
-        | 0x2D..=0x2E // Insert, Delete
-        | 0x30..=0x39 // 0-9
-        | 0x41..=0x5A // A-Z
-        | 0x60..=0x6B // Numpad 0-9, *, +
-        | 0x6D..=0x6F // Numpad -, ., /
-        | 0x70..=0x87 // F1-F24
-        | 0x90..=0x91 // Num Lock, Scroll Lock
-        | 0xBA..=0xC0 // ; = , - . / `
-        | 0xDB..=0xDE // [ \ ] '
-    )
+    is_mouse_vk(vk)
+        || is_standalone_mod_vk(vk)
+        || matches!(
+            vk,
+            0x08          // Backspace
+            | 0x09        // Tab
+            | 0x0D        // Enter
+            | 0x13        // Pause
+            | 0x14        // Caps Lock
+            | 0x20..=0x28 // Space, PageUp/Down, End, Home, Arrows
+            | 0x2D..=0x2E // Insert, Delete
+            | 0x30..=0x39 // 0-9
+            | 0x41..=0x5A // A-Z
+            | 0x60..=0x6B // Numpad 0-9, *, +
+            | 0x6D..=0x6F // Numpad -, ., /
+            | 0x70..=0x87 // F1-F24
+            | 0x90..=0x91 // Num Lock, Scroll Lock
+            | 0xBA..=0xC0 // ; = , - . / `
+            | 0xDB..=0xDE // [ \ ] '
+        )
 }
 
 /// Human readable name for a Windows virtual-key code.
 pub fn vk_name(vk: u16) -> String {
     match vk {
+        0x04 => "Mouse3".into(),
+        0x05 => "Mouse4".into(),
+        0x06 => "Mouse5".into(),
         0x30..=0x39 | 0x41..=0x5A => ((vk as u8) as char).to_string(),
         0x70..=0x87 => format!("F{}", vk - 0x6F),
         0x08 => "Backspace".into(),
@@ -744,6 +818,9 @@ pub fn vk_name(vk: u16) -> String {
         0x6F => "Num /".into(),
         0x90 => "Num Lock".into(),
         0x91 => "Scroll Lock".into(),
+        0xA1 => "Right Shift".into(),
+        0xA3 => "Right Ctrl".into(),
+        0xA5 => "Right Alt".into(),
         0xBA => ";".into(),
         0xBB => "=".into(),
         0xBC => ",".into(),
@@ -809,6 +886,13 @@ impl HotkeyChoice {
     pub fn conflicts_with(self, other: HotkeyChoice) -> bool {
         matches!((self.spec(), other.spec()), (Some(a), Some(b)) if a == b)
     }
+
+    /// True when this hotkey uses a mouse button or standalone right-side modifier key
+    /// and therefore must be handled via Windows Raw Input (`WM_INPUT`) rather than `RegisterHotKey`.
+    #[allow(dead_code)]
+    pub fn uses_raw_input(self) -> bool {
+        self.spec().is_some_and(|(_, vk)| is_mouse_vk(vk) || is_standalone_mod_vk(vk))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -838,7 +922,7 @@ pub fn built_in_presets() -> Vec<(&'static str, ChainSettings)> {
             ],
         },
         compressor: CompressorSettings { enabled: true, threshold_db: -24.0, ratio: 3.0, attack_ms: 5.0, release_ms: 120.0, knee_db: 6.0, makeup_db: 6.0, ..Default::default() },
-        limiter: LimiterSettings { enabled: true, ceiling_db: -1.0, release_ms: 80.0 },
+        limiter: LimiterSettings { enabled: true, ceiling_db: -1.0, release_ms: 80.0, ..Default::default() },
         ..ChainSettings::default()
     };
 
@@ -863,7 +947,7 @@ pub fn built_in_presets() -> Vec<(&'static str, ChainSettings)> {
             ],
         },
         compressor: CompressorSettings { enabled: true, threshold_db: -26.0, ratio: 3.8, attack_ms: 4.0, release_ms: 110.0, knee_db: 8.0, makeup_db: 8.5, sc_hpf_hz: 110.0, leveler_enabled: true, ..Default::default() },
-        limiter: LimiterSettings { enabled: true, ceiling_db: -1.0, release_ms: 70.0 },
+        limiter: LimiterSettings { enabled: true, ceiling_db: -1.0, release_ms: 70.0, ..Default::default() },
         ..ChainSettings::default()
     };
 
@@ -900,7 +984,7 @@ pub fn built_in_presets() -> Vec<(&'static str, ChainSettings)> {
             ],
         },
         compressor: CompressorSettings { enabled: true, threshold_db: -22.0, ratio: 2.8, attack_ms: 6.0, release_ms: 130.0, knee_db: 6.0, makeup_db: 5.0, ..Default::default() },
-        limiter: LimiterSettings { enabled: true, ceiling_db: -1.0, release_ms: 80.0 },
+        limiter: LimiterSettings { enabled: true, ceiling_db: -1.0, release_ms: 80.0, ..Default::default() },
         ..ChainSettings::default()
     };
 
@@ -925,7 +1009,7 @@ pub fn built_in_presets() -> Vec<(&'static str, ChainSettings)> {
             ],
         },
         compressor: CompressorSettings { enabled: false, ..Default::default() },
-        limiter: LimiterSettings { enabled: true, ceiling_db: -0.5, release_ms: 60.0 },
+        limiter: LimiterSettings { enabled: true, ceiling_db: -0.5, release_ms: 60.0, ..Default::default() },
         ..ChainSettings::default()
     };
 
@@ -956,6 +1040,7 @@ pub fn built_in_presets() -> Vec<(&'static str, ChainSettings)> {
             hold_ms: 160.0,
             lookahead_ms: 4.0,
             sc_hpf_hz: 120.0,
+            ..Default::default()
         },
         deesser: DeEsserSettings {
             enabled: true,
@@ -996,8 +1081,328 @@ pub fn built_in_presets() -> Vec<(&'static str, ChainSettings)> {
             leveler_max_boost_db: 20.0,
             leveler_max_cut_db: 12.0,
             leveler_speed: 0.52,
+            ..Default::default()
         },
-        limiter: LimiterSettings { enabled: true, ceiling_db: -1.0, release_ms: 80.0 },
+        limiter: LimiterSettings { enabled: true, ceiling_db: -1.0, release_ms: 80.0, ..Default::default() },
+        ..ChainSettings::default()
+    };
+
+    let dynamic_xlr_sm7b = ChainSettings {
+        input_gain_db: 12.0,
+        noise: NoiseSettings {
+            enabled: true,
+            engine: DenoiserEngine::RnNoise,
+            strength: 0.85,
+            max_reduction_db: 22.0,
+            vad_gate: false,
+            vad_threshold: 0.40,
+            ..Default::default()
+        },
+        highpass: HighPassSettings {
+            enabled: true,
+            freq: 75.0,
+            steep: false,
+            deplosive_enabled: true,
+            deplosive_amount: 0.60,
+            ..Default::default()
+        },
+        expander: ExpanderSettings {
+            enabled: true,
+            threshold_db: -50.0,
+            hysteresis_db: 4.5,
+            ratio: 2.2,
+            attack_ms: 2.0,
+            release_ms: 160.0,
+            range_db: 18.0,
+            hold_ms: 90.0,
+            lookahead_ms: 3.0,
+            sc_hpf_hz: 100.0,
+            ..Default::default()
+        },
+        deesser: DeEsserSettings {
+            enabled: true,
+            freq: 6400.0,
+            threshold_db: -28.0,
+            max_reduction_db: 7.0,
+            smart_detect: true,
+            debreath_enabled: true,
+            debreath_amount: 0.45,
+            audition: false,
+        },
+        eq: EqSettings {
+            enabled: true,
+            warmth_enabled: true,
+            warmth: 0.25,
+            clarity_enabled: false,
+            clarity: 0.20,
+            solo: None,
+            bands: [
+                band(BandKind::LowShelf, 110.0, 1.5, 0.707),
+                band(BandKind::Peak, 300.0, -2.0, 1.1),
+                band(BandKind::Peak, 1200.0, 0.0, 1.0),
+                band(BandKind::Peak, 3600.0, 2.5, 1.0),
+                band(BandKind::HighShelf, 10000.0, 1.5, 0.707),
+            ],
+        },
+        compressor: CompressorSettings {
+            enabled: true,
+            threshold_db: -24.0,
+            ratio: 3.2,
+            attack_ms: 8.0,
+            release_ms: 130.0,
+            knee_db: 8.0,
+            makeup_db: 5.5,
+            sc_hpf_hz: 100.0,
+            rms_mix: 0.65,
+            wet_mix: 0.85,
+            auto_makeup: false,
+            leveler_enabled: false,
+            ..Default::default()
+        },
+        limiter: LimiterSettings { enabled: true, ceiling_db: -1.0, release_ms: 70.0, true_peak: true },
+        ..ChainSettings::default()
+    };
+
+    let gaming_headset_rescue = ChainSettings {
+        noise: NoiseSettings {
+            enabled: true,
+            engine: DenoiserEngine::DeepFilterNet3,
+            strength: 1.0,
+            max_reduction_db: 42.0,
+            vad_gate: false,
+            vad_threshold: 0.42,
+            declick_enabled: true,
+            declick_amount: 0.60,
+            declick_midband: true,
+            ..Default::default()
+        },
+        highpass: HighPassSettings {
+            enabled: true,
+            freq: 100.0,
+            steep: true,
+            deplosive_enabled: true,
+            deplosive_amount: 0.65,
+            ..Default::default()
+        },
+        expander: ExpanderSettings {
+            enabled: true,
+            threshold_db: -48.0,
+            hysteresis_db: 4.5,
+            ratio: 2.5,
+            attack_ms: 1.8,
+            release_ms: 145.0,
+            range_db: 22.0,
+            hold_ms: 90.0,
+            lookahead_ms: 3.0,
+            sc_hpf_hz: 110.0,
+            vad_assist: true,
+            vad_assist_amount: 0.55,
+        },
+        deesser: DeEsserSettings {
+            enabled: true,
+            freq: 6800.0,
+            threshold_db: -26.0,
+            max_reduction_db: 9.0,
+            smart_detect: true,
+            debreath_enabled: true,
+            debreath_amount: 0.50,
+            audition: false,
+        },
+        eq: EqSettings {
+            enabled: true,
+            warmth_enabled: true,
+            warmth: 0.30,
+            clarity_enabled: true,
+            clarity: 0.35,
+            solo: None,
+            bands: [
+                band(BandKind::LowShelf, 140.0, 3.0, 0.707),
+                band(BandKind::Peak, 380.0, -2.0, 1.1),
+                band(BandKind::Peak, 1100.0, -1.0, 1.2),
+                band(BandKind::Peak, 3400.0, 1.5, 1.0),
+                band(BandKind::HighShelf, 9500.0, -1.5, 0.707),
+            ],
+        },
+        compressor: CompressorSettings {
+            enabled: true,
+            threshold_db: -24.0,
+            ratio: 3.0,
+            attack_ms: 5.0,
+            release_ms: 120.0,
+            knee_db: 7.0,
+            makeup_db: 6.0,
+            sc_hpf_hz: 110.0,
+            rms_mix: 0.40,
+            wet_mix: 1.0,
+            auto_makeup: false,
+            leveler_enabled: true,
+            leveler_target_lufs: -16.0,
+            leveler_max_boost_db: 14.0,
+            leveler_max_cut_db: 12.0,
+            leveler_speed: 0.48,
+        },
+        limiter: LimiterSettings { enabled: true, ceiling_db: -1.0, release_ms: 75.0, true_peak: true },
+        ..ChainSettings::default()
+    };
+
+    let late_night_whisper = ChainSettings {
+        input_gain_db: 6.0,
+        noise: NoiseSettings {
+            enabled: true,
+            engine: DenoiserEngine::DeepFilterNet3,
+            strength: 1.0,
+            max_reduction_db: 38.0,
+            vad_gate: false,
+            vad_threshold: 0.25,
+            vad_gate_floor_db: -24.0,
+            declick_enabled: true,
+            declick_amount: 0.50,
+            declick_midband: true,
+            ..Default::default()
+        },
+        highpass: HighPassSettings {
+            enabled: true,
+            freq: 80.0,
+            steep: true,
+            deplosive_enabled: true,
+            deplosive_amount: 0.45,
+            ..Default::default()
+        },
+        expander: ExpanderSettings {
+            enabled: true,
+            threshold_db: -60.0,
+            hysteresis_db: 5.0,
+            ratio: 1.8,
+            attack_ms: 1.5,
+            release_ms: 200.0,
+            range_db: 16.0,
+            hold_ms: 150.0,
+            lookahead_ms: 4.0,
+            sc_hpf_hz: 110.0,
+            vad_assist: true,
+            vad_assist_amount: 0.70,
+        },
+        deesser: DeEsserSettings {
+            enabled: true,
+            freq: 6600.0,
+            threshold_db: -30.0,
+            max_reduction_db: 8.0,
+            smart_detect: true,
+            debreath_enabled: true,
+            debreath_amount: 0.40,
+            audition: false,
+        },
+        eq: EqSettings {
+            enabled: true,
+            warmth_enabled: true,
+            warmth: 0.20,
+            clarity_enabled: true,
+            clarity: 0.40,
+            solo: None,
+            bands: [
+                band(BandKind::LowShelf, 130.0, 2.0, 0.707),
+                band(BandKind::Peak, 320.0, -1.5, 1.0),
+                band(BandKind::Peak, 1000.0, 0.0, 1.0),
+                band(BandKind::Peak, 3200.0, 2.0, 1.0),
+                band(BandKind::HighShelf, 10000.0, 0.5, 0.707),
+            ],
+        },
+        compressor: CompressorSettings {
+            enabled: true,
+            threshold_db: -28.0,
+            ratio: 2.8,
+            attack_ms: 5.0,
+            release_ms: 130.0,
+            knee_db: 8.0,
+            makeup_db: 6.0,
+            sc_hpf_hz: 100.0,
+            rms_mix: 0.55,
+            wet_mix: 1.0,
+            auto_makeup: false,
+            leveler_enabled: true,
+            leveler_target_lufs: -15.0,
+            leveler_max_boost_db: 22.0,
+            leveler_max_cut_db: 12.0,
+            leveler_speed: 0.55,
+        },
+        limiter: LimiterSettings { enabled: true, ceiling_db: -1.0, release_ms: 70.0, true_peak: true },
+        ..ChainSettings::default()
+    };
+
+    let ultra_low_latency_comms = ChainSettings {
+        noise: NoiseSettings {
+            enabled: true,
+            engine: DenoiserEngine::RnNoise,
+            strength: 1.0,
+            max_reduction_db: 32.0,
+            vad_gate: false,
+            vad_threshold: 0.45,
+            declick_enabled: true,
+            declick_amount: 0.45,
+            declick_midband: true,
+            noise_print_enabled: false,
+            dereverb_enabled: false,
+            ..Default::default()
+        },
+        highpass: HighPassSettings {
+            enabled: true,
+            freq: 90.0,
+            steep: true,
+            deplosive_enabled: true,
+            deplosive_amount: 0.50,
+            ..Default::default()
+        },
+        expander: ExpanderSettings {
+            enabled: true,
+            threshold_db: -50.0,
+            hysteresis_db: 4.0,
+            ratio: 2.4,
+            attack_ms: 1.5,
+            release_ms: 120.0,
+            range_db: 22.0,
+            hold_ms: 70.0,
+            lookahead_ms: 0.0,
+            sc_hpf_hz: 110.0,
+            vad_assist: true,
+            vad_assist_amount: 0.50,
+        },
+        deesser: DeEsserSettings {
+            enabled: true,
+            freq: 6600.0,
+            threshold_db: -28.0,
+            max_reduction_db: 6.0,
+            smart_detect: true,
+            debreath_enabled: false,
+            debreath_amount: 0.40,
+            audition: false,
+        },
+        eq: EqSettings {
+            enabled: true,
+            warmth_enabled: false,
+            warmth: 0.0,
+            clarity_enabled: true,
+            clarity: 0.25,
+            solo: None,
+            bands: [
+                band(BandKind::LowShelf, 120.0, 0.0, 0.707),
+                band(BandKind::Peak, 320.0, -2.0, 1.1),
+                band(BandKind::Peak, 1000.0, 0.0, 1.0),
+                band(BandKind::Peak, 3600.0, 2.0, 1.0),
+                band(BandKind::HighShelf, 10000.0, 0.5, 0.707),
+            ],
+        },
+        compressor: CompressorSettings {
+            enabled: true,
+            threshold_db: -22.0,
+            ratio: 3.0,
+            attack_ms: 4.0,
+            release_ms: 100.0,
+            knee_db: 6.0,
+            makeup_db: 5.0,
+            sc_hpf_hz: 110.0,
+            ..Default::default()
+        },
+        limiter: LimiterSettings { enabled: true, ceiling_db: -1.0, release_ms: 60.0, true_peak: true },
         ..ChainSettings::default()
     };
 
@@ -1005,9 +1410,30 @@ pub fn built_in_presets() -> Vec<(&'static str, ChainSettings)> {
         ("Discord Clean", discord_clean),
         ("Desk / Relaxed Distance", relaxed_distance),
         ("Broadcast Warm", broadcast_warm),
+        ("Dynamic XLR / SM7B", dynamic_xlr_sm7b),
+        ("Gaming Headset Rescue", gaming_headset_rescue),
+        ("Late-Night Whisper", late_night_whisper),
+        ("Ultra-Low-Latency Comms", ultra_low_latency_comms),
         ("Noisy Room", noisy_room),
         ("Studio Raw (Safety Only)", studio_raw),
     ]
+}
+
+/// Concise 1-sentence hover tooltip for every built-in preset.
+#[allow(dead_code)]
+pub fn built_in_preset_description(name: &str) -> Option<&'static str> {
+    match name {
+        "Discord Clean" => Some("Balanced everyday voice chat chain with fast RNNoise, gentle gating, and crisp vocal EQ."),
+        "Desk / Relaxed Distance" => Some("Tuned for mics 8–12 inches away using DeepFilterNet3, Room De-Reverb, Vocal Clarity, and Auto-Leveler."),
+        "Broadcast Warm" => Some("Rich radio-style voice with low-end body, Warmth saturation, De-Plosive, De-Breath, and smooth leveling."),
+        "Dynamic XLR / SM7B" => Some("High-gain (+12 dB) broadcast chain for low-output dynamic XLR mics with De-Plosive, RMS compression, and subtle Warmth."),
+        "Gaming Headset Rescue" => Some("Transforms thin, clicky headset mics with DeepFilterNet3, mid-band De-Click, Clarity + Warmth body, and Auto-Leveler."),
+        "Late-Night Whisper" => Some("Boosts quiet, low-volume speech cleanly using Auto-Leveler (-15 LUFS), DeepFilterNet3, and a gentle VAD-assisted expander."),
+        "Ultra-Low-Latency Comms" => Some("Minimum-latency (~10 ms) competitive comms chain using RNNoise and zero-latency dynamics with no STFT stages."),
+        "Noisy Room" => Some("Heavy noise rejection with DeepFilterNet3, De-Click, De-Reverb, and tighter gating for fans or keyboards."),
+        "Studio Raw (Safety Only)" => Some("Minimal transparent chain with a gentle 60 Hz rumble cut and brick-wall safety limiter only."),
+        _ => None,
+    }
 }
 
 /// Everything that gets written to `mic_filter_config.json`.
@@ -1044,6 +1470,53 @@ impl ScreenShareIsolation {
     }
 }
 
+/// Per-microphone profile memory: switches preset, input channel, and Anti-AGC volume lock
+/// automatically when a matching physical input device becomes active.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct DeviceProfile {
+    pub device_name: String,
+    pub preset_name: String,
+    pub input_channel: Option<u16>,
+    pub mic_vol_lock_pct: Option<f32>,
+}
+
+/// Per-application automatic preset switching rule (e.g. `obs64.exe` -> `"Broadcast Warm"`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppProfileRule {
+    pub exe_name: String,
+    pub preset_name: String,
+    pub enabled: bool,
+}
+impl Default for AppProfileRule {
+    fn default() -> Self {
+        Self { exe_name: String::new(), preset_name: String::new(), enabled: true }
+    }
+}
+
+/// Where the optional Secondary Output stream taps the DSP chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum SecondaryTap {
+    /// Mirror of the main output (full DSP chain).
+    PostChain,
+    /// Lightly processed feed (HPF + Noise Suppression only, before heavy gating/compression).
+    #[default]
+    LightDenoised,
+}
+impl SecondaryTap {
+    #[allow(dead_code)]
+    pub const ALL: [SecondaryTap; 2] = [SecondaryTap::PostChain, SecondaryTap::LightDenoised];
+
+    #[allow(dead_code)]
+    pub fn label(self) -> &'static str {
+        match self {
+            SecondaryTap::PostChain => "Post-Chain (Mirror Main)",
+            SecondaryTap::LightDenoised => "Light Tap (HPF + Denoise)",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -1051,10 +1524,22 @@ pub struct AppConfig {
     /// cpal device IDs (None = system default)
     pub input_device: Option<String>,
     pub output_device: Option<String>,
-    /// Optional secondary headphone monitor output
+    /// Friendly device names saved alongside GUIDs for resilient fallback matching after USB/driver changes
+    pub input_device_name: Option<String>,
+    pub output_device_name: Option<String>,
+    /// Optional failover input device if the preferred mic is unplugged or unavailable
+    pub failover_input_device: Option<String>,
+    pub failover_input_device_name: Option<String>,
+    /// Optional headphone monitor output
     pub monitor_device: Option<String>,
+    pub monitor_device_name: Option<String>,
     pub monitor_enabled: bool,
     pub monitor_volume_db: f32,
+    /// Optional secondary output routing (e.g. simultaneous Discord + OBS split)
+    pub secondary_output_enabled: bool,
+    pub secondary_output_device: Option<String>,
+    pub secondary_output_device_name: Option<String>,
+    pub secondary_output_tap: SecondaryTap,
     /// Isolate Mic Filter's playback stream from Windows 11 Process Loopback (Discord Whole-Screen Share)
     pub screen_share_isolation: ScreenShareIsolation,
     /// Which channel of the input to use (None = mix all channels)
@@ -1070,7 +1555,15 @@ pub struct AppConfig {
     pub bypass_hotkey: HotkeyChoice,
     pub preset_next_hotkey: HotkeyChoice,
     pub preset_prev_hotkey: HotkeyChoice,
+    /// Preserve input gain, hum/whine notches, and noise-print settings when loading or importing presets
+    pub lock_calibration_on_preset: bool,
     pub sound_cues: bool,
+    /// Play a subtle VAD-gated warning chime when speaking while muted
+    pub muted_talk_alert: bool,
+    /// Floating in-game Aero status pill (Muted / Hot / PTT / Clipping)
+    pub osd_enabled: bool,
+    pub osd_click_through: bool,
+    pub osd_pos: Option<[f32; 2]>,
     pub tray_notifications: bool,
     pub start_minimized: bool,
     pub minimize_button_to_tray: bool,
@@ -1078,6 +1571,15 @@ pub struct AppConfig {
     /// Windows Mic Volume Lock (Anti-AGC Guard) — prevents Discord/Chrome/Steam from changing mic level
     pub mic_vol_lock_enabled: bool,
     pub mic_vol_lock_pct: f32,
+    /// Mirror Mic Filter's mute state bidirectionally with the Windows capture endpoint hardware mute
+    pub sync_windows_mic_mute: bool,
+    /// Per-device and per-application auto-switching profiles
+    pub device_profiles: Vec<DeviceProfile>,
+    pub app_profile_rules: Vec<AppProfileRule>,
+    pub auto_switch_profiles: bool,
+    /// Opt-in localhost-only JSON status/control API for Stream Deck, Touch Portal, and OBS scripts
+    pub api_enabled: bool,
+    pub api_port: u16,
     /// Learned 257-bin room noise fingerprint for Spectral Noise-Print subtraction
     #[serde(skip_serializing_if = "Option::is_none")]
     pub noise_profile: Option<Vec<f32>>,
@@ -1095,12 +1597,16 @@ pub struct AppConfig {
     /// Intensity of Windows 7 diagonal glass light reflection streaks (0.0..=1.0)
     pub glass_sheen: f32,
     pub dark_mode: bool,
+    pub match_windows_theme: bool,
     pub analyzer_palette: AnalyzerPalette,
     pub meter_style: MeterStyle,
     pub meter_decay: MeterDecay,
     pub ui_density: UiDensity,
     pub show_signal_flow: bool,
     pub mini_always_on_top: bool,
+    pub mini_slim_bar: bool,
+    pub sidebar_width: f32,
+    pub sidebar_collapsed: bool,
     pub ui_zoom: f32,
     /// Built-in GitHub Releases auto-updater preferences
     pub auto_check_updates: bool,
@@ -1118,9 +1624,18 @@ impl Default for AppConfig {
             chain: ChainSettings::default(),
             input_device: None,
             output_device: None,
+            input_device_name: None,
+            output_device_name: None,
+            failover_input_device: None,
+            failover_input_device_name: None,
             monitor_device: None,
+            monitor_device_name: None,
             monitor_enabled: false,
             monitor_volume_db: 0.0,
+            secondary_output_enabled: false,
+            secondary_output_device: None,
+            secondary_output_device_name: None,
+            secondary_output_tap: SecondaryTap::LightDenoised,
             screen_share_isolation: ScreenShareIsolation::Auto,
             input_channel: None,
             buffer_ms: 30.0,
@@ -1133,13 +1648,24 @@ impl Default for AppConfig {
             bypass_hotkey: HotkeyChoice::CtrlShiftB,
             preset_next_hotkey: HotkeyChoice::None,
             preset_prev_hotkey: HotkeyChoice::None,
+            lock_calibration_on_preset: true,
             sound_cues: true,
+            muted_talk_alert: true,
+            osd_enabled: false,
+            osd_click_through: true,
+            osd_pos: None,
             tray_notifications: true,
             start_minimized: false,
             minimize_button_to_tray: false,
             setup_done: false,
             mic_vol_lock_enabled: false,
             mic_vol_lock_pct: 85.0,
+            sync_windows_mic_mute: false,
+            device_profiles: Vec::new(),
+            app_profile_rules: Vec::new(),
+            auto_switch_profiles: true,
+            api_enabled: false,
+            api_port: 48123,
             noise_profile: None,
             noise_profile_gain_db: None,
             aero_tint: AeroTint::Sky,
@@ -1148,12 +1674,16 @@ impl Default for AppConfig {
             aero_blur: false,
             glass_sheen: 0.75,
             dark_mode: false,
+            match_windows_theme: false,
             analyzer_palette: AnalyzerPalette::AeroSapphire,
             meter_style: MeterStyle::AeroGloss,
             meter_decay: MeterDecay::Normal,
             ui_density: UiDensity::Comfortable,
             show_signal_flow: true,
             mini_always_on_top: true,
+            mini_slim_bar: false,
+            sidebar_width: 316.0,
+            sidebar_collapsed: false,
             ui_zoom: 1.0,
             auto_check_updates: true,
             auto_download_updates: true,
@@ -1331,6 +1861,24 @@ impl AppConfig {
         }
     }
 
+    /// Replace `self.chain` with `incoming`, optionally preserving the user's mic/room calibration
+    /// (input gain, hum/whine notches, and noise-print settings) while retaining transient mute state.
+    #[allow(dead_code)]
+    pub fn apply_preset_chain(&mut self, incoming: ChainSettings, preserve_calibration: bool) {
+        let mut next = if preserve_calibration {
+            self.chain.with_preserved_calibration(incoming)
+        } else {
+            let mut c = incoming;
+            c.sanitize();
+            c
+        };
+        next.muted = self.chain.muted;
+        next.bypass = false;
+        next.deesser.audition = false;
+        next.eq.solo = None;
+        self.chain = next;
+    }
+
     pub fn sanitize(&mut self) {
         let d = AppConfig::default();
         self.chain.sanitize();
@@ -1340,7 +1888,46 @@ impl AppConfig {
         self.aero_opacity = clean_f32(self.aero_opacity, d.aero_opacity, 0.0, 1.0);
         self.glass_sheen = clean_f32(self.glass_sheen, d.glass_sheen, 0.0, 1.0);
         self.mic_vol_lock_pct = clean_f32(self.mic_vol_lock_pct, d.mic_vol_lock_pct, 1.0, 100.0);
+        self.sidebar_width = clean_f32(self.sidebar_width, d.sidebar_width, 260.0, 440.0);
         self.ui_zoom = clean_f32(self.ui_zoom, d.ui_zoom, 0.80, 1.50);
+        self.api_port = self.api_port.max(1024);
+
+        for opt in [
+            &mut self.input_device_name,
+            &mut self.output_device_name,
+            &mut self.failover_input_device,
+            &mut self.failover_input_device_name,
+            &mut self.monitor_device_name,
+            &mut self.secondary_output_device,
+            &mut self.secondary_output_device_name,
+        ] {
+            if let Some(s) = opt {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    *opt = None;
+                } else if trimmed.len() != s.len() {
+                    *s = trimmed.to_string();
+                }
+            }
+        }
+
+        self.device_profiles.retain_mut(|p| {
+            p.device_name = p.device_name.trim().to_string();
+            p.preset_name = p.preset_name.trim().to_string();
+            if let Some(pct) = p.mic_vol_lock_pct {
+                p.mic_vol_lock_pct = if pct.is_finite() { Some(pct.clamp(1.0, 100.0)) } else { None };
+            }
+            !p.device_name.is_empty()
+        });
+        self.device_profiles.truncate(64);
+
+        self.app_profile_rules.retain_mut(|r| {
+            r.exe_name = r.exe_name.trim().to_string();
+            r.preset_name = r.preset_name.trim().to_string();
+            !r.exe_name.is_empty()
+        });
+        self.app_profile_rules.truncate(64);
+
         if let Some(ref mut prof) = self.noise_profile {
             if prof.len() != NOISE_PRINT_BINS {
                 self.noise_profile = None;
@@ -1364,7 +1951,7 @@ impl AppConfig {
                 self.window_size = None;
             }
         }
-        for pos_slot in [&mut self.window_pos, &mut self.mini_pos] {
+        for pos_slot in [&mut self.window_pos, &mut self.mini_pos, &mut self.osd_pos] {
             if let Some([x, y]) = *pos_slot {
                 if !x.is_finite() || !y.is_finite() || x <= -4000.0 || x >= 8000.0 || y <= -4000.0 || y >= 4000.0 {
                     *pos_slot = None;
@@ -1383,7 +1970,14 @@ impl AppConfig {
                 if !is_bindable_vk(vk) {
                     *hk = HotkeyChoice::None;
                 } else {
-                    *hk = HotkeyChoice::Custom { mods: mods & 0x0F, vk };
+                    let mut clean_mods = mods & 0x0F;
+                    match vk {
+                        0xA1 => clean_mods &= !HK_MOD_SHIFT,
+                        0xA3 => clean_mods &= !HK_MOD_CTRL,
+                        0xA5 => clean_mods &= !HK_MOD_ALT,
+                        _ => {}
+                    }
+                    *hk = HotkeyChoice::Custom { mods: clean_mods, vk };
                 }
             }
             if used.iter().any(|u| u.conflicts_with(*hk)) {
@@ -1496,12 +2090,11 @@ fn safe_name(name: &str) -> String {
     cleaned
 }
 
-fn resolve_preset_path(name: &str) -> Result<PathBuf, String> {
+fn resolve_preset_path_in_dir(dir: &std::path::Path, name: &str) -> Result<PathBuf, String> {
     let trimmed = name.trim();
     if trimmed.is_empty() || trimmed.contains(['/', '\\', ':']) || trimmed.contains("..") {
         return Err("Invalid preset name".into());
     }
-    let dir = presets_dir();
     let direct = dir.join(format!("{trimmed}.json"));
     if direct.is_file() {
         return Ok(direct);
@@ -1511,6 +2104,10 @@ fn resolve_preset_path(name: &str) -> Result<PathBuf, String> {
         return Err("Invalid preset name".into());
     }
     Ok(dir.join(format!("{safe}.json")))
+}
+
+fn resolve_preset_path(name: &str) -> Result<PathBuf, String> {
+    resolve_preset_path_in_dir(&presets_dir(), name)
 }
 
 pub fn save_preset(name: &str, chain: &ChainSettings) -> Result<String, String> {
@@ -1542,6 +2139,38 @@ pub fn load_preset(name: &str) -> Result<ChainSettings, String> {
 pub fn delete_preset(name: &str) -> Result<(), String> {
     let path = resolve_preset_path(name)?;
     std::fs::remove_file(path).map_err(|e| e.to_string())
+}
+
+fn rename_preset_in_dir(dir: &std::path::Path, old_name: &str, new_name: &str) -> Result<(), String> {
+    let old_path = resolve_preset_path_in_dir(dir, old_name)?;
+    if !old_path.is_file() {
+        return Err(format!("Preset '{old_name}' does not exist"));
+    }
+    let new_clean = safe_name(new_name);
+    if new_clean.is_empty() {
+        return Err("Preset name is empty or reserved on Windows".into());
+    }
+    if built_in_presets().iter().any(|(b, _)| b.eq_ignore_ascii_case(&new_clean)) {
+        return Err(format!("'{new_clean}' is a built-in preset name — please choose a different name"));
+    }
+    let new_path = dir.join(format!("{new_clean}.json"));
+    if old_path == new_path {
+        return Ok(());
+    }
+    let same_case_insensitive = old_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case(&new_clean));
+    if !same_case_insensitive && new_path.exists() {
+        return Err(format!("A preset named '{new_clean}' already exists"));
+    }
+    std::fs::rename(&old_path, &new_path).map_err(|e| e.to_string())
+}
+
+/// Safely rename a saved user preset file inside `presets_dir()`.
+#[allow(dead_code)]
+pub fn rename_preset(old_name: &str, new_name: &str) -> Result<(), String> {
+    rename_preset_in_dir(&presets_dir(), old_name, new_name)
 }
 
 const CLIPBOARD_PREFIX: &str = "MICFILTER1:";
@@ -1661,13 +2290,18 @@ mod tests {
     #[test]
     fn built_in_presets_are_valid() {
         let presets = built_in_presets();
-        assert_eq!(presets.len(), 5);
+        assert_eq!(presets.len(), 9);
         for (name, mut c) in presets {
             assert!(!name.is_empty());
+            assert!(
+                built_in_preset_description(name).is_some_and(|d| !d.is_empty()),
+                "built-in preset '{name}' is missing a description"
+            );
             let orig = c;
             c.sanitize();
             assert_eq!(c, orig, "built-in preset '{name}' had out-of-range parameters");
         }
+        assert!(built_in_preset_description("NonExistentPreset").is_none());
     }
 
     #[test]
@@ -1773,5 +2407,232 @@ mod tests {
             let back: AppConfig = serde_json::from_str(&json).unwrap();
             assert_eq!(back.screen_share_isolation, mode);
         }
+    }
+
+    #[test]
+    fn legacy_empty_json_deserializes_all_v1_6_defaults() {
+        let mut legacy: AppConfig = serde_json::from_str("{}").expect("legacy {} config must parse");
+        legacy.sanitize();
+        let def = AppConfig::default();
+        assert_eq!(legacy, def);
+
+        // Spot-check every new default explicitly
+        assert_eq!(legacy.chain.noise.vad_gate_floor_db, -36.0);
+        assert!(!legacy.chain.noise.noise_print_adaptive);
+        assert!(legacy.chain.noise.declick_midband);
+        assert_eq!(legacy.chain.highpass.whine_notches_hz, [0.0; 3]);
+        assert!(!legacy.chain.expander.vad_assist);
+        assert!((legacy.chain.expander.vad_assist_amount - 0.6).abs() < 1e-6);
+        assert_eq!(legacy.chain.compressor.rms_mix, 0.0);
+        assert_eq!(legacy.chain.compressor.wet_mix, 1.0);
+        assert!(!legacy.chain.compressor.auto_makeup);
+        assert!(legacy.chain.limiter.true_peak);
+
+        assert!(legacy.lock_calibration_on_preset);
+        assert!(legacy.muted_talk_alert);
+        assert!(!legacy.osd_enabled);
+        assert!(legacy.osd_click_through);
+        assert_eq!(legacy.osd_pos, None);
+        assert_eq!(legacy.input_device_name, None);
+        assert_eq!(legacy.output_device_name, None);
+        assert_eq!(legacy.monitor_device_name, None);
+        assert_eq!(legacy.secondary_output_device_name, None);
+        assert_eq!(legacy.failover_input_device, None);
+        assert_eq!(legacy.failover_input_device_name, None);
+        assert!(legacy.device_profiles.is_empty());
+        assert!(legacy.app_profile_rules.is_empty());
+        assert!(legacy.auto_switch_profiles);
+        assert!(!legacy.api_enabled);
+        assert_eq!(legacy.api_port, 48123);
+        assert!(!legacy.secondary_output_enabled);
+        assert_eq!(legacy.secondary_output_device, None);
+        assert_eq!(legacy.secondary_output_tap, SecondaryTap::LightDenoised);
+        assert!(!legacy.mini_slim_bar);
+        assert_eq!(legacy.sidebar_width, 316.0);
+        assert!(!legacy.sidebar_collapsed);
+        assert!(!legacy.match_windows_theme);
+        assert!(!legacy.sync_windows_mic_mute);
+    }
+
+    #[test]
+    fn raw_input_mouse_and_standalone_mod_hotkeys() {
+        for vk in [0x04u16, 0x05, 0x06] {
+            assert!(is_mouse_vk(vk));
+            assert!(!is_standalone_mod_vk(vk));
+            assert!(is_bindable_vk(vk));
+            let hk = HotkeyChoice::Custom { mods: 0, vk };
+            assert!(hk.uses_raw_input());
+        }
+        assert_eq!(vk_name(0x04), "Mouse3");
+        assert_eq!(vk_name(0x05), "Mouse4");
+        assert_eq!(vk_name(0x06), "Mouse5");
+        assert!(!is_bindable_vk(0x01)); // Left click excluded
+        assert!(!is_bindable_vk(0x02)); // Right click excluded
+
+        for (vk, expected) in [(0xA1u16, "Right Shift"), (0xA3, "Right Ctrl"), (0xA5, "Right Alt")] {
+            assert!(!is_mouse_vk(vk));
+            assert!(is_standalone_mod_vk(vk));
+            assert!(is_bindable_vk(vk));
+            assert_eq!(vk_name(vk), expected);
+            let hk = HotkeyChoice::Custom { mods: 0, vk };
+            assert!(hk.uses_raw_input());
+            assert_eq!(hk.label(), expected);
+        }
+        assert!(!is_bindable_vk(0xA0)); // Left Shift excluded
+        assert!(!is_bindable_vk(0xA2)); // Left Ctrl excluded
+        assert!(!HotkeyChoice::CtrlShiftM.uses_raw_input());
+        assert!(!HotkeyChoice::F9.uses_raw_input());
+        assert!(!HotkeyChoice::None.uses_raw_input());
+
+        // Sanitize strips redundant self-modifier from standalone right-side modifier bindings
+        let mut cfg = AppConfig {
+            mute_hotkey: HotkeyChoice::Custom { mods: HK_MOD_CTRL, vk: 0xA3 },
+            bypass_hotkey: HotkeyChoice::Custom { mods: 0, vk: 0x05 },
+            ..Default::default()
+        };
+        cfg.sanitize();
+        assert_eq!(cfg.mute_hotkey, HotkeyChoice::Custom { mods: 0, vk: 0xA3 });
+        assert_eq!(cfg.bypass_hotkey, HotkeyChoice::Custom { mods: 0, vk: 0x05 });
+    }
+
+    #[test]
+    fn preserve_calibration_on_preset_load() {
+        let mut cfg = AppConfig::default();
+        cfg.chain.muted = true;
+        cfg.chain.input_gain_db = 9.5;
+        cfg.chain.highpass.hum_filter = HumFilter::Hz60;
+        cfg.chain.highpass.hum_harmonics = 2;
+        cfg.chain.highpass.whine_notches_hz = [1000.0, 2450.0, 0.0];
+        cfg.chain.noise.noise_print_enabled = true;
+        cfg.chain.noise.noise_print_amount = 0.65;
+        cfg.chain.noise.noise_print_adaptive = true;
+
+        let (_, mut incoming) = built_in_presets()
+            .into_iter()
+            .find(|(n, _)| *n == "Dynamic XLR / SM7B")
+            .unwrap();
+        incoming.bypass = true;
+
+        let preserved = cfg.chain.with_preserved_calibration(incoming);
+        assert_eq!(preserved.input_gain_db, 9.5);
+        assert_eq!(preserved.highpass.hum_filter, HumFilter::Hz60);
+        assert_eq!(preserved.highpass.hum_harmonics, 2);
+        assert_eq!(preserved.highpass.whine_notches_hz, [1000.0, 2450.0, 0.0]);
+        assert!(preserved.noise.noise_print_enabled);
+        assert_eq!(preserved.noise.noise_print_amount, 0.65);
+        assert!(preserved.noise.noise_print_adaptive);
+        // Non-calibration preset params still come from incoming preset
+        assert_eq!(preserved.highpass.freq, incoming.highpass.freq);
+        assert_eq!(preserved.compressor.rms_mix, incoming.compressor.rms_mix);
+
+        cfg.apply_preset_chain(incoming, true);
+        assert!(cfg.chain.muted, "mute state must be preserved");
+        assert!(!cfg.chain.bypass, "bypass must be cleared");
+        assert_eq!(cfg.chain.input_gain_db, 9.5);
+        assert_eq!(cfg.chain.highpass.whine_notches_hz, [1000.0, 2450.0, 0.0]);
+
+        cfg.apply_preset_chain(incoming, false);
+        assert_eq!(cfg.chain.input_gain_db, 12.0);
+        assert_eq!(cfg.chain.highpass.hum_filter, HumFilter::Off);
+        assert_eq!(cfg.chain.highpass.whine_notches_hz, [0.0; 3]);
+        assert!(!cfg.chain.noise.noise_print_enabled);
+    }
+
+    #[test]
+    fn sanitize_new_dsp_and_app_fields() {
+        let mut cfg = AppConfig {
+            api_port: 80,
+            sidebar_width: 999.0,
+            osd_pos: Some([f32::NAN, 100.0]),
+            input_device_name: Some("   ".into()),
+            output_device_name: Some("  VB-Cable Input  ".into()),
+            device_profiles: vec![
+                DeviceProfile {
+                    device_name: "  Shure SM7B  ".into(),
+                    preset_name: " Dynamic XLR / SM7B ".into(),
+                    input_channel: Some(1),
+                    mic_vol_lock_pct: Some(150.0),
+                },
+                DeviceProfile {
+                    device_name: "   ".into(),
+                    preset_name: "Discord Clean".into(),
+                    input_channel: None,
+                    mic_vol_lock_pct: Some(f32::NAN),
+                },
+                DeviceProfile {
+                    device_name: "USB Headset".into(),
+                    preset_name: "Gaming Headset Rescue".into(),
+                    input_channel: None,
+                    mic_vol_lock_pct: Some(f32::NAN),
+                },
+            ],
+            app_profile_rules: vec![
+                AppProfileRule { exe_name: " obs64.exe ".into(), preset_name: " Broadcast Warm ".into(), enabled: true },
+                AppProfileRule { exe_name: "   ".into(), preset_name: "Discord Clean".into(), enabled: true },
+            ],
+            secondary_output_tap: SecondaryTap::PostChain,
+            ..Default::default()
+        };
+        cfg.chain.noise.vad_gate_floor_db = -120.0;
+        cfg.chain.highpass.whine_notches_hz = [-50.0, 100.0, 25000.0];
+        cfg.chain.expander.vad_assist_amount = 5.0;
+        cfg.chain.compressor.rms_mix = -2.0;
+        cfg.chain.compressor.wet_mix = f32::INFINITY;
+
+        cfg.sanitize();
+
+        assert_eq!(cfg.api_port, 1024);
+        assert_eq!(cfg.sidebar_width, 440.0);
+        assert_eq!(cfg.osd_pos, None);
+        assert_eq!(cfg.input_device_name, None);
+        assert_eq!(cfg.output_device_name.as_deref(), Some("VB-Cable Input"));
+        assert_eq!(cfg.device_profiles.len(), 2);
+        assert_eq!(cfg.device_profiles[0].device_name, "Shure SM7B");
+        assert_eq!(cfg.device_profiles[0].preset_name, "Dynamic XLR / SM7B");
+        assert_eq!(cfg.device_profiles[0].mic_vol_lock_pct, Some(100.0));
+        assert_eq!(cfg.device_profiles[1].mic_vol_lock_pct, None);
+        assert_eq!(cfg.app_profile_rules.len(), 1);
+        assert_eq!(cfg.app_profile_rules[0].exe_name, "obs64.exe");
+        assert_eq!(cfg.app_profile_rules[0].preset_name, "Broadcast Warm");
+
+        assert_eq!(cfg.chain.noise.vad_gate_floor_db, -80.0);
+        assert_eq!(cfg.chain.highpass.whine_notches_hz, [0.0, 200.0, 12000.0]);
+        assert_eq!(cfg.chain.expander.vad_assist_amount, 1.0);
+        assert_eq!(cfg.chain.compressor.rms_mix, 0.0);
+        assert_eq!(cfg.chain.compressor.wet_mix, 1.0);
+
+        for tap in SecondaryTap::ALL {
+            assert!(!tap.label().is_empty());
+        }
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(cfg, back);
+    }
+
+    #[test]
+    fn rename_preset_handles_valid_and_invalid_cases() {
+        let dir = std::env::temp_dir().join(format!("mic_filter_rename_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let p1 = dir.join("My Preset.json");
+        std::fs::write(&p1, "{}").unwrap();
+        let p2 = dir.join("Existing.json");
+        std::fs::write(&p2, "{}").unwrap();
+
+        assert!(rename_preset_in_dir(&dir, "My Preset", "Discord Clean").is_err());
+        assert!(rename_preset_in_dir(&dir, "My Preset", "CON").is_err());
+        assert!(rename_preset_in_dir(&dir, "My Preset", "Existing").is_err());
+        assert!(rename_preset_in_dir(&dir, "Missing", "Other").is_err());
+
+        rename_preset_in_dir(&dir, "My Preset", "Renamed Mic").unwrap();
+        assert!(!p1.exists());
+        assert!(dir.join("Renamed Mic.json").is_file());
+
+        // Case-only rename on Windows must succeed
+        rename_preset_in_dir(&dir, "Renamed Mic", "renamed mic").unwrap();
+        assert!(dir.join("renamed mic.json").is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

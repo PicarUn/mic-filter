@@ -2810,7 +2810,7 @@ mod tests {
 
     #[test]
     fn expander_hold_keeps_gate_open() {
-        let s = ExpanderSettings { enabled: true, threshold_db: -30.0, hysteresis_db: 0.0, ratio: 4.0, attack_ms: 1.0, release_ms: 5.0, range_db: 24.0, hold_ms: 200.0, lookahead_ms: 0.0, sc_hpf_hz: 0.0 };
+        let s = ExpanderSettings { enabled: true, threshold_db: -30.0, hysteresis_db: 0.0, ratio: 4.0, attack_ms: 1.0, release_ms: 5.0, range_db: 24.0, hold_ms: 200.0, lookahead_ms: 0.0, sc_hpf_hz: 0.0, ..Default::default() };
         let mut exp = Expander::default();
         exp.configure(&s);
         let mut b = [0f32; BLOCK];
@@ -3035,6 +3035,7 @@ mod tests {
             hold_ms: 0.0,
             lookahead_ms: 3.0,
             sc_hpf_hz: 0.0,
+            ..Default::default()
         };
         let mut exp = Expander::default();
         exp.configure(&s);
@@ -3068,7 +3069,7 @@ mod tests {
             deesser: DeEsserSettings { enabled: false, ..Default::default() },
             eq: EqSettings { enabled: false, ..Default::default() },
             compressor: CompressorSettings { enabled: false, ..Default::default() },
-            limiter: LimiterSettings { enabled: true, ceiling_db: 0.0, release_ms: 50.0 },
+            limiter: LimiterSettings { enabled: true, ceiling_db: 0.0, release_ms: 50.0, ..Default::default() },
             ..Default::default()
         };
         let mut chain = Chain::new(s);
@@ -3097,7 +3098,7 @@ mod tests {
     #[test]
     fn limiter_enforces_ceiling() {
         let mut lim = Limiter::default();
-        let s = LimiterSettings { enabled: true, ceiling_db: -6.0, release_ms: 50.0 };
+        let s = LimiterSettings { enabled: true, ceiling_db: -6.0, release_ms: 50.0, ..Default::default() };
         let ceiling = db_to_lin(-6.0) + 1e-4;
         let mut b = [0.95f32; BLOCK];
         for _ in 0..5 {
@@ -3204,7 +3205,7 @@ mod tests {
     #[test]
     fn expander_attenuates_quiet_signal() {
         let mut exp = Expander::default();
-        let s = ExpanderSettings { enabled: true, threshold_db: -30.0, hysteresis_db: 0.0, ratio: 4.0, attack_ms: 1.0, release_ms: 20.0, range_db: 24.0, hold_ms: 0.0, lookahead_ms: 0.0, sc_hpf_hz: 0.0 };
+        let s = ExpanderSettings { enabled: true, threshold_db: -30.0, hysteresis_db: 0.0, ratio: 4.0, attack_ms: 1.0, release_ms: 20.0, range_db: 24.0, hold_ms: 0.0, lookahead_ms: 0.0, sc_hpf_hz: 0.0, ..Default::default() };
         exp.configure(&s);
         let mut b = [0f32; BLOCK];
         for _ in 0..30 {
@@ -3375,6 +3376,7 @@ mod tests {
             hold_ms: 0.0,
             lookahead_ms: 0.0,
             sc_hpf_hz: 120.0,
+            ..Default::default()
         };
         let mut exp = Expander::default();
         exp.configure(&s);
@@ -3555,6 +3557,7 @@ mod tests {
             hum_harmonics: 1,
             deplosive_enabled: true,
             deplosive_amount: 0.80,
+            ..Default::default()
         };
         hp.configure(&s);
         let mut b = [0.0f32; BLOCK];
