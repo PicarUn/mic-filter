@@ -250,6 +250,9 @@ pub fn configure_eq_band(bq: &mut Biquad, band: &EqBand) {
         BandKind::LowShelf => bq.low_shelf(band.freq, band.q, band.gain_db),
         BandKind::Peak => bq.peak(band.freq, band.q, band.gain_db),
         BandKind::HighShelf => bq.high_shelf(band.freq, band.q, band.gain_db),
+        BandKind::HighPass => bq.highpass(band.freq, band.q),
+        BandKind::LowPass => bq.lowpass(band.freq, band.q),
+        BandKind::Notch => bq.notch(band.freq, band.q),
     }
 }
 
@@ -3503,11 +3506,11 @@ pub fn analyze_calibration(
         g_air = quant(g_air);
 
         proposed.eq.bands = [
-            EqBand { enabled: true, kind: BandKind::LowShelf, freq: 120.0, gain_db: g_low, q: 0.707 },
-            EqBand { enabled: true, kind: BandKind::Peak, freq: 300.0, gain_db: g_mud, q: 1.1 },
-            EqBand { enabled: true, kind: BandKind::Peak, freq: 1000.0, gain_db: 0.0, q: 1.0 },
-            EqBand { enabled: true, kind: BandKind::Peak, freq: 3500.0, gain_db: g_pres, q: 1.0 },
-            EqBand { enabled: true, kind: BandKind::HighShelf, freq: 10000.0, gain_db: g_air, q: 0.707 },
+            EqBand { enabled: true, kind: BandKind::LowShelf, freq: 120.0, gain_db: g_low, q: 0.707, ..Default::default() },
+            EqBand { enabled: true, kind: BandKind::Peak, freq: 300.0, gain_db: g_mud, q: 1.1, ..Default::default() },
+            EqBand { enabled: true, kind: BandKind::Peak, freq: 1000.0, gain_db: 0.0, q: 1.0, ..Default::default() },
+            EqBand { enabled: true, kind: BandKind::Peak, freq: 3500.0, gain_db: g_pres, q: 1.0, ..Default::default() },
+            EqBand { enabled: true, kind: BandKind::HighShelf, freq: 10000.0, gain_db: g_air, q: 0.707, ..Default::default() },
         ];
         if g_low.abs() >= 0.5 || g_mud.abs() >= 0.5 || g_pres.abs() >= 0.5 || g_air.abs() >= 0.5 {
             proposed.eq.enabled = true;
@@ -5566,7 +5569,7 @@ mod tests {
         ts.expander.enabled = false;
         ts.deesser.enabled = false;
         ts.eq.enabled = true;
-        ts.eq.bands[2] = EqBand { enabled: true, kind: BandKind::Peak, freq: 1000.0, gain_db: -18.0, q: 1.0 };
+        ts.eq.bands[2] = EqBand { enabled: true, kind: BandKind::Peak, freq: 1000.0, gain_db: -18.0, q: 1.0, ..Default::default() };
         ts.compressor.enabled = false;
         ts.limiter.enabled = false;
         let mut chain = Chain::new(ts);

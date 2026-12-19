@@ -274,13 +274,28 @@ pub enum BandKind {
     LowShelf,
     Peak,
     HighShelf,
+    HighPass,
+    LowPass,
+    Notch,
 }
 impl BandKind {
+    #[allow(dead_code)]
+    pub const ALL: [BandKind; 6] = [
+        BandKind::LowShelf,
+        BandKind::Peak,
+        BandKind::HighShelf,
+        BandKind::HighPass,
+        BandKind::LowPass,
+        BandKind::Notch,
+    ];
     pub fn label(self) -> &'static str {
         match self {
             BandKind::LowShelf => "Low shelf",
             BandKind::Peak => "Peak",
             BandKind::HighShelf => "High shelf",
+            BandKind::HighPass => "High-pass",
+            BandKind::LowPass => "Low-pass",
+            BandKind::Notch => "Notch",
         }
     }
 }
@@ -293,10 +308,22 @@ pub struct EqBand {
     pub freq: f32,
     pub gain_db: f32,
     pub q: f32,
+    /// Dynamic EQ sidechain detection threshold in dBFS (`-60.0..=0.0`).
+    pub dyn_threshold_db: f32,
+    /// Dynamic EQ maximum gain swing in dB (`-12.0..=12.0`; `0.0` = static EQ, negative = dynamic cut, positive = dynamic boost).
+    pub dyn_range_db: f32,
 }
 impl Default for EqBand {
     fn default() -> Self {
-        Self { enabled: true, kind: BandKind::Peak, freq: 1000.0, gain_db: 0.0, q: 1.0 }
+        Self {
+            enabled: true,
+            kind: BandKind::Peak,
+            freq: 1000.0,
+            gain_db: 0.0,
+            q: 1.0,
+            dyn_threshold_db: -24.0,
+            dyn_range_db: 0.0,
+        }
     }
 }
 
@@ -318,7 +345,7 @@ pub struct EqSettings {
 }
 impl Default for EqSettings {
     fn default() -> Self {
-        let b = |kind, freq, gain_db, q| EqBand { enabled: true, kind, freq, gain_db, q };
+        let b = |kind, freq, gain_db, q| EqBand { enabled: true, kind, freq, gain_db, q, ..Default::default() };
         Self {
             enabled: true,
             warmth_enabled: false,
@@ -402,6 +429,105 @@ impl Default for LimiterSettings {
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct AecSettings {
+    pub enabled: bool,
+    /// Adaptive echo cancellation strength (`0.0..=1.0`).
+    pub strength: f32,
+    /// Echo impulse-response tail length in milliseconds (`60.0..=200.0`).
+    pub tail_ms: f32,
+    /// Post-filter residual echo suppression (`0.0..=1.0`).
+    pub residual_suppression: f32,
+}
+impl Default for AecSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            strength: 0.75,
+            tail_ms: 120.0,
+            residual_suppression: 0.55,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VoiceprintProfile {
+    /// 16 log-energy/cepstral spectral-envelope band means for the target speaker.
+    pub band_mean: [f32; 16],
+    /// Per-band standard deviations (`>= 0.15`).
+    pub band_std: [f32; 16],
+    /// Enrolled fundamental frequency (pitch) mean in Hz (`65.0..=400.0`).
+    pub f0_mean_hz: f32,
+    /// Enrolled fundamental frequency standard deviation in Hz (`8.0..=150.0`).
+    pub f0_std_hz: f32,
+    /// Whether pitch statistics were reliably estimated during enrollment.
+    pub f0_valid: bool,
+    /// Enrolled proximity-effect low-to-mid ratio mean in dB (`-30.0..=30.0`).
+    pub prox_mean_db: f32,
+    /// Enrolled proximity-effect ratio standard deviation in dB (`1.5..=20.0`).
+    pub prox_std_db: f32,
+    /// Enrolled target speech RMS level in dBFS (`-60.0..=-3.0`).
+    pub speech_rms_db: f32,
+    /// Number of voiced frames accumulated during enrollment (`>= 30` is valid).
+    pub enrolled_frames: u32,
+}
+impl Default for VoiceprintProfile {
+    fn default() -> Self {
+        Self {
+            band_mean: [0.0; 16],
+            band_std: [1.0; 16],
+            f0_mean_hz: 140.0,
+            f0_std_hz: 35.0,
+            f0_valid: false,
+            prox_mean_db: 0.0,
+            prox_std_db: 6.0,
+            speech_rms_db: -24.0,
+            enrolled_frames: 0,
+        }
+    }
+}
+impl VoiceprintProfile {
+    #[allow(dead_code)]
+    pub fn is_valid(&self) -> bool {
+        self.enrolled_frames >= 30
+    }
+    pub fn sanitize(&mut self) {
+        let d = Self::default();
+        for (v, dv) in self.band_mean.iter_mut().zip(d.band_mean.iter()) {
+            *v = clean_f32(*v, *dv, -120.0, 120.0);
+        }
+        for (v, dv) in self.band_std.iter_mut().zip(d.band_std.iter()) {
+            *v = clean_f32(*v, *dv, 0.15, 100.0);
+        }
+        self.f0_mean_hz = clean_f32(self.f0_mean_hz, d.f0_mean_hz, 65.0, 400.0);
+        self.f0_std_hz = clean_f32(self.f0_std_hz, d.f0_std_hz, 8.0, 150.0);
+        self.prox_mean_db = clean_f32(self.prox_mean_db, d.prox_mean_db, -30.0, 30.0);
+        self.prox_std_db = clean_f32(self.prox_std_db, d.prox_std_db, 1.5, 20.0);
+        self.speech_rms_db = clean_f32(self.speech_rms_db, d.speech_rms_db, -60.0, -3.0);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VoiceprintSettings {
+    pub enabled: bool,
+    /// Target-speaker match strictness (`0.0..=1.0`).
+    pub strictness: f32,
+    /// Attenuation floor applied to non-target background voices (`-48.0..=-6.0` dB).
+    pub floor_db: f32,
+}
+impl Default for VoiceprintSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            strictness: 0.55,
+            floor_db: -24.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ChainSettings {
     pub bypass: bool,
     #[serde(skip)]
@@ -416,6 +542,8 @@ pub struct ChainSettings {
     pub eq: EqSettings,
     pub compressor: CompressorSettings,
     pub limiter: LimiterSettings,
+    pub aec: AecSettings,
+    pub voiceprint: VoiceprintSettings,
 }
 impl Default for ChainSettings {
     fn default() -> Self {
@@ -432,6 +560,8 @@ impl Default for ChainSettings {
             eq: Default::default(),
             compressor: Default::default(),
             limiter: Default::default(),
+            aec: Default::default(),
+            voiceprint: Default::default(),
         }
     }
 }
@@ -476,7 +606,7 @@ impl ChainSettings {
         }
     }
     /// Return `incoming` sanitized while preserving the user's microphone/room calibration
-    /// (input gain, electrical hum notches, tonal whine notches, and spectral noise-print settings).
+    /// (input gain, electrical hum notches, tonal whine notches, spectral noise-print, and target-speaker voiceprint settings).
     #[allow(dead_code)]
     pub fn with_preserved_calibration(&self, mut incoming: ChainSettings) -> ChainSettings {
         incoming.input_gain_db = self.input_gain_db;
@@ -486,6 +616,7 @@ impl ChainSettings {
         incoming.noise.noise_print_enabled = self.noise.noise_print_enabled;
         incoming.noise.noise_print_amount = self.noise.noise_print_amount;
         incoming.noise.noise_print_adaptive = self.noise.noise_print_adaptive;
+        incoming.voiceprint = self.voiceprint;
         incoming.sanitize();
         incoming
     }
@@ -550,6 +681,8 @@ impl ChainSettings {
             b.freq = clean_f32(b.freq, db.freq, 20.0, 20000.0);
             b.gain_db = clean_f32(b.gain_db, db.gain_db, -18.0, 18.0);
             b.q = clean_f32(b.q, db.q, 0.1, 10.0);
+            b.dyn_threshold_db = clean_f32(b.dyn_threshold_db, db.dyn_threshold_db, -60.0, 0.0);
+            b.dyn_range_db = clean_f32(b.dyn_range_db, db.dyn_range_db, -12.0, 12.0);
         }
 
         self.compressor.threshold_db = clean_f32(self.compressor.threshold_db, d.compressor.threshold_db, -60.0, 0.0);
@@ -568,6 +701,13 @@ impl ChainSettings {
 
         self.limiter.ceiling_db = clean_f32(self.limiter.ceiling_db, d.limiter.ceiling_db, -12.0, 0.0);
         self.limiter.release_ms = clean_f32(self.limiter.release_ms, d.limiter.release_ms, 10.0, 500.0);
+
+        self.aec.strength = clean_f32(self.aec.strength, d.aec.strength, 0.0, 1.0);
+        self.aec.tail_ms = clean_f32(self.aec.tail_ms, d.aec.tail_ms, 60.0, 200.0);
+        self.aec.residual_suppression = clean_f32(self.aec.residual_suppression, d.aec.residual_suppression, 0.0, 1.0);
+
+        self.voiceprint.strictness = clean_f32(self.voiceprint.strictness, d.voiceprint.strictness, 0.0, 1.0);
+        self.voiceprint.floor_db = clean_f32(self.voiceprint.floor_db, d.voiceprint.floor_db, -48.0, -6.0);
     }
 }
 
@@ -899,7 +1039,7 @@ impl HotkeyChoice {
 // Built-in starter presets
 // ---------------------------------------------------------------------------
 pub fn built_in_presets() -> Vec<(&'static str, ChainSettings)> {
-    let band = |kind, freq, gain_db, q| EqBand { enabled: true, kind, freq, gain_db, q };
+    let band = |kind, freq, gain_db, q| EqBand { enabled: true, kind, freq, gain_db, q, ..Default::default() };
 
     let discord_clean = ChainSettings {
         noise: NoiseSettings { enabled: true, strength: 1.0, max_reduction_db: 36.0, vad_gate: false, vad_threshold: 0.45, ..Default::default() },
@@ -1542,6 +1682,13 @@ pub struct AppConfig {
     pub secondary_output_tap: SecondaryTap,
     /// Isolate Mic Filter's playback stream from Windows 11 Process Loopback (Discord Whole-Screen Share)
     pub screen_share_isolation: ScreenShareIsolation,
+    /// Request `AUDCLNT_STREAMOPTIONS_RAW` on Windows WASAPI capture to bypass OEM APOs (with automatic fallback)
+    pub raw_capture: bool,
+    /// Opt-in `IAudioClient3::InitializeSharedAudioStream` minimum hardware period (~2.67–5 ms) on Windows shared streams
+    pub low_latency_shared: bool,
+    /// Optional playback device ID for AEC speaker-bleed loopback reference (`None` = Windows default playback device)
+    pub aec_ref_device: Option<String>,
+    pub aec_ref_device_name: Option<String>,
     /// Which channel of the input to use (None = mix all channels)
     pub input_channel: Option<u16>,
     /// Target output buffer in milliseconds
@@ -1589,6 +1736,9 @@ pub struct AppConfig {
     /// keep 1:1 scaling for backward compatibility.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub noise_profile_gain_db: Option<f32>,
+    /// Enrolled target-speaker voiceprint profile for background-voice / roommate rejection
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voiceprint_profile: Option<VoiceprintProfile>,
     pub aero_tint: AeroTint,
     /// Custom RGB tint used when `aero_tint == AeroTint::Custom`
     pub custom_tint_rgb: [u8; 3],
@@ -1637,6 +1787,10 @@ impl Default for AppConfig {
             secondary_output_device_name: None,
             secondary_output_tap: SecondaryTap::LightDenoised,
             screen_share_isolation: ScreenShareIsolation::Auto,
+            raw_capture: true,
+            low_latency_shared: false,
+            aec_ref_device: None,
+            aec_ref_device_name: None,
             input_channel: None,
             buffer_ms: 30.0,
             auto_start: false,
@@ -1668,6 +1822,7 @@ impl Default for AppConfig {
             api_port: 48123,
             noise_profile: None,
             noise_profile_gain_db: None,
+            voiceprint_profile: None,
             aero_tint: AeroTint::Sky,
             custom_tint_rgb: [72, 168, 245],
             aero_opacity: 0.42,
@@ -1900,6 +2055,8 @@ impl AppConfig {
             &mut self.monitor_device_name,
             &mut self.secondary_output_device,
             &mut self.secondary_output_device_name,
+            &mut self.aec_ref_device,
+            &mut self.aec_ref_device_name,
         ] {
             if let Some(s) = opt {
                 let trimmed = s.trim();
@@ -1942,6 +2099,9 @@ impl AppConfig {
         }
         if let Some(ref mut g) = self.noise_profile_gain_db {
             *g = clean_f32(*g, 0.0, -24.0, 24.0);
+        }
+        if let Some(ref mut vp) = self.voiceprint_profile {
+            vp.sanitize();
         }
         // Sanitize window geometry & custom hotkeys
         if let Some([w, h]) = self.window_size {
@@ -2217,6 +2377,8 @@ pub fn decode_shareable_preset(text: &str) -> Result<ChainSettings, String> {
         "eq",
         "compressor",
         "limiter",
+        "aec",
+        "voiceprint",
         "input_gain_db",
         "output_gain_db",
     ];
@@ -2634,5 +2796,240 @@ mod tests {
         assert!(dir.join("renamed mic.json").is_file());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn items_15_to_18_defaults_and_legacy_empty_json() {
+        let mut legacy: AppConfig = serde_json::from_str("{}").expect("legacy {} config must parse");
+        legacy.sanitize();
+        assert_eq!(legacy, AppConfig::default());
+
+        // Item 15: WASAPI RAW capture & low-latency shared mode
+        assert!(legacy.raw_capture);
+        assert!(!legacy.low_latency_shared);
+
+        // Item 16: Dynamic EQ band fields & legacy EqBand JSON without them
+        for b in &legacy.chain.eq.bands {
+            assert_eq!(b.dyn_threshold_db, -24.0);
+            assert_eq!(b.dyn_range_db, 0.0);
+        }
+        let legacy_band: EqBand =
+            serde_json::from_str(r#"{"enabled":true,"kind":"Peak","freq":500.0,"gain_db":-3.0,"q":1.2}"#).unwrap();
+        assert_eq!(legacy_band.dyn_threshold_db, -24.0);
+        assert_eq!(legacy_band.dyn_range_db, 0.0);
+
+        // Item 17: AEC settings & reference device fields
+        assert!(!legacy.chain.aec.enabled);
+        assert_eq!(legacy.chain.aec.strength, 0.75);
+        assert_eq!(legacy.chain.aec.tail_ms, 120.0);
+        assert_eq!(legacy.chain.aec.residual_suppression, 0.55);
+        assert_eq!(legacy.aec_ref_device, None);
+        assert_eq!(legacy.aec_ref_device_name, None);
+
+        // Item 18: Voiceprint settings & profile
+        assert!(!legacy.chain.voiceprint.enabled);
+        assert_eq!(legacy.chain.voiceprint.strictness, 0.55);
+        assert_eq!(legacy.chain.voiceprint.floor_db, -24.0);
+        assert_eq!(legacy.voiceprint_profile, None);
+
+        // `voiceprint_profile` is omitted from JSON when None
+        let json = serde_json::to_string(&legacy).unwrap();
+        assert!(!json.contains("voiceprint_profile"));
+    }
+
+    #[test]
+    fn band_kind_all_labels_and_serde_round_trip() {
+        assert_eq!(BandKind::ALL.len(), 6);
+        assert!(BandKind::ALL.contains(&BandKind::HighPass));
+        assert!(BandKind::ALL.contains(&BandKind::LowPass));
+        assert!(BandKind::ALL.contains(&BandKind::Notch));
+        for &kind in &BandKind::ALL {
+            assert!(!kind.label().is_empty());
+            let band = EqBand {
+                enabled: true,
+                kind,
+                freq: 800.0,
+                gain_db: -3.5,
+                q: 2.0,
+                dyn_threshold_db: -30.0,
+                dyn_range_db: -6.0,
+            };
+            let json = serde_json::to_string(&band).unwrap();
+            let back: EqBand = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, band);
+        }
+        assert_eq!(BandKind::HighPass.label(), "High-pass");
+        assert_eq!(BandKind::LowPass.label(), "Low-pass");
+        assert_eq!(BandKind::Notch.label(), "Notch");
+    }
+
+    #[test]
+    fn items_15_to_18_round_trip_and_sanitize() {
+        let mut prof = VoiceprintProfile {
+            band_mean: [1.5; 16],
+            band_std: [0.8; 16],
+            f0_mean_hz: 165.0,
+            f0_std_hz: 22.0,
+            f0_valid: true,
+            prox_mean_db: 4.5,
+            prox_std_db: 3.5,
+            speech_rms_db: -18.0,
+            enrolled_frames: 29,
+        };
+        assert!(!prof.is_valid(), "29 frames must not be considered valid");
+        prof.enrolled_frames = 30;
+        assert!(prof.is_valid(), "30 frames must be considered valid");
+
+        let mut cfg = AppConfig {
+            raw_capture: false,
+            low_latency_shared: true,
+            aec_ref_device: Some("  {0.0.0.00000000}.{ref-guid}  ".into()),
+            aec_ref_device_name: Some("  Speakers (Realtek)  ".into()),
+            voiceprint_profile: Some(prof.clone()),
+            ..Default::default()
+        };
+        cfg.chain.eq.bands[0].kind = BandKind::LowPass;
+        cfg.chain.eq.bands[0].dyn_threshold_db = -18.0;
+        cfg.chain.eq.bands[0].dyn_range_db = -4.5;
+        cfg.chain.eq.bands[1].kind = BandKind::Notch;
+        cfg.chain.eq.bands[1].dyn_threshold_db = -32.0;
+        cfg.chain.eq.bands[1].dyn_range_db = 3.0;
+        cfg.chain.aec = AecSettings {
+            enabled: true,
+            strength: 0.85,
+            tail_ms: 160.0,
+            residual_suppression: 0.70,
+        };
+        cfg.chain.voiceprint = VoiceprintSettings {
+            enabled: true,
+            strictness: 0.72,
+            floor_db: -30.0,
+        };
+
+        cfg.sanitize();
+        assert_eq!(cfg.aec_ref_device.as_deref(), Some("{0.0.0.00000000}.{ref-guid}"));
+        assert_eq!(cfg.aec_ref_device_name.as_deref(), Some("Speakers (Realtek)"));
+
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(json.contains("voiceprint_profile"));
+        let back: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, cfg);
+
+        // Extreme / NaN / Inf values must sanitize into exact documented bounds
+        let mut bad = AppConfig {
+            aec_ref_device: Some("   ".into()),
+            aec_ref_device_name: Some("".into()),
+            voiceprint_profile: Some(VoiceprintProfile {
+                band_mean: [f32::NAN; 16],
+                band_std: [0.01; 16],
+                f0_mean_hz: 20.0,
+                f0_std_hz: 500.0,
+                f0_valid: true,
+                prox_mean_db: -99.0,
+                prox_std_db: f32::INFINITY,
+                speech_rms_db: 5.0,
+                enrolled_frames: 45,
+            }),
+            ..Default::default()
+        };
+        bad.chain.eq.bands[0].dyn_threshold_db = -99.0;
+        bad.chain.eq.bands[0].dyn_range_db = -50.0;
+        bad.chain.eq.bands[1].dyn_threshold_db = 12.0;
+        bad.chain.eq.bands[1].dyn_range_db = 50.0;
+        bad.chain.eq.bands[2].dyn_threshold_db = f32::NAN;
+        bad.chain.eq.bands[2].dyn_range_db = f32::INFINITY;
+        bad.chain.aec = AecSettings {
+            enabled: true,
+            strength: 2.5,
+            tail_ms: 10.0,
+            residual_suppression: f32::NAN,
+        };
+        bad.chain.voiceprint = VoiceprintSettings {
+            enabled: true,
+            strictness: -1.0,
+            floor_db: -100.0,
+        };
+
+        bad.sanitize();
+
+        assert_eq!(bad.aec_ref_device, None);
+        assert_eq!(bad.aec_ref_device_name, None);
+        assert_eq!(bad.chain.eq.bands[0].dyn_threshold_db, -60.0);
+        assert_eq!(bad.chain.eq.bands[0].dyn_range_db, -12.0);
+        assert_eq!(bad.chain.eq.bands[1].dyn_threshold_db, 0.0);
+        assert_eq!(bad.chain.eq.bands[1].dyn_range_db, 12.0);
+        assert_eq!(bad.chain.eq.bands[2].dyn_threshold_db, -24.0);
+        assert_eq!(bad.chain.eq.bands[2].dyn_range_db, 0.0);
+
+        assert_eq!(bad.chain.aec.strength, 1.0);
+        assert_eq!(bad.chain.aec.tail_ms, 60.0);
+        assert_eq!(bad.chain.aec.residual_suppression, 0.55);
+
+        assert_eq!(bad.chain.voiceprint.strictness, 0.0);
+        assert_eq!(bad.chain.voiceprint.floor_db, -48.0);
+
+        // Also test upper clamps for tail_ms, strictness, floor_db, and VoiceprintProfile
+        bad.chain.aec.tail_ms = 999.0;
+        bad.chain.aec.strength = -0.5;
+        bad.chain.aec.residual_suppression = 5.0;
+        bad.chain.voiceprint.strictness = 3.0;
+        bad.chain.voiceprint.floor_db = 0.0;
+        if let Some(ref mut vp) = bad.voiceprint_profile {
+            assert_eq!(vp.band_mean, [0.0; 16]);
+            assert_eq!(vp.band_std, [0.15; 16]);
+            assert_eq!(vp.f0_mean_hz, 65.0);
+            assert_eq!(vp.f0_std_hz, 150.0);
+            assert_eq!(vp.prox_mean_db, -30.0);
+            assert_eq!(vp.prox_std_db, 6.0);
+            assert_eq!(vp.speech_rms_db, -3.0);
+            assert!(vp.is_valid());
+
+            vp.band_std[0] = f32::NAN;
+            vp.f0_mean_hz = 999.0;
+            vp.f0_std_hz = 1.0;
+            vp.prox_mean_db = 80.0;
+            vp.prox_std_db = 0.2;
+            vp.speech_rms_db = -90.0;
+        }
+        bad.sanitize();
+
+        assert_eq!(bad.chain.aec.tail_ms, 200.0);
+        assert_eq!(bad.chain.aec.strength, 0.0);
+        assert_eq!(bad.chain.aec.residual_suppression, 1.0);
+        assert_eq!(bad.chain.voiceprint.strictness, 1.0);
+        assert_eq!(bad.chain.voiceprint.floor_db, -6.0);
+        let vp = bad.voiceprint_profile.as_ref().unwrap();
+        assert_eq!(vp.band_std[0], 1.0);
+        assert_eq!(vp.f0_mean_hz, 400.0);
+        assert_eq!(vp.f0_std_hz, 8.0);
+        assert_eq!(vp.prox_mean_db, 30.0);
+        assert_eq!(vp.prox_std_db, 1.5);
+        assert_eq!(vp.speech_rms_db, -60.0);
+    }
+
+    #[test]
+    fn preserve_calibration_preserves_voiceprint_settings() {
+        let mut cfg = AppConfig::default();
+        cfg.chain.voiceprint = VoiceprintSettings {
+            enabled: true,
+            strictness: 0.78,
+            floor_db: -32.0,
+        };
+        let (_, incoming) = built_in_presets()
+            .into_iter()
+            .find(|(n, _)| *n == "Broadcast Warm")
+            .unwrap();
+        assert!(!incoming.voiceprint.enabled);
+
+        let preserved = cfg.chain.with_preserved_calibration(incoming);
+        assert_eq!(preserved.voiceprint, cfg.chain.voiceprint);
+
+        cfg.apply_preset_chain(incoming, true);
+        assert!(cfg.chain.voiceprint.enabled);
+        assert_eq!(cfg.chain.voiceprint.strictness, 0.78);
+        assert_eq!(cfg.chain.voiceprint.floor_db, -32.0);
+
+        cfg.apply_preset_chain(incoming, false);
+        assert_eq!(cfg.chain.voiceprint, VoiceprintSettings::default());
     }
 }
