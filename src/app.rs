@@ -461,6 +461,10 @@ struct Meters {
     compressor: f32,
     compressor_in_db: f32,
     limiter: f32,
+    eq_dyn_db: [f32; EQ_BANDS],
+    aec_erle_db: f32,
+    voiceprint_match: f32,
+    voiceprint_red_db: f32,
 }
 impl Default for Meters {
     fn default() -> Self {
@@ -479,6 +483,10 @@ impl Default for Meters {
             compressor: 0.0,
             compressor_in_db: -90.0,
             limiter: 0.0,
+            eq_dyn_db: [0.0; EQ_BANDS],
+            aec_erle_db: 0.0,
+            voiceprint_match: 0.0,
+            voiceprint_red_db: 0.0,
         }
     }
 }
@@ -688,6 +696,9 @@ pub struct MicFilterApp {
     rec_wave_peaks: Vec<f32>,
     rec_wave_dur_ms: u32,
     dragging_loop_handle: Option<u8>,
+    // Non-fatal inline status notes for AEC loopback & Voiceprint enrollment
+    aec_last_error: Option<String>,
+    vp_last_error: Option<String>,
     // System tray & live Aero glass state
     sys: SystemBridge,
     visible: bool,
@@ -720,6 +731,7 @@ impl MicFilterApp {
             config.chain.muted = true;
         }
         let shared = Shared::new(&config);
+        shared.set_voiceprint_profile(config.voiceprint_profile.clone());
         let (inputs, outputs) = audio::list_devices();
         let presets = list_presets();
         let mut all_presets: Vec<String> = built_in_presets().into_iter().map(|(n, _)| n.to_string()).collect();
@@ -918,6 +930,8 @@ impl MicFilterApp {
             rec_wave_peaks: Vec::new(),
             rec_wave_dur_ms: 0,
             dragging_loop_handle: None,
+            aec_last_error: None,
+            vp_last_error: None,
             sys,
             visible: start_visible,
             pending_start_hide,
@@ -944,6 +958,33 @@ impl MicFilterApp {
 
     fn glass_style(&self) -> ([u8; 3], f32, f32) {
         (self.config.effective_tint_rgb(), self.config.aero_opacity, self.config.glass_sheen)
+    }
+
+    fn format_ll_periods(&self, eng: &Engine) -> Option<String> {
+        let in_sr = self
+            .resolved_input_entry()
+            .map(|d| d.sample_rate)
+            .filter(|&r| r > 0)
+            .unwrap_or(48_000) as f32;
+        let out_sr = self
+            .resolved_output_entry()
+            .map(|d| d.sample_rate)
+            .filter(|&r| r > 0)
+            .unwrap_or(48_000) as f32;
+        let mut parts: Vec<String> = Vec::new();
+        if eng.input_period_frames > 0 {
+            let ms = eng.input_period_frames as f32 * 1000.0 / in_sr;
+            parts.push(format!("In {ms:.1} ms"));
+        }
+        if eng.output_period_frames > 0 {
+            let ms = eng.output_period_frames as f32 * 1000.0 / out_sr;
+            parts.push(format!("Out {ms:.1} ms"));
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(" · "))
+        }
     }
 
     fn run_diagnostics(&mut self) {
@@ -1168,6 +1209,54 @@ impl MicFilterApp {
                     action_label: String::new(),
                 });
             }
+        }
+
+        // 3c. WASAPI RAW Capture & IAudioClient3 Low-Latency Shared Mode Check
+        if let Some(ref eng) = self.engine {
+            let raw_txt = if eng.input_raw_active {
+                "RAW active (OEM/Windows APOs bypassed)"
+            } else if self.config.raw_capture {
+                "RAW requested, driver fell back to standard capture"
+            } else {
+                "RAW disabled (Windows/OEM mic APOs may still run)"
+            };
+            let ll_txt = if eng.input_low_latency_active || eng.output_low_latency_active {
+                match self.format_ll_periods(eng) {
+                    Some(p) => format!("Low-Latency Shared active ({p})"),
+                    None => "Low-Latency Shared active".into(),
+                }
+            } else if self.config.low_latency_shared {
+                "Low-Latency Shared requested, driver used standard 10 ms period".into()
+            } else {
+                "Low-Latency Shared off (standard 10 ms shared period)".into()
+            };
+            let raw_fallback = self.config.raw_capture && !eng.input_raw_active;
+            let ll_fallback = self.config.low_latency_shared
+                && !eng.input_low_latency_active
+                && !eng.output_low_latency_active;
+            let severity = if raw_fallback || ll_fallback {
+                DiagSeverity::Warn
+            } else {
+                DiagSeverity::Ok
+            };
+            let title = if eng.input_raw_active
+                && (eng.input_low_latency_active || eng.output_low_latency_active)
+            {
+                "WASAPI RAW + Low-Latency Shared Active".into()
+            } else if eng.input_raw_active {
+                "WASAPI RAW Capture Active".into()
+            } else if raw_fallback || ll_fallback {
+                "WASAPI RAW / Low-Latency Fallback".into()
+            } else {
+                "WASAPI Capture Mode (Standard)".into()
+            };
+            items.push(DiagItem {
+                title,
+                detail: format!("{raw_txt}. {ll_txt}."),
+                severity,
+                action: DiagAction::None,
+                action_label: String::new(),
+            });
         }
 
         // 4. Running VoIP / Streaming / Competing DSP App Check
@@ -1490,6 +1579,12 @@ impl MicFilterApp {
         if a.limiter != b.limiter {
             diffs.push("Limiter");
         }
+        if a.aec != b.aec {
+            diffs.push("AEC");
+        }
+        if a.voiceprint != b.voiceprint {
+            diffs.push("Voiceprint");
+        }
         if diffs.is_empty() {
             Some("Slots A and B differ".into())
         } else {
@@ -1526,6 +1621,11 @@ impl MicFilterApp {
             self.config.failover_input_device_name = Some(n);
         } else if self.config.failover_input_device.is_none() {
             self.config.failover_input_device_name = None;
+        }
+        if let Some(n) = lookup(&self.config.aec_ref_device, &self.outputs) {
+            self.config.aec_ref_device_name = Some(n);
+        } else if self.config.aec_ref_device.is_none() {
+            self.config.aec_ref_device_name = None;
         }
     }
 
@@ -1913,6 +2013,15 @@ impl MicFilterApp {
                 }
             }
         }
+        if self.config.chain.aec.enabled && self.config.aec_ref_device.is_none() && def_out_changed {
+            if let Some(eng) = self.engine.as_mut() {
+                eng.stop_aec();
+            }
+            self.sync_aec_live();
+            if notify_switch && self.engine.as_ref().is_some_and(|e| e.aec_info.is_some()) {
+                self.show_notice("AEC reference followed new Windows default speakers.");
+            }
+        }
     }
 
     /// Estimate end-to-end audio latency in milliseconds (with component breakdown for tooltip).
@@ -2209,6 +2318,7 @@ impl MicFilterApp {
             Ok(e) => {
                 self.status = e.info.clone();
                 self.error = None;
+                self.aec_last_error = None;
                 self.last_in_frames = self.shared.input_frames_count();
                 self.last_in_frames_at = Instant::now();
                 self.engine = Some(e);
@@ -2235,6 +2345,8 @@ impl MicFilterApp {
         self.cancel_calibration();
         self.shared.stop_loop();
         self.shared.cancel_noise_print_learn();
+        self.shared.cancel_voiceprint_enroll();
+        self.aec_last_error = None;
         self.shared.leveler_db.store(0.0);
         self.shared.lufs_momentary.store(-70.0);
         self.shared.lufs_short_term.store(-70.0);
@@ -2276,6 +2388,23 @@ impl MicFilterApp {
         }
     }
 
+    fn sync_aec_live(&mut self) {
+        self.sync_device_names();
+        self.aec_last_error = None;
+        self.shared.publish(&self.config.chain);
+        self.published = self.config.chain;
+        if let Some(eng) = self.engine.as_mut() {
+            if let Err(e) = eng.sync_aec(
+                self.config.chain.aec.enabled,
+                self.config.aec_ref_device.as_deref(),
+                self.config.aec_ref_device_name.as_deref(),
+            ) {
+                self.aec_last_error = Some(e.clone());
+                self.show_notice(format!("AEC unavailable: {e}"));
+            }
+        }
+    }
+
     fn cancel_calibration(&mut self) {
         self.shared.stop_calib();
         self.calib = CalibState::Idle;
@@ -2304,6 +2433,7 @@ impl MicFilterApp {
         if self.engine.is_some() {
             self.shared.stop_loop();
             self.shared.cancel_noise_print_learn();
+            self.shared.cancel_voiceprint_enroll();
             self.shared.start_calib_quiet();
             self.calib = CalibState::Noise {
                 started: Instant::now(),
@@ -2493,7 +2623,8 @@ impl MicFilterApp {
             && self.last_default_poll.elapsed() >= Duration::from_millis(1500)
             && (self.config.input_device.is_none()
                 || self.config.output_device.is_none()
-                || (self.config.monitor_enabled && self.config.monitor_device.is_none()))
+                || (self.config.monitor_enabled && self.config.monitor_device.is_none())
+                || (self.config.chain.aec.enabled && self.config.aec_ref_device.is_none()))
         {
             self.last_default_poll = Instant::now();
             let (def_in, def_out) = audio::default_device_ids();
@@ -2514,6 +2645,45 @@ impl MicFilterApp {
                 }
                 Err(e) => {
                     self.error = Some(e);
+                }
+            }
+        }
+
+        // Non-fatal AEC loopback stream error handling (never breaks main mic audio)
+        if let Some(msg) = self.shared.take_aec_error() {
+            if let Some(eng) = self.engine.as_mut() {
+                eng.stop_aec();
+            }
+            self.aec_last_error = Some(msg.clone());
+            self.show_notice(format!("AEC paused: {msg}"));
+        }
+
+        // Complete 10-second target-speaker Voiceprint enrollment once ready
+        if self.shared.is_voiceprint_enroll_ready() {
+            if let Some(samples) = self.shared.take_voiceprint_enroll_samples() {
+                match dsp::enroll_voiceprint(&samples) {
+                    Ok(profile) => {
+                        let pitch_txt = if profile.f0_valid {
+                            format!("F0 ~{:.0} Hz", profile.f0_mean_hz)
+                        } else {
+                            "spectral profile".to_string()
+                        };
+                        let frames = profile.enrolled_frames;
+                        self.config.voiceprint_profile = Some(profile.clone());
+                        self.shared.set_voiceprint_profile(Some(profile));
+                        self.config.chain.voiceprint.enabled = true;
+                        self.shared.publish(&self.config.chain);
+                        self.published = self.config.chain;
+                        self.vp_last_error = None;
+                        self.save_config();
+                        self.show_notice(format!(
+                            "Voiceprint enrolled ({pitch_txt} · {frames} frames) — Roommate Rejection enabled!"
+                        ));
+                    }
+                    Err(msg) => {
+                        self.vp_last_error = Some(msg.clone());
+                        self.show_notice(format!("Voiceprint enrollment failed: {msg}"));
+                    }
                 }
             }
         }
@@ -2690,6 +2860,7 @@ impl MicFilterApp {
             self.engine = None;
             self.shared.stop_loop();
             self.shared.cancel_noise_print_learn();
+            self.shared.cancel_voiceprint_enroll();
             if matches!(self.calib, CalibState::Noise { .. } | CalibState::Voice { .. }) {
                 self.cancel_calibration();
             }
@@ -2769,6 +2940,7 @@ impl MicFilterApp {
                             Ok(e) => {
                                 self.status = e.info.clone();
                                 self.error = None;
+                                self.aec_last_error = None;
                                 if self.was_disconnected_hidden && self.config.tray_notifications {
                                     self.sys.notify("Mic Filter — Reconnected", &e.info, false);
                                     self.was_disconnected_hidden = false;
@@ -2824,6 +2996,48 @@ impl MicFilterApp {
         m.limiter = gr(m.limiter, sh.limiter_red.take());
         let v = sh.vad.take();
         m.vad = if running { v.max(m.vad - 2.0 * dt) } else { 0.0 };
+        let dyn_alpha = (dt * 24.0).clamp(0.05, 1.0);
+        for (dst, src) in m.eq_dyn_db.iter_mut().zip(sh.eq_dyn_db.iter()) {
+            let target = if running && self.config.chain.eq.enabled && !self.config.chain.bypass {
+                src.load().clamp(-18.0, 18.0)
+            } else {
+                0.0
+            };
+            *dst += (target - *dst) * dyn_alpha;
+            if dst.abs() < 0.01 && target == 0.0 {
+                *dst = 0.0;
+            }
+        }
+        let aec_target = if running
+            && self.config.chain.aec.enabled
+            && !self.config.chain.bypass
+            && sh.aec_active.load(Ordering::Relaxed)
+        {
+            sh.aec_erle_db.load().clamp(0.0, 40.0)
+        } else {
+            0.0
+        };
+        let aec_alpha = (dt * 10.0).clamp(0.05, 1.0);
+        m.aec_erle_db += (aec_target - m.aec_erle_db) * aec_alpha;
+        if m.aec_erle_db < 0.02 && aec_target == 0.0 {
+            m.aec_erle_db = 0.0;
+        }
+        let vp_on = running
+            && self.config.chain.voiceprint.enabled
+            && !self.config.chain.bypass
+            && self.config.voiceprint_profile.as_ref().is_some_and(|p| p.is_valid());
+        let vp_match_target = if vp_on { sh.voiceprint_match.load().clamp(0.0, 1.0) } else { 0.0 };
+        let vp_alpha = (dt * 12.0).clamp(0.05, 1.0);
+        m.voiceprint_match += (vp_match_target - m.voiceprint_match) * vp_alpha;
+        if m.voiceprint_match < 0.005 && vp_match_target == 0.0 {
+            m.voiceprint_match = 0.0;
+        }
+        let vp_red_target = if vp_on { sh.voiceprint_red_db.load().clamp(0.0, 60.0) } else { 0.0 };
+        m.voiceprint_red_db = if vp_red_target > m.voiceprint_red_db {
+            m.voiceprint_red_db + (vp_red_target - m.voiceprint_red_db) * (dt * 20.0).clamp(0.1, 1.0)
+        } else {
+            (m.voiceprint_red_db - fall_peak).max(vp_red_target)
+        };
 
         // Advance scrolling scope histories at a fixed 30 Hz cadence regardless of display FPS
         self.hist_accum = (self.hist_accum + dt).min(0.15);
@@ -2897,8 +3111,12 @@ impl MicFilterApp {
         }
 
         if self.config.chain != self.published {
+            let aec_toggled = self.config.chain.aec.enabled != self.published.aec.enabled;
             self.shared.publish(&self.config.chain);
             self.published = self.config.chain;
+            if aec_toggled {
+                self.sync_aec_live();
+            }
         }
         self.shared.buffer_ms.store(self.config.buffer_ms);
         self.shared.monitor_gain.store(db_to_lin(self.config.monitor_volume_db));
@@ -3861,6 +4079,7 @@ impl MicFilterApp {
                 {
                     self.cancel_calibration();
                     self.shared.cancel_noise_print_learn();
+                    self.shared.cancel_voiceprint_enroll();
                     if self.engine.is_none() {
                         self.start();
                     }
@@ -4322,6 +4541,34 @@ impl MicFilterApp {
                             .on_hover_text("Mirrors Mic Filter's mute state bidirectionally with the Windows capture endpoint mute (works with USB/headset mute LEDs).");
 
                         ui.add_space(4.0);
+                        let prev_raw = self.config.raw_capture;
+                        aero_toggle_switch(
+                            ui,
+                            &mut self.config.raw_capture,
+                            "RAW Capture (Bypass OEM/Windows Mic APOs)",
+                            false,
+                            Some("Opens the microphone via native WASAPI RAW mode (AUDCLNT_STREAMOPTIONS_RAW) to bypass hidden Windows, Realtek, Nahimic, or OEM audio enhancements and AGC."),
+                        );
+                        if self.config.raw_capture != prev_raw {
+                            restart = true;
+                        }
+                        if let Some(ref eng) = self.engine {
+                            if eng.input_raw_active {
+                                ui.label(
+                                    RichText::new("✓ Active: WASAPI RAW capture (OEM/Windows APOs bypassed)")
+                                        .color(th.ok_text)
+                                        .size(10.5),
+                                );
+                            } else if self.config.raw_capture {
+                                ui.label(
+                                    RichText::new("Fallback: driver declined RAW mode (using standard capture)")
+                                        .color(th.warn_text)
+                                        .size(10.5),
+                                );
+                            }
+                        }
+
+                        ui.add_space(4.0);
                         ui.label(RichText::new("Failover mic (if unplugged):").color(th.text_muted).size(11.0));
                         let prev_fail = self.config.failover_input_device.clone();
                         device_combo_optional(ui, "failover_in_dev", &mut self.config.failover_input_device, &self.inputs, "None (disabled)");
@@ -4501,6 +4748,37 @@ impl MicFilterApp {
                                 self.config.buffer_ms = 30.0;
                             }
                         });
+                        ui.add_space(3.0);
+                        let prev_ll = self.config.low_latency_shared;
+                        aero_toggle_switch(
+                            ui,
+                            &mut self.config.low_latency_shared,
+                            "Low-Latency Shared Mode (IAudioClient3)",
+                            false,
+                            Some("Negotiates the minimum hardware-aligned Windows shared audio engine period (typically 2.7–5.3 ms instead of 10 ms) without locking devices in Exclusive mode."),
+                        );
+                        if self.config.low_latency_shared != prev_ll {
+                            restart = true;
+                        }
+                        if let Some(ref eng) = self.engine {
+                            if eng.input_low_latency_active || eng.output_low_latency_active {
+                                let period_txt = self
+                                    .format_ll_periods(eng)
+                                    .unwrap_or_else(|| "low-latency period".into());
+                                ui.label(
+                                    RichText::new(format!("✓ Active: {period_txt}"))
+                                        .color(th.ok_text)
+                                        .size(10.5),
+                                );
+                            } else if self.config.low_latency_shared {
+                                ui.label(
+                                    RichText::new("Fallback: driver kept default 10 ms shared period")
+                                        .color(th.warn_text)
+                                        .size(10.5),
+                                );
+                            }
+                        }
+                        ui.add_space(2.0);
                         ui.horizontal(|ui| {
                             ui.checkbox(&mut self.config.auto_start, "Auto-start");
                             ui.checkbox(&mut self.config.auto_reconnect, "Auto-reconnect");
@@ -4649,11 +4927,17 @@ impl MicFilterApp {
                 } else {
                     let clr = c.eq.clarity_enabled && c.eq.clarity > 0.01;
                     let wrm = c.eq.warmth_enabled && c.eq.warmth > 0.01;
-                    match (clr, wrm) {
-                        (true, true) => Some("Clr+W".into()),
-                        (true, false) => Some("Clear".into()),
-                        (false, true) => Some("Warm".into()),
-                        (false, false) => None,
+                    let dyn_on = c
+                        .eq
+                        .bands
+                        .iter()
+                        .any(|b| b.enabled && band_uses_gain(b.kind) && b.dyn_range_db.abs() > 0.05);
+                    match (clr, wrm, dyn_on) {
+                        (true, true, _) => Some("Clr+W".into()),
+                        (true, false, _) => Some("Clear".into()),
+                        (false, true, _) => Some("Warm".into()),
+                        (false, false, true) => Some("Dyn".into()),
+                        (false, false, false) => None,
                     }
                 }
             }
@@ -5323,6 +5607,10 @@ impl MicFilterApp {
                     let fresh = AppConfig { setup_done: true, ..Default::default() };
                     self.config = fresh;
                     self.shared.publish_noise_profile(None, None);
+                    self.shared.cancel_voiceprint_enroll();
+                    self.shared.set_voiceprint_profile(None);
+                    self.aec_last_error = None;
+                    self.vp_last_error = None;
                     self.set_ui_zoom(ui.ctx(), self.config.ui_zoom);
                     self.vol_worker.reset_blocks();
                     self.vol_worker.sync(
@@ -5379,6 +5667,7 @@ impl MicFilterApp {
                             self.push_undo_checkpoint();
                             self.cancel_calibration();
                             self.shared.cancel_noise_print_learn();
+                            self.shared.cancel_voiceprint_enroll();
                             let prev_muted = self.config.chain.muted;
                             loaded.setup_done = true;
                             loaded.chain.muted = if loaded.mute_mode == MuteMode::PushToTalk
@@ -5397,6 +5686,10 @@ impl MicFilterApp {
                                 self.config.noise_profile.clone(),
                                 self.config.noise_profile_gain_db,
                             );
+                            self.shared
+                                .set_voiceprint_profile(self.config.voiceprint_profile.clone());
+                            self.aec_last_error = None;
+                            self.vp_last_error = None;
                             self.set_ui_zoom(ui.ctx(), self.config.ui_zoom);
                             self.vol_worker.reset_blocks();
                             self.vol_worker.sync(
@@ -6047,6 +6340,25 @@ impl MicFilterApp {
                 );
                 ui.add_space(card_gap);
 
+                let mut aec_ref_dev = self.config.aec_ref_device.clone();
+                let aec_info = self.engine.as_ref().and_then(|e| e.aec_info.clone());
+                let aec_last_error = self.aec_last_error.clone();
+                let vp_last_error = self.vp_last_error.clone();
+                let engine_running = self.engine.is_some();
+                let has_vp = self.config.voiceprint_profile.as_ref().is_some_and(|p| p.is_valid());
+                let vp_summary = self.config.voiceprint_profile.as_ref().filter(|p| p.is_valid()).map(|p| {
+                    if p.f0_valid {
+                        format!("Enrolled: F0 ~{:.0} Hz · {} frames", p.f0_mean_hz, p.enrolled_frames)
+                    } else {
+                        format!("Enrolled: {} frames", p.enrolled_frames)
+                    }
+                });
+                let vp_prog = self.shared.voiceprint_enroll_progress();
+                let mut sync_aec = false;
+                let mut start_vp_enroll = false;
+                let mut cancel_vp_enroll = false;
+                let mut clear_vp = false;
+
                 let c = &mut self.config.chain;
                 let m = &self.meters;
                 let mut start_np_learn = false;
@@ -6256,6 +6568,232 @@ impl MicFilterApp {
                                 win7_bar(ui, "De-Click attenuation", m.declick, 12.0, BtnTone::Amber, format!("-{:.1} dB", m.declick), mstyle);
                             }
                         });
+                        ui.add_space(card_gap);
+                        win7_card(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            let prev_aec_on = c.aec.enabled;
+                            aero_toggle_switch(
+                                ui,
+                                &mut c.aec.enabled,
+                                "Speaker-Bleed Echo Cancellation (AEC)",
+                                true,
+                                Some("Cancels desktop, game, or music audio bleeding from speakers into your microphone via live WASAPI Loopback without interrupting your mic stream."),
+                            );
+                            if c.aec.enabled != prev_aec_on {
+                                sync_aec = true;
+                            }
+                            ui.add_space(4.0);
+                            params(ui, "ns_aec", |ui| {
+                                row(ui, "Speaker reference", |ui| {
+                                    let prev_ref = aec_ref_dev.clone();
+                                    device_combo_optional(
+                                        ui,
+                                        "aec_ref_dev",
+                                        &mut aec_ref_dev,
+                                        &self.outputs,
+                                        "System Default Speakers",
+                                    );
+                                    if aec_ref_dev != prev_ref {
+                                        sync_aec = true;
+                                    }
+                                });
+                                if c.aec.enabled {
+                                    pct_slider_def(
+                                        ui,
+                                        "Strength",
+                                        &mut c.aec.strength,
+                                        defs.aec.strength,
+                                        "How aggressively adaptive speaker-bleed echo cancellation suppresses speaker leakage (65–85% is natural).",
+                                    );
+                                    slider_def(
+                                        ui,
+                                        "Echo tail",
+                                        &mut c.aec.tail_ms,
+                                        60.0..=200.0,
+                                        " ms",
+                                        false,
+                                        defs.aec.tail_ms,
+                                        "Acoustic room echo tail length modeled by the partitioned-block filter (100–140 ms fits most desks).",
+                                    );
+                                    pct_slider_def(
+                                        ui,
+                                        "Residual suppression",
+                                        &mut c.aec.residual_suppression,
+                                        defs.aec.residual_suppression,
+                                        "Post-filter suppression for lingering non-linear speaker echo tails (45–65% keeps double-talk crisp).",
+                                    );
+                                }
+                            });
+                            if c.aec.enabled {
+                                ui.add_space(5.0);
+                                if let Some(ref info) = aec_info {
+                                    ui.label(
+                                        RichText::new(format!("✓ Loopback active: {info}"))
+                                            .color(th.ok_text)
+                                            .size(11.0),
+                                    );
+                                } else if let Some(ref err) = aec_last_error {
+                                    ui.label(
+                                        RichText::new(format!("⚠ {err}"))
+                                            .color(th.warn_text)
+                                            .size(11.0),
+                                    );
+                                } else if !engine_running {
+                                    ui.label(
+                                        RichText::new("Will start automatically when audio engine starts")
+                                            .color(th.text_muted)
+                                            .size(11.0),
+                                    );
+                                } else {
+                                    ui.label(
+                                        RichText::new("Waiting for loopback reference stream…")
+                                            .color(th.text_muted)
+                                            .size(11.0),
+                                    );
+                                }
+                                ui.add_space(4.0);
+                                win7_bar(
+                                    ui,
+                                    "Echo cancellation (ERLE)",
+                                    m.aec_erle_db,
+                                    30.0,
+                                    BtnTone::Blue,
+                                    format!("{:.1} dB", m.aec_erle_db),
+                                    mstyle,
+                                );
+                            }
+                        });
+                        ui.add_space(card_gap);
+                        win7_card(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add_enabled_ui(has_vp, |ui| {
+                                    aero_toggle_switch(
+                                        ui,
+                                        &mut c.voiceprint.enabled,
+                                        "Roommate / Background-Voice Rejection (Voiceprint)",
+                                        true,
+                                        Some("0 ms latency target-speaker voiceprint gate that passes your enrolled voice and attenuates background voices or roommates."),
+                                    );
+                                });
+                                if !has_vp {
+                                    ui.label(
+                                        RichText::new("Enroll your voice first")
+                                            .color(th.text_muted)
+                                            .size(11.0),
+                                    );
+                                }
+                            });
+                            ui.add_space(4.0);
+                            params(ui, "ns_vp", |ui| {
+                                row(ui, "Voiceprint enrollment", |ui| {
+                                    if let Some(p) = vp_prog {
+                                        ui.label(
+                                            RichText::new("Speak naturally at your normal mic distance (10s)…")
+                                                .color(th.heading)
+                                                .strong(),
+                                        );
+                                        win7_mini_progress(ui, p, BtnTone::Blue, 120.0);
+                                        ui.label(
+                                            RichText::new(format!("{:.0}%", p * 100.0))
+                                                .font(FontId::monospace(10.5))
+                                                .color(th.text_muted),
+                                        );
+                                        if aero_button(ui, "Cancel", BtnIcon::None, BtnTone::Neutral, false, 60.0)
+                                            .clicked()
+                                        {
+                                            cancel_vp_enroll = true;
+                                        }
+                                    } else {
+                                        if aero_button(
+                                            ui,
+                                            "Enroll My Voice (10s)",
+                                            BtnIcon::Mic,
+                                            BtnTone::Blue,
+                                            false,
+                                            162.0,
+                                        )
+                                        .on_hover_text("Capture 10 seconds of your normal speaking voice so Mic Filter can lock onto your timbre, pitch, and proximity")
+                                        .clicked()
+                                        {
+                                            start_vp_enroll = true;
+                                        }
+                                        if let Some(ref summary) = vp_summary {
+                                            ui.label(
+                                                RichText::new(format!("✓ {summary}"))
+                                                    .color(th.ok_text)
+                                                    .strong()
+                                                    .size(11.0),
+                                            );
+                                            if aero_button(
+                                                ui,
+                                                "Clear Voiceprint",
+                                                BtnIcon::None,
+                                                BtnTone::Neutral,
+                                                false,
+                                                108.0,
+                                            )
+                                            .on_hover_text("Delete the enrolled voiceprint profile and disable background-voice rejection")
+                                            .clicked()
+                                            {
+                                                clear_vp = true;
+                                            }
+                                        } else {
+                                            ui.label(
+                                                RichText::new("Not enrolled yet")
+                                                    .color(th.text_muted)
+                                                    .size(11.0),
+                                            );
+                                        }
+                                    }
+                                });
+                                if has_vp {
+                                    pct_slider_def(
+                                        ui,
+                                        "Strictness",
+                                        &mut c.voiceprint.strictness,
+                                        defs.voiceprint.strictness,
+                                        "Higher = stricter target-voice match required to open the gate (50–65% balances roommate rejection and natural voice pass-through).",
+                                    );
+                                    slider_def(
+                                        ui,
+                                        "Background floor",
+                                        &mut c.voiceprint.floor_db,
+                                        -48.0..=-6.0,
+                                        " dB",
+                                        false,
+                                        defs.voiceprint.floor_db,
+                                        "Maximum attenuation applied to non-target background voices (-24 dB softens roommates; -48 dB strongly suppresses them).",
+                                    );
+                                }
+                            });
+                            if let Some(ref err) = vp_last_error {
+                                ui.add_space(4.0);
+                                ui.label(RichText::new(format!("⚠ {err}")).color(th.warn_text).size(11.0));
+                            }
+                            if has_vp && c.voiceprint.enabled {
+                                ui.add_space(6.0);
+                                win7_bar(
+                                    ui,
+                                    "Target voice match",
+                                    m.voiceprint_match,
+                                    1.0,
+                                    BtnTone::Green,
+                                    format!("{:.0}%", m.voiceprint_match * 100.0),
+                                    mstyle,
+                                );
+                                ui.add_space(4.0);
+                                win7_bar(
+                                    ui,
+                                    "Background rejection",
+                                    m.voiceprint_red_db,
+                                    48.0,
+                                    BtnTone::Amber,
+                                    format!("-{:.1} dB", m.voiceprint_red_db),
+                                    mstyle,
+                                );
+                            }
+                        });
                         ui.add_space(card_gap + 2.0);
                         waveform_compare_plot(ui, &self.history.pre_db, &self.history.post_db, az);
                         ui.add_space(card_gap);
@@ -6357,7 +6895,7 @@ impl MicFilterApp {
                         if self.show_spectrogram {
                             spectrogram_plot(ui, &self.spec_cols, &mut self.spec_pixels, &mut self.spec_dirty, &mut self.spec_tex, az_pal, 236.0);
                         } else {
-                            response_plot(ui, c, &self.pre_spec, &self.post_spec, &mut self.dragging_eq, None, false, az, 236.0);
+                            response_plot(ui, c, &self.pre_spec, &self.post_spec, &mut self.dragging_eq, None, None, false, az, 236.0);
                         }
                     }
                     ModuleKind::Expander => {
@@ -6519,9 +7057,34 @@ impl MicFilterApp {
                         let sel_idx = self.selected_eq_band.min(c.eq.bands.len().saturating_sub(1));
                         self.selected_eq_band = sel_idx;
                         let sel_band = c.eq.bands[sel_idx];
+                        let sel_uses_gain = band_uses_gain(sel_band.kind);
                         let is_solo = c.eq.solo == Some(sel_idx as u8);
                         let narrow_eq_bar = ui.available_width() < 590.0;
-                        let band_hud = if narrow_eq_bar {
+                        let band_hud = if !sel_uses_gain {
+                            if narrow_eq_bar {
+                                if is_solo {
+                                    format!("SOLO B{} · {} · {}", sel_idx + 1, sel_band.kind.label(), format_hz_short(sel_band.freq))
+                                } else {
+                                    format!("B{} · {} · Q {:.1}", sel_idx + 1, format_hz_short(sel_band.freq), sel_band.q)
+                                }
+                            } else if is_solo {
+                                format!(
+                                    "SOLO · Band {} ({}) · {} · Q {:.2}",
+                                    sel_idx + 1,
+                                    sel_band.kind.label(),
+                                    format_hz_short(sel_band.freq),
+                                    sel_band.q
+                                )
+                            } else {
+                                format!(
+                                    "Band {} ({}) · {} · Q {:.2}",
+                                    sel_idx + 1,
+                                    sel_band.kind.label(),
+                                    format_hz_short(sel_band.freq),
+                                    sel_band.q
+                                )
+                            }
+                        } else if narrow_eq_bar {
                             if is_solo {
                                 format!("SOLO B{} · {} · {:+.1} dB", sel_idx + 1, format_hz_short(sel_band.freq), sel_band.gain_db)
                             } else {
@@ -6595,6 +7158,7 @@ impl MicFilterApp {
                                 &self.post_spec,
                                 &mut self.dragging_eq,
                                 Some(&mut self.selected_eq_band),
+                                Some(&m.eq_dyn_db),
                                 true,
                                 az,
                                 eq_plot_h,
@@ -6612,7 +7176,7 @@ impl MicFilterApp {
                             if self.eq_table_view {
                                 eq_bands(ui, &mut c.eq, &defs.eq);
                             } else {
-                                eq_band_cards_and_editor(ui, &mut c.eq, &defs.eq, &mut self.selected_eq_band);
+                                eq_band_cards_and_editor(ui, &mut c.eq, &defs.eq, &mut self.selected_eq_band, &m.eq_dyn_db);
                             }
                         });
                         ui.add_space(card_gap);
@@ -6633,7 +7197,7 @@ impl MicFilterApp {
                                 &mut c.eq.warmth,
                                 defs.eq.warmth,
                                 BtnTone::Amber,
-                                "Adds subtle even-harmonic broadcast richness without changing baseline loudness. Drag bar, scroll wheel, or double-click to reset.",
+                                "Zero-latency 1st-order ADAA anti-aliased tape/tube warmth — adds smooth harmonic broadcast richness without aliasing or changing baseline loudness. Drag bar, scroll wheel, or double-click to reset.",
                             );
                         });
                     }
@@ -6791,6 +7355,7 @@ impl MicFilterApp {
                 if start_np_learn {
                     self.cancel_calibration();
                     self.shared.stop_loop();
+                    self.shared.cancel_voiceprint_enroll();
                     if self.engine.is_none() {
                         self.start();
                     }
@@ -6807,6 +7372,37 @@ impl MicFilterApp {
                     self.config.chain.noise.noise_print_enabled = false;
                     self.shared.publish_noise_profile(None, None);
                     self.show_notice("Cleared learned room noise fingerprint.");
+                }
+                if aec_ref_dev != self.config.aec_ref_device {
+                    self.config.aec_ref_device = aec_ref_dev;
+                    self.sync_device_names();
+                    sync_aec = true;
+                }
+                if sync_aec {
+                    self.sync_aec_live();
+                }
+                if start_vp_enroll {
+                    self.cancel_calibration();
+                    self.shared.stop_loop();
+                    self.shared.cancel_noise_print_learn();
+                    self.vp_last_error = None;
+                    if self.engine.is_none() {
+                        self.start();
+                    }
+                    if self.engine.is_some() {
+                        self.shared.start_voiceprint_enroll();
+                    }
+                }
+                if cancel_vp_enroll {
+                    self.shared.cancel_voiceprint_enroll();
+                }
+                if clear_vp {
+                    self.shared.cancel_voiceprint_enroll();
+                    self.config.voiceprint_profile = None;
+                    self.config.chain.voiceprint.enabled = false;
+                    self.shared.set_voiceprint_profile(None);
+                    self.vp_last_error = None;
+                    self.show_notice("Cleared enrolled voiceprint profile.");
                 }
             });
         });
@@ -6909,7 +7505,9 @@ impl MicFilterApp {
             p.rect_filled(bar_r, CornerRadius::same(2), th.flow_bar_bg);
             if on {
                 let act = self.module_activity(kind);
-                let eq_active = self.config.chain.eq.bands.iter().any(|b| b.enabled && b.gain_db.abs() > 0.1)
+                let eq_active = self.config.chain.eq.bands.iter().any(|b| {
+                    b.enabled && (!band_uses_gain(b.kind) || b.gain_db.abs() > 0.1 || b.dyn_range_db.abs() > 0.05)
+                })
                     || self.config.chain.eq.clarity_enabled
                     || self.config.chain.eq.warmth_enabled;
                 let (fill_col, w_frac) = match kind {
@@ -8498,7 +9096,8 @@ impl eframe::App for MicFilterApp {
         let needs_live_60fps = self.engine.is_some()
             || self.recording_hotkey.is_some()
             || self.glass_reapply > 0
-            || self.shared.noise_print_learning_progress().is_some();
+            || self.shared.noise_print_learning_progress().is_some()
+            || self.shared.voiceprint_enroll_progress().is_some();
 
         if active_ui && needs_live_60fps {
             ctx.request_repaint_after(Duration::from_millis(15));
@@ -10543,6 +11142,11 @@ fn limiter_scope_plot(ui: &mut Ui, post_db: &VecDeque<f32>, lim_gr: &VecDeque<f3
 // ---------------------------------------------------------------------------
 // Full-Width Interactive EQ + High-Pass Plot with Live Pre/Post FFT Spectrum
 // ---------------------------------------------------------------------------
+#[inline]
+fn band_uses_gain(kind: BandKind) -> bool {
+    matches!(kind, BandKind::LowShelf | BandKind::Peak | BandKind::HighShelf)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn response_plot(
     ui: &mut Ui,
@@ -10551,6 +11155,7 @@ fn response_plot(
     post_spec: &SpectrumAnalyzer,
     dragging_eq: &mut Option<usize>,
     mut selected_eq: Option<&mut usize>,
+    eq_dyn_db: Option<&[f32; EQ_BANDS]>,
     interactive_eq: bool,
     az: AnalyzerTheme,
     height: f32,
@@ -10626,7 +11231,8 @@ fn response_plot(
                     if !b.enabled {
                         continue;
                     }
-                    let d = pos.distance(pos2(x_of(b.freq), y_of(b.gain_db)));
+                    let orb_db = if band_uses_gain(b.kind) { b.gain_db } else { 0.0 };
+                    let d = pos.distance(pos2(x_of(b.freq), y_of(orb_db)));
                     if d < best.1 {
                         best = (Some(i), d);
                     }
@@ -10651,7 +11257,9 @@ fn response_plot(
                 if let Some(pos) = ui.ctx().pointer_interact_pos() {
                     let b = &mut c.eq.bands[idx];
                     b.freq = f_of(pos.x).clamp(20.0, 20_000.0);
-                    b.gain_db = (db_of(pos.y) * 10.0).round() / 10.0;
+                    if band_uses_gain(b.kind) {
+                        b.gain_db = (db_of(pos.y) * 10.0).round() / 10.0;
+                    }
                 }
             }
         } else if let Some(idx) = hovered_band {
@@ -10677,7 +11285,7 @@ fn response_plot(
                     c.eq.bands[idx].enabled = true;
                 }
             }
-            if resp.double_clicked() {
+            if resp.double_clicked() && band_uses_gain(c.eq.bands[idx].kind) {
                 c.eq.bands[idx].gain_db = 0.0;
             }
             let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
@@ -10726,8 +11334,12 @@ fn response_plot(
         hp_harm: u8,
         eq: EqSettings,
     }
+    struct CurveCacheData {
+        hp_dbs: [f32; CURVE_N + 1],
+        static_dbs: [f32; CURVE_N + 1],
+    }
     thread_local! {
-        static CURVE_CACHE: std::cell::RefCell<Option<(ResponseCurveKey, [f32; CURVE_N + 1])>> =
+        static CURVE_CACHE: std::cell::RefCell<Option<(ResponseCurveKey, CurveCacheData)>> =
             const { std::cell::RefCell::new(None) };
     }
     let key = ResponseCurveKey {
@@ -10739,47 +11351,96 @@ fn response_plot(
         eq: c.eq,
     };
     let dx = rect.width() / CURVE_N as f32;
-    let pts: Vec<Pos2> = CURVE_CACHE.with(|cell| {
+    let dyn_active = c.eq.enabled
+        && eq_dyn_db.is_some_and(|off| off.iter().any(|v| v.abs() > 0.05));
+    let (pts, dyn_pts): (Vec<Pos2>, Option<Vec<Pos2>>) = CURVE_CACHE.with(|cell| {
         let mut guard = cell.borrow_mut();
         let needs_recompute = match guard.as_ref() {
             Some((k, _)) => *k != key,
             None => true,
         };
+        let step = (fmax / fmin).powf(1.0 / CURVE_N as f32);
         if needs_recompute {
             let mut hp = dsp::HighPass::default();
             hp.configure(&c.highpass);
             let mut eq = dsp::Equalizer::default();
             eq.configure(&c.eq);
-            let step = (fmax / fmin).powf(1.0 / CURVE_N as f32);
-            let mut dbs = [0.0f32; CURVE_N + 1];
+            let mut hp_dbs = [0.0f32; CURVE_N + 1];
+            let mut static_dbs = [0.0f32; CURVE_N + 1];
             let mut f = fmin;
-            for slot in &mut dbs {
-                let mut db = 0.0;
-                if c.highpass.enabled {
-                    db += hp.response_db(f);
-                }
-                if c.eq.enabled {
-                    db += eq.response_db(&c.eq, f);
-                }
-                *slot = db;
+            for i in 0..=CURVE_N {
+                let hp_db = if c.highpass.enabled { hp.response_db(f) } else { 0.0 };
+                let eq_db = if c.eq.enabled {
+                    eq.response_db(&c.eq, f)
+                } else {
+                    0.0
+                };
+                hp_dbs[i] = hp_db;
+                static_dbs[i] = hp_db + eq_db;
                 f *= step;
             }
-            *guard = Some((key, dbs));
+            *guard = Some((key, CurveCacheData { hp_dbs, static_dbs }));
         }
-        let dbs = &guard.as_ref().unwrap().1;
-        dbs.iter()
+        let data = &guard.as_ref().unwrap().1;
+        let static_pts: Vec<Pos2> = data
+            .static_dbs
+            .iter()
             .enumerate()
             .map(|(i, &db)| pos2(rect.left() + dx * i as f32, y_of(db)))
-            .collect()
+            .collect();
+        let live_pts = if dyn_active {
+            let off = eq_dyn_db.unwrap();
+            let mut out = Vec::with_capacity(CURVE_N + 1);
+            let mut f = fmin;
+            for (i, &hp_db) in data.hp_dbs.iter().enumerate() {
+                let db = hp_db + dsp::eq_response_db(&c.eq, Some(off), f);
+                out.push(pos2(rect.left() + dx * i as f32, y_of(db)));
+                f *= step;
+            }
+            Some(out)
+        } else {
+            None
+        };
+        (static_pts, live_pts)
     });
+    let dyn_col = if az.primary.r() > 200 && az.primary.g() > 160 && az.primary.b() < 150 {
+        AERO_CYAN
+    } else {
+        Color32::from_rgb(255, 208, 76)
+    };
     p.add(Shape::line(pts.clone(), Stroke::new(5.0, az.primary_fill.gamma_multiply(1.35))));
     p.add(Shape::line(pts, Stroke::new(2.0, az.primary)));
+    if let Some(dpts) = dyn_pts {
+        p.add(Shape::line(
+            dpts.clone(),
+            Stroke::new(5.5, Color32::from_rgba_unmultiplied(dyn_col.r(), dyn_col.g(), dyn_col.b(), 72)),
+        ));
+        p.add(Shape::line(dpts, Stroke::new(2.0, dyn_col)));
+    }
 
     if c.eq.enabled {
         let sel_idx = selected_eq.as_deref().copied();
         let active_idx = dragging_eq.or(hovered_band);
         for (i, b) in c.eq.bands.iter().enumerate().filter(|(_, b)| b.enabled) {
-            let pt = pos2(x_of(b.freq), y_of(b.gain_db));
+            let uses_gain = band_uses_gain(b.kind);
+            let orb_db = if uses_gain { b.gain_db } else { 0.0 };
+            let pt = pos2(x_of(b.freq), y_of(orb_db));
+            if uses_gain {
+                if let Some(off) = eq_dyn_db {
+                    let d = off[i];
+                    if d.abs() > 0.05 {
+                        let dyn_y = y_of((b.gain_db + d).clamp(-db_range, db_range));
+                        let dyn_pt = pos2(pt.x, dyn_y);
+                        p.line_segment(
+                            [pt, dyn_pt],
+                            Stroke::new(4.2, Color32::from_rgba_unmultiplied(dyn_col.r(), dyn_col.g(), dyn_col.b(), 84)),
+                        );
+                        p.line_segment([pt, dyn_pt], Stroke::new(2.0, dyn_col));
+                        p.circle_filled(dyn_pt, 3.6, dyn_col);
+                        p.circle_stroke(dyn_pt, 3.6, Stroke::new(1.0, WIN_WHITE));
+                    }
+                }
+            }
             let is_active = active_idx == Some(i);
             let is_selected = sel_idx == Some(i);
             let is_solo = c.eq.solo == Some(i as u8);
@@ -10818,14 +11479,37 @@ fn response_plot(
         }
         if let Some(idx) = active_idx {
             let b = c.eq.bands[idx];
-            let hud = format!(
-                "B{} {} · {} · {:+.1} dB · Q {:.2}",
-                idx + 1,
-                b.kind.label(),
-                format_hz_short(b.freq),
-                b.gain_db,
-                b.q
-            );
+            let hud = if band_uses_gain(b.kind) {
+                let live_d = eq_dyn_db.map(|o| o[idx]).unwrap_or(0.0);
+                if b.dyn_range_db.abs() > 0.05 {
+                    format!(
+                        "B{} {} · {} · {:+.1} dB (Dyn {:+.1}) · Q {:.2}",
+                        idx + 1,
+                        b.kind.label(),
+                        format_hz_short(b.freq),
+                        b.gain_db,
+                        live_d,
+                        b.q
+                    )
+                } else {
+                    format!(
+                        "B{} {} · {} · {:+.1} dB · Q {:.2}",
+                        idx + 1,
+                        b.kind.label(),
+                        format_hz_short(b.freq),
+                        b.gain_db,
+                        b.q
+                    )
+                }
+            } else {
+                format!(
+                    "B{} {} · {} · Q {:.2}",
+                    idx + 1,
+                    b.kind.label(),
+                    format_hz_short(b.freq),
+                    b.q
+                )
+            };
             let g = p.layout_no_wrap(hud, FontId::monospace(10.5), az.primary);
             let bg = Rect::from_min_size(
                 pos2(rect.right() - g.size().x - 18.0, rect.top() + 6.0),
@@ -11149,15 +11833,17 @@ fn eq_bands(ui: &mut Ui, eq: &mut EqSettings, defs: &EqSettings) {
     let mut solo = eq.solo;
     let mut enable_eq = false;
     let avail = ui.available_width();
-    let main_w = ((avail - 335.0) * 0.40).clamp(84.0, 145.0);
-    let q_w = ((avail - 335.0) * 0.20).clamp(58.0, 88.0);
+    let main_w = ((avail - 395.0) * 0.34).clamp(76.0, 130.0);
+    let q_w = ((avail - 395.0) * 0.16).clamp(54.0, 82.0);
+    let dyn_w = ((avail - 395.0) * 0.16).clamp(56.0, 86.0);
     egui::ScrollArea::horizontal().id_salt("eq_bands_hscroll").show(ui, |ui| {
-        egui::Grid::new("eq_bands").num_columns(7).spacing([8.0, 8.0]).striped(false).show(ui, |ui| {
-            for h in ["#", "On", "Solo", "Type", "Frequency", "Gain", "Q"] {
+        egui::Grid::new("eq_bands").num_columns(8).spacing([8.0, 8.0]).striped(false).show(ui, |ui| {
+            for h in ["#", "On", "Solo", "Type", "Frequency", "Gain", "Q", "Dyn"] {
                 ui.label(RichText::new(h).color(th.heading).strong().size(11.5));
             }
             ui.end_row();
             for (i, (b, d)) in eq.bands.iter_mut().zip(defs.bands.iter()).enumerate() {
+                let uses_gain = band_uses_gain(b.kind);
                 ui.label(RichText::new(format!("{}", i + 1)).strong().color(th.accent));
                 if ui.checkbox(&mut b.enabled, "").changed() && !b.enabled && solo == Some(i as u8) {
                     solo = None;
@@ -11181,7 +11867,7 @@ fn eq_bands(ui: &mut Ui, eq: &mut EqSettings, defs: &EqSettings) {
                     }
                 }
                 egui::ComboBox::from_id_salt(("band_kind", i)).selected_text(b.kind.label()).width(92.0).show_ui(ui, |ui| {
-                    for k in [BandKind::LowShelf, BandKind::Peak, BandKind::HighShelf] {
+                    for k in BandKind::ALL {
                         ui.selectable_value(&mut b.kind, k, k.label());
                     }
                 });
@@ -11189,12 +11875,29 @@ fn eq_bands(ui: &mut Ui, eq: &mut EqSettings, defs: &EqSettings) {
                 if ui.add(egui::Slider::new(&mut b.freq, 20.0..=20000.0).logarithmic(true).suffix(" Hz").max_decimals(0)).double_clicked() {
                     b.freq = d.freq;
                 }
-                if ui.add(egui::Slider::new(&mut b.gain_db, -18.0..=18.0).suffix(" dB").max_decimals(1)).double_clicked() {
+                if ui
+                    .add_enabled(
+                        uses_gain,
+                        egui::Slider::new(&mut b.gain_db, -18.0..=18.0).suffix(" dB").max_decimals(1),
+                    )
+                    .double_clicked()
+                {
                     b.gain_db = 0.0;
                 }
                 ui.spacing_mut().slider_width = q_w;
                 if ui.add(egui::Slider::new(&mut b.q, 0.1..=10.0).logarithmic(true).max_decimals(2)).double_clicked() {
                     b.q = d.q;
+                }
+                ui.spacing_mut().slider_width = dyn_w;
+                if ui
+                    .add_enabled(
+                        uses_gain,
+                        egui::Slider::new(&mut b.dyn_range_db, -12.0..=12.0).suffix(" dB").max_decimals(1),
+                    )
+                    .on_hover_text("Dynamic EQ range (0.0 dB = Static; double-click to reset)")
+                    .double_clicked()
+                {
+                    b.dyn_range_db = 0.0;
                 }
                 ui.end_row();
             }
@@ -11207,6 +11910,12 @@ fn eq_bands(ui: &mut Ui, eq: &mut EqSettings, defs: &EqSettings) {
 }
 
 fn eq_band_role_label(idx: usize, kind: BandKind) -> &'static str {
+    match kind {
+        BandKind::HighPass => return "High Pass",
+        BandKind::LowPass => return "Low Pass",
+        BandKind::Notch => return "Notch",
+        _ => {}
+    }
     match idx {
         0 => match kind {
             BandKind::LowShelf => "Low Shelf",
@@ -11223,7 +11932,13 @@ fn eq_band_role_label(idx: usize, kind: BandKind) -> &'static str {
     }
 }
 
-fn eq_band_cards_and_editor(ui: &mut Ui, eq: &mut EqSettings, defs: &EqSettings, selected_band: &mut usize) {
+fn eq_band_cards_and_editor(
+    ui: &mut Ui,
+    eq: &mut EqSettings,
+    defs: &EqSettings,
+    selected_band: &mut usize,
+    eq_dyn_db: &[f32; EQ_BANDS],
+) {
     let th = pal(ui);
     let n = eq.bands.len();
     if n == 0 {
@@ -11265,6 +11980,8 @@ fn eq_band_cards_and_editor(ui: &mut Ui, eq: &mut EqSettings, defs: &EqSettings,
             let resp = resp.on_hover_text("Click to edit · Right-click to Solo · Double-click to enable/disable");
 
             let b = eq.bands[i];
+            let uses_gain = band_uses_gain(b.kind);
+            let is_dyn = uses_gain && b.dyn_range_db.abs() > 0.05;
             let is_sel = *selected_band == i;
             let is_solo = eq.solo == Some(i as u8);
             let p = ui.painter();
@@ -11302,12 +12019,20 @@ fn eq_band_cards_and_editor(ui: &mut Ui, eq: &mut EqSettings, defs: &EqSettings,
                 p.rect(srect, CornerRadius::same(3), th.banner_warn_bg, Stroke::new(1.0, th.banner_warn_border), StrokeKind::Inside);
                 p.text(srect.center(), Align2::CENTER_CENTER, "S", FontId::monospace(9.5), th.warn_text);
             } else {
-                let dot_col = if b.enabled { AERO_GREEN } else { dim_col };
+                let dot_col = if !b.enabled {
+                    dim_col
+                } else if is_dyn {
+                    AERO_CYAN
+                } else {
+                    AERO_GREEN
+                };
                 p.circle_filled(pos2(rect.right() - 10.0, rect.top() + 13.0), 3.0, dot_col);
             }
 
             let freq_str = format_hz_short(b.freq);
-            let gain_str = if card_w < 114.0 {
+            let gain_str = if !uses_gain {
+                format!("Q {:.1}", b.q)
+            } else if card_w < 114.0 {
                 format!("{:+.1}", b.gain_db)
             } else {
                 format!("{:+.1} dB", b.gain_db)
@@ -11315,7 +12040,7 @@ fn eq_band_cards_and_editor(ui: &mut Ui, eq: &mut EqSettings, defs: &EqSettings,
             let freq_col = if b.enabled { if is_sel { th.text_sel } else { th.text } } else { dim_col };
             let gain_col = if !b.enabled {
                 dim_col
-            } else if b.gain_db > 0.05 {
+            } else if !uses_gain || b.gain_db > 0.05 {
                 th.accent
             } else if b.gain_db < -0.05 {
                 th.warn_text
@@ -11340,6 +12065,8 @@ fn eq_band_cards_and_editor(ui: &mut Ui, eq: &mut EqSettings, defs: &EqSettings,
     let d = defs.bands[idx];
     let b = &mut eq.bands[idx];
     let is_solo = eq.solo == Some(idx as u8);
+    let uses_gain = band_uses_gain(b.kind);
+    let live_dyn = eq_dyn_db[idx];
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
@@ -11377,14 +12104,14 @@ fn eq_band_cards_and_editor(ui: &mut Ui, eq: &mut EqSettings, defs: &EqSettings,
             .selected_text(b.kind.label())
             .width(98.0)
             .show_ui(ui, |ui| {
-                for k in [BandKind::LowShelf, BandKind::Peak, BandKind::HighShelf] {
+                for k in BandKind::ALL {
                     ui.selectable_value(&mut b.kind, k, k.label());
                 }
             });
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if aero_button(ui, "Reset Band", BtnIcon::None, BtnTone::Neutral, false, 78.0)
-                .on_hover_text("Reset this band's frequency, gain, Q, and filter type to default")
+                .on_hover_text("Reset this band's frequency, gain, Q, filter type, and dynamic EQ settings to default")
                 .clicked()
             {
                 *b = d;
@@ -11410,11 +12137,22 @@ fn eq_band_cards_and_editor(ui: &mut Ui, eq: &mut EqSettings, defs: &EqSettings,
             b.freq = d.freq;
         }
 
-        ui.label(RichText::new("Gain").color(th.text_muted).size(11.5));
+        ui.label(
+            RichText::new("Gain")
+                .color(if uses_gain { th.text_muted } else { th.text_dim })
+                .size(11.5),
+        );
         ui.spacing_mut().slider_width = gain_w;
         if ui
-            .add(egui::Slider::new(&mut b.gain_db, -18.0..=18.0).suffix(" dB").max_decimals(1))
-            .on_hover_text("Boost or cut in dB (double-click to flatten to 0.0 dB)")
+            .add_enabled(
+                uses_gain,
+                egui::Slider::new(&mut b.gain_db, -18.0..=18.0).suffix(" dB").max_decimals(1),
+            )
+            .on_hover_text(if uses_gain {
+                "Boost or cut in dB (double-click to flatten to 0.0 dB)"
+            } else {
+                "Gain does not apply to High-Pass, Low-Pass, or Notch filters"
+            })
             .double_clicked()
         {
             b.gain_db = 0.0;
@@ -11428,6 +12166,88 @@ fn eq_band_cards_and_editor(ui: &mut Ui, eq: &mut EqSettings, defs: &EqSettings,
             .double_clicked()
         {
             b.q = d.q;
+        }
+    });
+
+    ui.add_space(5.0);
+    let dyn_enabled = uses_gain && b.dyn_range_db.abs() > 0.05;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        let avail = ui.available_width();
+        let range_w = (avail * 0.22).clamp(100.0, 155.0);
+        let thresh_w = (avail * 0.22).clamp(100.0, 155.0);
+
+        ui.label(
+            RichText::new("Dynamic Range")
+                .color(if uses_gain { th.text_muted } else { th.text_dim })
+                .size(11.5),
+        );
+        ui.spacing_mut().slider_width = range_w;
+        if ui
+            .add_enabled(
+                uses_gain,
+                egui::Slider::new(&mut b.dyn_range_db, -12.0..=12.0).suffix(" dB").max_decimals(1),
+            )
+            .on_hover_text(if uses_gain {
+                "Maximum dynamic cut (negative) or boost (positive) when band energy exceeds threshold. 0.0 dB = Static EQ (double-click to reset)."
+            } else {
+                "Dynamic EQ applies only to Low Shelf, Peak, and High Shelf bands"
+            })
+            .double_clicked()
+        {
+            b.dyn_range_db = 0.0;
+        }
+
+        ui.label(
+            RichText::new("Dynamic Threshold")
+                .color(if dyn_enabled { th.text_muted } else { th.text_dim })
+                .size(11.5),
+        );
+        ui.spacing_mut().slider_width = thresh_w;
+        if ui
+            .add_enabled(
+                dyn_enabled,
+                egui::Slider::new(&mut b.dyn_threshold_db, -60.0..=0.0).suffix(" dB").max_decimals(1),
+            )
+            .on_hover_text("Band level threshold where Dynamic EQ starts engaging (double-click to reset to -24 dB)")
+            .double_clicked()
+        {
+            b.dyn_threshold_db = d.dyn_threshold_db;
+        }
+
+        if !uses_gain {
+            paint_mono_pill_badge(
+                ui,
+                "Static Filter",
+                th.pill_bg,
+                th.pill_border,
+                th.text_dim,
+                Some("High-Pass, Low-Pass, and Notch filters do not use dynamic gain"),
+            );
+        } else if dyn_enabled {
+            let active_now = live_dyn.abs() > 0.05;
+            let (bg, bdr, col) = if active_now {
+                (th.banner_warn_bg, th.banner_warn_border, th.warn_text)
+            } else {
+                (th.banner_info_bg, th.banner_info_border, th.heading)
+            };
+            paint_mono_pill_badge(
+                ui,
+                &format!("Dyn {:+.1} dB", live_dyn),
+                bg,
+                bdr,
+                col,
+                Some("Live TPT-SVF Dynamic EQ gain offset on this band"),
+            );
+        } else {
+            paint_mono_pill_badge(
+                ui,
+                "0 = Static",
+                th.pill_bg,
+                th.pill_border,
+                th.text_muted,
+                Some("Move Dynamic Range away from 0.0 dB to enable dynamic cut/boost on this band"),
+            );
         }
     });
 }
@@ -11540,5 +12360,48 @@ mod tests {
 
         b.chain.input_gain_db = 3.0;
         assert!(!config_persisted_eq(&a, &b));
+    }
+
+    #[test]
+    fn config_persisted_eq_tracks_items_15_to_18_and_band_gain_rules() {
+        let a = AppConfig::default();
+
+        let mut b = a.clone();
+        b.raw_capture = !a.raw_capture;
+        assert!(!config_persisted_eq(&a, &b));
+
+        let mut b = a.clone();
+        b.low_latency_shared = !a.low_latency_shared;
+        assert!(!config_persisted_eq(&a, &b));
+
+        let mut b = a.clone();
+        b.chain.eq.bands[2].dyn_range_db = -4.5;
+        assert!(!config_persisted_eq(&a, &b));
+
+        let mut b = a.clone();
+        b.chain.aec.enabled = true;
+        assert!(!config_persisted_eq(&a, &b));
+
+        let mut b = a.clone();
+        b.aec_ref_device = Some("speakers-1".into());
+        assert!(!config_persisted_eq(&a, &b));
+
+        let mut b = a.clone();
+        b.chain.voiceprint.enabled = true;
+        assert!(!config_persisted_eq(&a, &b));
+
+        let mut b = a.clone();
+        b.voiceprint_profile = Some(VoiceprintProfile {
+            enrolled_frames: 120,
+            ..Default::default()
+        });
+        assert!(!config_persisted_eq(&a, &b));
+
+        assert!(band_uses_gain(BandKind::LowShelf));
+        assert!(band_uses_gain(BandKind::Peak));
+        assert!(band_uses_gain(BandKind::HighShelf));
+        assert!(!band_uses_gain(BandKind::HighPass));
+        assert!(!band_uses_gain(BandKind::LowPass));
+        assert!(!band_uses_gain(BandKind::Notch));
     }
 }
