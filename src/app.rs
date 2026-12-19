@@ -962,12 +962,18 @@ impl MicFilterApp {
 
     fn format_ll_periods(&self, eng: &Engine) -> Option<String> {
         let in_sr = self
-            .resolved_input_entry()
+            .inputs
+            .iter()
+            .find(|d| d.id == eng.active_input_id)
+            .or_else(|| self.resolved_input_entry())
             .map(|d| d.sample_rate)
             .filter(|&r| r > 0)
             .unwrap_or(48_000) as f32;
         let out_sr = self
-            .resolved_output_entry()
+            .outputs
+            .iter()
+            .find(|d| d.id == eng.active_output_id)
+            .or_else(|| self.resolved_output_entry())
             .map(|d| d.sample_rate)
             .filter(|&r| r > 0)
             .unwrap_or(48_000) as f32;
@@ -2030,6 +2036,14 @@ impl MicFilterApp {
         let out_cb = self.shared.out_callback_ms.load();
         let buf = self.shared.buffered_ms.load();
         let block = 10.0;
+        let aec_ms = if !self.config.chain.bypass
+            && self.config.chain.aec.enabled
+            && self.shared.aec_active.load(Ordering::Acquire)
+        {
+            10.7
+        } else {
+            0.0
+        };
         let nr = if !self.config.chain.bypass && self.config.chain.noise.enabled {
             match self.config.chain.noise.engine {
                 DenoiserEngine::RnNoise => 10.0,
@@ -2052,11 +2066,12 @@ impl MicFilterApp {
             0.0
         };
         let lim = if !self.config.chain.bypass && self.config.chain.limiter.enabled { 1.5 } else { 0.0 };
-        let total = in_cb + block + nr + spec_ms + exp_la + lim + buf + out_cb;
+        let total = in_cb + block + aec_ms + nr + spec_ms + exp_la + lim + buf + out_cb;
         let breakdown = format!(
             "Estimated end-to-end latency: {total:.1} ms\n\
              • Input device callback: {in_cb:.1} ms\n\
              • Processing frame: {block:.1} ms\n\
+             • Echo Cancellation (AEC): {aec_ms:.1} ms\n\
              • {nr_label}: {nr:.1} ms\n\
              • Spectral Noise-Print / De-Reverb: {spec_ms:.1} ms\n\
              • Expander lookahead: {exp_la:.1} ms\n\

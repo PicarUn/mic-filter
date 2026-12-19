@@ -2896,7 +2896,10 @@ impl AcousticEchoCanceller {
                 }
             }
             if diverged {
-                self.reset_state();
+                self.bank.reset();
+                self.erle_db = 0.0;
+                self.dtd_hold = 0;
+                self.dtd_consec = 0;
                 return *mic_hop;
             }
         }
