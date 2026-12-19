@@ -182,6 +182,7 @@ impl Biquad {
         let alpha = s / (2.0 * q.max(0.05));
         self.set(1.0 + alpha * a, -2.0 * c, 1.0 - alpha * a, 1.0 + alpha / a, -2.0 * c, 1.0 - alpha / a);
     }
+    #[allow(dead_code)]
     pub fn low_shelf(&mut self, freq: f32, q: f32, gain_db: f32) {
         let (c, s) = Self::w0(freq);
         let a = 10f32.powf(gain_db / 40.0);
@@ -245,6 +246,7 @@ impl Biquad {
     }
 }
 
+#[allow(dead_code)]
 pub fn configure_eq_band(bq: &mut Biquad, band: &EqBand) {
     match band.kind {
         BandKind::LowShelf => bq.low_shelf(band.freq, band.q, band.gain_db),
@@ -1566,23 +1568,360 @@ impl DeEsser {
 }
 
 // ---------------------------------------------------------------------------
-// Parametric EQ
+// Cytomic / Andrew Simper TPT State-Variable Filter (SVF) + Dynamic EQ Band
+// ---------------------------------------------------------------------------
+#[derive(Clone, Copy, Debug)]
+struct SvfCoeffs {
+    g: f32,
+    k: f32,
+    m0: f32,
+    m1: f32,
+    m2: f32,
+}
+
+impl Default for SvfCoeffs {
+    fn default() -> Self {
+        Self { g: 0.065, k: 1.0, m0: 1.0, m1: 0.0, m2: 0.0 }
+    }
+}
+
+impl SvfCoeffs {
+    fn from_band(kind: BandKind, freq: f32, q: f32, gain_db: f32) -> Self {
+        let f = if freq.is_finite() { freq.clamp(10.0, SAMPLE_RATE * 0.49) } else { 1000.0 } as f64;
+        let q = if q.is_finite() { q.clamp(0.05, 24.0) } else { std::f32::consts::FRAC_1_SQRT_2 } as f64;
+        let gd = if gain_db.is_finite() { gain_db.clamp(-24.0, 24.0) } else { 0.0 } as f64;
+        let g0 = (std::f64::consts::PI * f / SAMPLE_RATE as f64).tan();
+        let a = 10f64.powf(gd / 40.0);
+        let (g, k, m0, m1, m2) = match kind {
+            BandKind::LowPass => (g0, 1.0 / q, 0.0, 0.0, 1.0),
+            BandKind::HighPass => (g0, 1.0 / q, 1.0, -1.0 / q, -1.0),
+            BandKind::Notch => (g0, 1.0 / q, 1.0, -1.0 / q, 0.0),
+            BandKind::Peak => {
+                let k = 1.0 / (q * a);
+                (g0, k, 1.0, k * (a * a - 1.0), 0.0)
+            }
+            BandKind::LowShelf => {
+                let sa = a.sqrt();
+                let k = 1.0 / q;
+                (g0 / sa, k, 1.0, k * (a - 1.0), a * a - 1.0)
+            }
+            BandKind::HighShelf => {
+                let sa = a.sqrt();
+                let k = 1.0 / q;
+                (g0 * sa, k, a * a, k * (1.0 - a) * a, 1.0 - a * a)
+            }
+        };
+        Self { g: g as f32, k: k as f32, m0: m0 as f32, m1: m1 as f32, m2: m2 as f32 }
+    }
+
+    #[inline]
+    fn is_near(&self, other: &Self) -> bool {
+        (self.g - other.g).abs() < 1e-6
+            && (self.k - other.k).abs() < 1e-6
+            && (self.m0 - other.m0).abs() < 1e-6
+            && (self.m1 - other.m1).abs() < 1e-6
+            && (self.m2 - other.m2).abs() < 1e-6
+    }
+
+    #[inline]
+    fn lerp(&self, other: &Self, t: f32) -> Self {
+        Self {
+            g: self.g + (other.g - self.g) * t,
+            k: self.k + (other.k - self.k) * t,
+            m0: self.m0 + (other.m0 - self.m0) * t,
+            m1: self.m1 + (other.m1 - self.m1) * t,
+            m2: self.m2 + (other.m2 - self.m2) * t,
+        }
+    }
+
+    /// Exact bilinear-domain magnitude response of the TPT SVF in dB at `freq`.
+    fn response_db(&self, freq: f32) -> f32 {
+        let f = (if freq.is_finite() { freq } else { 1000.0 }).clamp(1.0, SAMPLE_RATE * 0.499) as f64;
+        let u = (std::f64::consts::PI * f / SAMPLE_RATE as f64).tan() / (self.g as f64).max(1e-12);
+        let u2 = 1.0 - u * u;
+        let k = self.k as f64;
+        let ku = k * u;
+        let nr = self.m0 as f64 * u2 + self.m2 as f64;
+        let ni = u * (self.m0 as f64 * k + self.m1 as f64);
+        let mag_sq = (nr * nr + ni * ni) / (u2 * u2 + ku * ku).max(1e-24);
+        (10.0 * mag_sq.max(1e-24).log10()) as f32
+    }
+}
+
+/// Zero-latency Cytomic TPT State-Variable Filter band with zipper-free coefficient
+/// interpolation and optional per-band Dynamic EQ sidechain modulation.
+#[derive(Clone, Copy, Debug)]
+pub struct SvfBand {
+    ic1eq: f32,
+    ic2eq: f32,
+    cur: SvfCoeffs,
+    target: SvfCoeffs,
+    initialized: bool,
+    // Constant-0 dB-peak bandpass SVF sidechain detector for Dynamic EQ
+    sc_ic1eq: f32,
+    sc_ic2eq: f32,
+    sc_k: f32,
+    sc_a1: f32,
+    sc_a2: f32,
+    sc_a3: f32,
+    sc_env: f32,
+    pub dyn_offset_db: f32,
+}
+
+impl Default for SvfBand {
+    fn default() -> Self {
+        Self {
+            ic1eq: 0.0,
+            ic2eq: 0.0,
+            cur: SvfCoeffs::default(),
+            target: SvfCoeffs::default(),
+            initialized: false,
+            sc_ic1eq: 0.0,
+            sc_ic2eq: 0.0,
+            sc_k: 1.0,
+            sc_a1: 1.0,
+            sc_a2: 0.0,
+            sc_a3: 0.0,
+            sc_env: 0.0,
+            dyn_offset_db: 0.0,
+        }
+    }
+}
+
+impl SvfBand {
+    pub fn configure(&mut self, band: &EqBand) {
+        let c = SvfCoeffs::from_band(band.kind, band.freq, band.q, band.gain_db);
+        self.target = c;
+        if !self.initialized {
+            self.cur = c;
+            self.initialized = true;
+        }
+        // Lightweight bandpass SVF sidechain detector at band's freq & Q
+        let f = if band.freq.is_finite() { band.freq.clamp(10.0, SAMPLE_RATE * 0.49) } else { 1000.0 };
+        let q = if band.q.is_finite() { band.q.clamp(0.5, 6.0) } else { 1.0 };
+        let g = (std::f32::consts::PI * f / SAMPLE_RATE).tan();
+        let k = 1.0 / q;
+        let a1 = 1.0 / (1.0 + g * (g + k));
+        let a2 = g * a1;
+        let a3 = g * a2;
+        self.sc_k = k;
+        self.sc_a1 = a1;
+        self.sc_a2 = a2;
+        self.sc_a3 = a3;
+    }
+
+    pub fn reset_state(&mut self) {
+        self.ic1eq = 0.0;
+        self.ic2eq = 0.0;
+        self.cur = self.target;
+        self.sc_ic1eq = 0.0;
+        self.sc_ic2eq = 0.0;
+        self.sc_env = 0.0;
+        self.dyn_offset_db = 0.0;
+    }
+
+    pub fn response_db(&self, freq: f32) -> f32 {
+        self.target.response_db(freq)
+    }
+
+    #[inline]
+    fn tick_with(ic1: &mut f32, ic2: &mut f32, x: f32, c: SvfCoeffs) -> f32 {
+        let a1 = 1.0 / (1.0 + c.g * (c.g + c.k));
+        let a2 = c.g * a1;
+        let a3 = c.g * a2;
+        let v3 = x - *ic2;
+        let v1 = a1 * *ic1 + a2 * v3;
+        let v2 = *ic2 + a2 * *ic1 + a3 * v3;
+        *ic1 = 2.0 * v1 - *ic1;
+        *ic2 = 2.0 * v2 - *ic2;
+        c.m0 * x + c.m1 * v1 + c.m2 * v2
+    }
+
+    pub fn process_block(&mut self, block: &mut [f32; BLOCK], band: &EqBand) {
+        if !band.enabled {
+            if self.ic1eq != 0.0 || self.ic2eq != 0.0 || self.sc_env != 0.0 || self.dyn_offset_db != 0.0 {
+                self.reset_state();
+            }
+            return;
+        }
+        let is_gain_band = matches!(band.kind, BandKind::Peak | BandKind::LowShelf | BandKind::HighShelf);
+        let dyn_active = is_gain_band && band.dyn_range_db.abs() > 0.05;
+
+        if !dyn_active {
+            if self.sc_env != 0.0 || self.dyn_offset_db != 0.0 || self.sc_ic1eq != 0.0 || self.sc_ic2eq != 0.0 {
+                self.sc_ic1eq = 0.0;
+                self.sc_ic2eq = 0.0;
+                self.sc_env = 0.0;
+                self.dyn_offset_db = 0.0;
+            }
+            let steady = self.cur.is_near(&self.target);
+            if is_gain_band && band.gain_db.abs() < 0.01 && steady {
+                self.ic1eq = 0.0;
+                self.ic2eq = 0.0;
+                return;
+            }
+            let (mut ic1, mut ic2) = (self.ic1eq, self.ic2eq);
+            if steady {
+                let c = self.target;
+                let a1 = 1.0 / (1.0 + c.g * (c.g + c.k));
+                let a2 = c.g * a1;
+                let a3 = c.g * a2;
+                for x in block.iter_mut() {
+                    let s = *x;
+                    let v3 = s - ic2;
+                    let v1 = a1 * ic1 + a2 * v3;
+                    let v2 = ic2 + a2 * ic1 + a3 * v3;
+                    ic1 = 2.0 * v1 - ic1;
+                    ic2 = 2.0 * v2 - ic2;
+                    *x = c.m0 * s + c.m1 * v1 + c.m2 * v2;
+                }
+            } else {
+                let inv = 1.0 / BLOCK as f32;
+                let from = self.cur;
+                let to = self.target;
+                for (i, x) in block.iter_mut().enumerate() {
+                    let c = from.lerp(&to, (i + 1) as f32 * inv);
+                    *x = Self::tick_with(&mut ic1, &mut ic2, *x, c);
+                }
+                self.cur = to;
+            }
+            if ic1.is_finite() && ic2.is_finite() {
+                self.ic1eq = if ic1.abs() < DENORM_FLOOR { 0.0 } else { ic1 };
+                self.ic2eq = if ic2.abs() < DENORM_FLOOR { 0.0 } else { ic2 };
+            } else {
+                self.ic1eq = 0.0;
+                self.ic2eq = 0.0;
+                block.fill(0.0);
+            }
+            return;
+        }
+
+        // Dynamic EQ active: feed-forward bandpass SVF detector + smooth 8 ms attack / 85 ms release
+        // gain offset, updating TPT-SVF coefficients every 16 samples (0.33 ms) with linear interpolation.
+        const SUB: usize = 16; // 480 / 16 = 30 exact sub-blocks per 10 ms frame
+        let sc_att = coef(2.0);
+        let sc_rel = coef(30.0);
+        let dyn_att = coef(8.0);
+        let dyn_rel = coef(85.0);
+        let range = band.dyn_range_db.clamp(-12.0, 12.0);
+        let range_abs = range.abs();
+        let range_sign = range.signum();
+        let thresh_db = band.dyn_threshold_db;
+        let inv_sub = 1.0 / SUB as f32;
+
+        let (mut ic1, mut ic2) = (self.ic1eq, self.ic2eq);
+        let (mut sc1, mut sc2) = (self.sc_ic1eq, self.sc_ic2eq);
+        let (sc_k, sc_a1, sc_a2, sc_a3) = (self.sc_k, self.sc_a1, self.sc_a2, self.sc_a3);
+        let mut sc_env = self.sc_env;
+        let mut dyn_db = self.dyn_offset_db;
+        let mut cur = self.cur;
+
+        for chunk in block.as_chunks_mut::<SUB>().0 {
+            // 1. Advance sidechain detector & dynamic gain offset across this 16-sample sub-block
+            for &s in chunk.iter() {
+                let v3 = s - sc2;
+                let v1 = sc_a1 * sc1 + sc_a2 * v3;
+                let v2 = sc2 + sc_a2 * sc1 + sc_a3 * v3;
+                sc1 = 2.0 * v1 - sc1;
+                sc2 = 2.0 * v2 - sc2;
+                // Constant-0 dB-peak bandpass output is `k * v1`
+                let bp = (sc_k * v1).abs();
+                let ec = if bp > sc_env { sc_att } else { sc_rel };
+                sc_env = bp + (sc_env - bp) * ec;
+
+                let over = (lin_to_db(sc_env) - thresh_db).max(0.0);
+                let target_dyn = if over > 0.0 {
+                    (over * 0.75).min(range_abs) * range_sign
+                } else {
+                    0.0
+                };
+                let dc = if target_dyn.abs() > dyn_db.abs() { dyn_att } else { dyn_rel };
+                dyn_db = target_dyn + (dyn_db - target_dyn) * dc;
+            }
+            // 2. Smoothly ramp SVF coefficients to the updated effective gain across the sub-block
+            let eff_gain_db = (band.gain_db + dyn_db).clamp(-24.0, 24.0);
+            let sub_target = SvfCoeffs::from_band(band.kind, band.freq, band.q, eff_gain_db);
+            for (i, x) in chunk.iter_mut().enumerate() {
+                let c = cur.lerp(&sub_target, (i + 1) as f32 * inv_sub);
+                *x = Self::tick_with(&mut ic1, &mut ic2, *x, c);
+            }
+            cur = sub_target;
+        }
+
+        if ic1.is_finite() && ic2.is_finite() && sc1.is_finite() && sc2.is_finite() && dyn_db.is_finite() {
+            self.ic1eq = if ic1.abs() < DENORM_FLOOR { 0.0 } else { ic1 };
+            self.ic2eq = if ic2.abs() < DENORM_FLOOR { 0.0 } else { ic2 };
+            self.sc_ic1eq = if sc1.abs() < DENORM_FLOOR { 0.0 } else { sc1 };
+            self.sc_ic2eq = if sc2.abs() < DENORM_FLOOR { 0.0 } else { sc2 };
+            self.sc_env = if sc_env < DENORM_FLOOR { 0.0 } else { sc_env };
+            self.dyn_offset_db = if dyn_db.abs() < 1e-4 { 0.0 } else { dyn_db };
+            self.cur = cur;
+        } else {
+            self.reset_state();
+            block.fill(0.0);
+        }
+    }
+}
+
+/// Magnitude response in dB for a single EQ band (supports all 6 `BandKind`s + optional dynamic offset).
+#[allow(dead_code)]
+pub fn band_response_db(band: &EqBand, dyn_offset_db: f32, freq: f32) -> f32 {
+    if !band.enabled {
+        return 0.0;
+    }
+    let eff_gain = (band.gain_db + dyn_offset_db).clamp(-24.0, 24.0);
+    SvfCoeffs::from_band(band.kind, band.freq, band.q, eff_gain).response_db(freq)
+}
+
+/// Combined magnitude response in dB for the full EQ (all enabled bands + optional dynamic offsets + Vocal Clarity).
+#[allow(dead_code)]
+pub fn eq_response_db(s: &EqSettings, dyn_offsets: Option<&[f32; EQ_BANDS]>, freq: f32) -> f32 {
+    let mut db = 0.0f32;
+    for (i, b) in s.bands.iter().enumerate() {
+        let off = dyn_offsets.map_or(0.0, |d| d[i]);
+        db += band_response_db(b, off, freq);
+    }
+    if s.clarity_enabled && s.clarity > 0.005 {
+        let c = s.clarity.clamp(0.0, 1.0);
+        let mut b0 = Biquad::default();
+        b0.peak(320.0, 1.1, -2.5 * c);
+        let mut b1 = Biquad::default();
+        b1.peak(3200.0, 0.9, 3.8 * c);
+        let mut b2 = Biquad::default();
+        b2.high_shelf(10500.0, std::f32::consts::FRAC_1_SQRT_2, 2.0 * c);
+        db += b0.response_db(freq) + b1.response_db(freq) + b2.response_db(freq);
+    }
+    db
+}
+
+/// First antiderivative of `tanh(u)`: `F1(u) = ln(cosh(u)) = |u| + ln(1 + exp(-2*|u|)) - ln(2)`.
+#[inline]
+fn adaa_tanh_f1(u: f64) -> f64 {
+    let au = u.abs();
+    au + (-2.0 * au).exp().ln_1p() - std::f64::consts::LN_2
+}
+
+// ---------------------------------------------------------------------------
+// Parametric / Dynamic EQ (TPT-SVF core + 1st-Order ADAA Anti-Aliased Warmth)
 // ---------------------------------------------------------------------------
 #[derive(Default)]
 pub struct Equalizer {
-    bands: [Biquad; EQ_BANDS],
+    bands: [SvfBand; EQ_BANDS],
     clarity_bq: [Biquad; 3],
     clarity_active: bool,
     solo_bq: Biquad,
     last_solo: Option<u8>,
     was_solo: bool,
+    adaa_u_prev: f64,
+    adaa_f1_prev: f64,
+    adaa_primed: bool,
     dc_x1: f32,
     dc_y1: f32,
 }
 impl Equalizer {
     pub fn configure(&mut self, s: &EqSettings) {
-        for (bq, b) in self.bands.iter_mut().zip(s.bands.iter()) {
-            configure_eq_band(bq, b);
+        for (svf, b) in self.bands.iter_mut().zip(s.bands.iter()) {
+            svf.configure(b);
         }
         if s.clarity_enabled && s.clarity > 0.005 {
             let c = s.clarity.clamp(0.0, 1.0);
@@ -1613,16 +1952,22 @@ impl Equalizer {
         }
     }
     pub fn reset_state(&mut self) {
-        for bq in &mut self.bands {
-            bq.reset_state();
+        for svf in &mut self.bands {
+            svf.reset_state();
         }
         for bq in &mut self.clarity_bq {
             bq.reset_state();
         }
         self.solo_bq.reset_state();
         self.was_solo = false;
+        self.adaa_u_prev = 0.0;
+        self.adaa_f1_prev = 0.0;
+        self.adaa_primed = false;
         self.dc_x1 = 0.0;
         self.dc_y1 = 0.0;
+    }
+    pub fn dyn_offsets(&self) -> [f32; EQ_BANDS] {
+        std::array::from_fn(|i| self.bands[i].dyn_offset_db)
     }
     pub fn response_db(&self, s: &EqSettings, f: f32) -> f32 {
         let mut db: f32 = self
@@ -1630,8 +1975,21 @@ impl Equalizer {
             .iter()
             .zip(s.bands.iter())
             .filter(|(_, b)| b.enabled)
-            .map(|(bq, _)| bq.response_db(f))
+            .map(|(svf, _)| svf.response_db(f))
             .sum();
+        if self.clarity_active {
+            for bq in &self.clarity_bq {
+                db += bq.response_db(f);
+            }
+        }
+        db
+    }
+    #[allow(dead_code)]
+    pub fn response_db_with_dyn(&self, s: &EqSettings, dyn_offsets: &[f32; EQ_BANDS], f: f32) -> f32 {
+        let mut db = 0.0f32;
+        for (i, b) in s.bands.iter().enumerate() {
+            db += band_response_db(b, dyn_offsets[i], f);
+        }
         if self.clarity_active {
             for bq in &self.clarity_bq {
                 db += bq.response_db(f);
@@ -1642,14 +2000,8 @@ impl Equalizer {
     pub fn process(&mut self, block: &mut [f32; BLOCK], s: &EqSettings) {
         let solo_now = s.solo.is_some_and(|i| (i as usize) < EQ_BANDS);
         let pre = if solo_now || self.was_solo { Some(*block) } else { None };
-        for (bq, b) in self.bands.iter_mut().zip(s.bands.iter()) {
-            if !b.enabled || b.gain_db.abs() < 0.01 {
-                bq.reset_state();
-                continue;
-            }
-            for x in block.iter_mut() {
-                *x = bq.process(*x);
-            }
+        for (svf, b) in self.bands.iter_mut().zip(s.bands.iter()) {
+            svf.process_block(block, b);
         }
         // Broadcast Vocal Clarity (de-mud + consonant presence + gentle air)
         if !solo_now && self.clarity_active {
@@ -1659,15 +2011,32 @@ impl Equalizer {
                 *x = self.clarity_bq[2].process(y);
             }
         }
-        // Subtle broadcast Vocal Warmth / tube-tape even+odd harmonic saturation (unity small-signal gain)
+        // Subtle broadcast Vocal Warmth with 1st-order ADAA anti-aliased `tanh` saturation
+        // (0 ms added latency, eliminates metallic aliasing on sibilants while preserving even harmonics)
         if !solo_now && s.warmth_enabled && s.warmth > 0.005 {
-            let w = s.warmth.clamp(0.0, 1.0);
+            let w = s.warmth.clamp(0.0, 1.0) as f64;
             let drive = 1.0 + w * 2.8;
             let bias = 0.14 * w;
             let bias_t = bias.tanh();
             let norm = 1.0 / (drive * (1.0 - bias_t * bias_t));
             for x in block.iter_mut() {
-                let sat = ((*x * drive + bias).tanh() - bias_t) * norm;
+                let xin = if x.is_finite() { *x as f64 } else { 0.0 };
+                let u = xin * drive + bias;
+                let f1 = adaa_tanh_f1(u);
+                let y_adaa = if !self.adaa_primed {
+                    self.adaa_primed = true;
+                    u.tanh()
+                } else {
+                    let du = u - self.adaa_u_prev;
+                    if !du.is_finite() || du.abs() < 1e-5 {
+                        (0.5 * (u + self.adaa_u_prev)).tanh()
+                    } else {
+                        (f1 - self.adaa_f1_prev) / du
+                    }
+                };
+                self.adaa_u_prev = u;
+                self.adaa_f1_prev = f1;
+                let sat = ((y_adaa - bias_t) * norm) as f32;
                 // 1-pole DC blocker (~19 Hz) removes any DC offset from asymmetric 2nd-harmonic saturation
                 let y = sat - self.dc_x1 + 0.9975 * self.dc_y1;
                 self.dc_x1 = sat;
@@ -1675,6 +2044,9 @@ impl Equalizer {
                 *x = self.dc_y1;
             }
         } else {
+            self.adaa_u_prev = 0.0;
+            self.adaa_f1_prev = 0.0;
+            self.adaa_primed = false;
             self.dc_x1 = 0.0;
             self.dc_y1 = 0.0;
         }
@@ -2192,15 +2564,1061 @@ impl Limiter {
 }
 
 // ---------------------------------------------------------------------------
+// Item 17: Speaker-Bleed Acoustic Echo Canceller (PBFDAF / MDF NLMS + DTD + RES)
+// Pure Rust using `fft_in_place`, zero heap allocations on audio path, 0 CPU when off.
+// ---------------------------------------------------------------------------
+const AEC_N: usize = 512;
+const AEC_B: usize = AEC_N / 2; // 256 samples = 5.333 ms @ 48 kHz
+const AEC_K: usize = AEC_N / 2 + 1; // 257 complex frequency bins
+const AEC_M_MAX: usize = 38; // 38 * 5.333 ms = 202.7 ms max echo tail
+const AEC_Q_CAP: usize = 1024;
+
+struct AecFilterBank {
+    x_re: [[f32; AEC_K]; AEC_M_MAX],
+    x_im: [[f32; AEC_K]; AEC_M_MAX],
+    w_re: [[f32; AEC_K]; AEC_M_MAX],
+    w_im: [[f32; AEC_K]; AEC_M_MAX],
+    ref_hop_pow: [f32; AEC_M_MAX],
+    power: [f32; AEC_K],
+    res_gain: [f32; AEC_K],
+    win: [f32; AEC_N],
+    re: [f32; AEC_N],
+    im: [f32; AEC_N],
+    err_re: [f32; AEC_K],
+    err_im: [f32; AEC_K],
+    y_mag2: [f32; AEC_K],
+}
+
+impl Default for AecFilterBank {
+    fn default() -> Self {
+        let win = std::array::from_fn(|n| (std::f32::consts::PI * n as f32 / AEC_N as f32).sin());
+        Self {
+            x_re: [[0.0; AEC_K]; AEC_M_MAX],
+            x_im: [[0.0; AEC_K]; AEC_M_MAX],
+            w_re: [[0.0; AEC_K]; AEC_M_MAX],
+            w_im: [[0.0; AEC_K]; AEC_M_MAX],
+            ref_hop_pow: [0.0; AEC_M_MAX],
+            power: [0.0; AEC_K],
+            res_gain: [1.0; AEC_K],
+            win,
+            re: [0.0; AEC_N],
+            im: [0.0; AEC_N],
+            err_re: [0.0; AEC_K],
+            err_im: [0.0; AEC_K],
+            y_mag2: [0.0; AEC_K],
+        }
+    }
+}
+
+impl AecFilterBank {
+    fn reset(&mut self) {
+        for p in 0..AEC_M_MAX {
+            self.x_re[p].fill(0.0);
+            self.x_im[p].fill(0.0);
+            self.w_re[p].fill(0.0);
+            self.w_im[p].fill(0.0);
+        }
+        self.ref_hop_pow.fill(0.0);
+        self.power.fill(0.0);
+        self.res_gain.fill(1.0);
+        self.re.fill(0.0);
+        self.im.fill(0.0);
+        self.err_re.fill(0.0);
+        self.err_im.fill(0.0);
+        self.y_mag2.fill(0.0);
+    }
+}
+
+/// Partitioned-Block Frequency-Domain Adaptive Filter (PBFDAF / MDF) Acoustic Echo Canceller
+/// with Geigel + energy-ratio Double-Talk Detection and gentle Wiener Residual Echo Suppression.
+pub struct AcousticEchoCanceller {
+    bank: Box<AecFilterBank>,
+    ref_prev: [f32; AEC_B],
+    e_prev: [f32; AEC_B],
+    ola_tail: [f32; AEC_B],
+    mic_q: [f32; AEC_Q_CAP],
+    mic_len: usize,
+    ref_q: [f32; AEC_Q_CAP],
+    ref_len: usize,
+    out_q: [f32; AEC_Q_CAP],
+    out_len: usize,
+    x_head: usize,
+    active_m: usize,
+    hop_count: u32,
+    dtd_hold: u8,
+    dtd_consec: u16,
+    prev_mic_pow: f32,
+    mic_pow_smooth: f32,
+    err_pow_smooth: f32,
+    was_active: bool,
+    pub erle_db: f32,
+}
+
+impl Default for AcousticEchoCanceller {
+    fn default() -> Self {
+        let mut s = Self {
+            bank: Box::default(),
+            ref_prev: [0.0; AEC_B],
+            e_prev: [0.0; AEC_B],
+            ola_tail: [0.0; AEC_B],
+            mic_q: [0.0; AEC_Q_CAP],
+            mic_len: 0,
+            ref_q: [0.0; AEC_Q_CAP],
+            ref_len: 0,
+            out_q: [0.0; AEC_Q_CAP],
+            out_len: AEC_B,
+            x_head: 0,
+            active_m: 23,
+            hop_count: 0,
+            dtd_hold: 0,
+            dtd_consec: 0,
+            prev_mic_pow: 0.0,
+            mic_pow_smooth: 0.0,
+            err_pow_smooth: 0.0,
+            was_active: false,
+            erle_db: 0.0,
+        };
+        s.out_q[..AEC_B].fill(0.0);
+        s
+    }
+}
+
+impl AcousticEchoCanceller {
+    pub fn reset_state(&mut self) {
+        self.bank.reset();
+        self.ref_prev.fill(0.0);
+        self.e_prev.fill(0.0);
+        self.ola_tail.fill(0.0);
+        self.mic_len = 0;
+        self.ref_len = 0;
+        self.out_q[..AEC_B].fill(0.0);
+        self.out_len = AEC_B;
+        self.x_head = 0;
+        self.hop_count = 0;
+        self.dtd_hold = 0;
+        self.dtd_consec = 0;
+        self.prev_mic_pow = 0.0;
+        self.mic_pow_smooth = 0.0;
+        self.err_pow_smooth = 0.0;
+        self.was_active = false;
+        self.erle_db = 0.0;
+    }
+
+    #[inline]
+    fn is_running(&self) -> bool {
+        self.was_active
+    }
+
+    fn process_hop(&mut self, mic_hop: &[f32; AEC_B], ref_hop: &[f32; AEC_B], s: &AecSettings) -> [f32; AEC_B] {
+        let hop_ms = AEC_B as f32 * 1000.0 / SAMPLE_RATE; // 5.3333 ms
+        let m_active = ((s.tail_ms.clamp(60.0, 200.0) / hop_ms).ceil() as usize).clamp(12, AEC_M_MAX);
+        if m_active < self.active_m {
+            for p in m_active..self.active_m {
+                self.bank.w_re[p].fill(0.0);
+                self.bank.w_im[p].fill(0.0);
+            }
+        }
+        self.active_m = m_active;
+
+        let b = &mut *self.bank;
+        let inv_n = 1.0 / AEC_N as f32;
+
+        // 1. Far-end reference 50% overlap-save block FFT: [ref_prev, ref_hop]
+        b.re[..AEC_B].copy_from_slice(&self.ref_prev);
+        b.re[AEC_B..AEC_N].copy_from_slice(ref_hop);
+        b.im.fill(0.0);
+        self.ref_prev = *ref_hop;
+        fft_in_place(&mut b.re, &mut b.im);
+
+        self.x_head = (self.x_head + AEC_M_MAX - 1) % AEC_M_MAX;
+        let head = self.x_head;
+        b.x_re[head].copy_from_slice(&b.re[..AEC_K]);
+        b.x_im[head].copy_from_slice(&b.im[..AEC_K]);
+
+        let mut e_ref = 0.0f32;
+        let mut e_mic = 0.0f32;
+        for i in 0..AEC_B {
+            e_ref += ref_hop[i] * ref_hop[i];
+            e_mic += mic_hop[i] * mic_hop[i];
+        }
+        e_ref /= AEC_B as f32;
+        e_mic /= AEC_B as f32;
+        b.ref_hop_pow[head] = e_ref;
+
+        let mut ref_tail_max = 0.0f32;
+        for p in 0..m_active {
+            let xi = (head + p) % AEC_M_MAX;
+            ref_tail_max = ref_tail_max.max(b.ref_hop_pow[xi]);
+        }
+        let far_active = ref_tail_max > 1e-8;
+
+        // 2. Partitioned frequency-domain echo estimate Y[k] = sum_p W_p[k] * X_{n-p}[k]
+        let mut total_power_sum = 0.0f32;
+        for k in 0..AEC_K {
+            let mut yr = 0.0f32;
+            let mut yi = 0.0f32;
+            let mut px_inst = 0.0f32;
+            for p in 0..m_active {
+                let xi = (head + p) % AEC_M_MAX;
+                let xr = b.x_re[xi][k];
+                let xi_im = b.x_im[xi][k];
+                let wr = b.w_re[p][k];
+                let wi = b.w_im[p][k];
+                yr += wr * xr - wi * xi_im;
+                yi += wr * xi_im + wi * xr;
+                px_inst += xr * xr + xi_im * xi_im;
+            }
+            b.power[k] = b.power[k] * 0.85 + px_inst * 0.15;
+            total_power_sum += b.power[k].max(px_inst);
+            b.re[k] = yr;
+            b.im[k] = yi;
+            b.y_mag2[k] = yr * yr + yi * yi;
+        }
+        for k in 1..AEC_B {
+            b.re[AEC_N - k] = b.re[k];
+            b.im[AEC_N - k] = -b.im[k];
+        }
+        b.im[0] = 0.0;
+        b.im[AEC_B] = 0.0;
+
+        // Inverse FFT of Y[k] -> take valid second half [AEC_B..AEC_N]
+        for v in &mut b.im {
+            *v = -*v;
+        }
+        fft_in_place(&mut b.re, &mut b.im);
+
+        let mut y_hat = [0.0f32; AEC_B];
+        let mut e_lin = [0.0f32; AEC_B];
+        let mut e_y = 0.0f32;
+        let mut e_err = 0.0f32;
+        let mut dot_my = 0.0f32;
+        for i in 0..AEC_B {
+            let yh = b.re[AEC_B + i] * inv_n;
+            let yh = if yh.is_finite() { yh } else { 0.0 };
+            y_hat[i] = yh;
+            let err = mic_hop[i] - yh;
+            e_lin[i] = err;
+            e_y += yh * yh;
+            e_err += err * err;
+            dot_my += mic_hop[i] * yh;
+        }
+        e_y /= AEC_B as f32;
+        e_err /= AEC_B as f32;
+        dot_my /= AEC_B as f32;
+
+        // 3. Double-Talk Detector (DTD): Geigel energy bound + converged excess-error / correlation check
+        let geigel_dtd = far_active && e_mic > 2.4 * ref_tail_max && e_mic > 1e-6;
+        let corr = if e_mic > 1e-10 && e_y > 1e-10 {
+            (dot_my / (e_mic * e_y).sqrt()).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let model_dtd = far_active
+            && self.erle_db > 3.5
+            && e_y > 1e-7
+            && e_err > 1e-6
+            && (e_err > 0.38 * e_y || corr < 0.72);
+        let raw_dtd = geigel_dtd || model_dtd;
+        if raw_dtd {
+            self.dtd_hold = 4; // ~21 ms hold
+            self.dtd_consec = self.dtd_consec.saturating_add(1);
+        } else {
+            self.dtd_hold = self.dtd_hold.saturating_sub(1);
+            self.dtd_consec = 0;
+        }
+        // Allow slow re-convergence if a genuine acoustic path change persists > 1.2 s without Geigel overload
+        let dtd = (self.dtd_hold > 0) && !(self.dtd_consec > 225 && !geigel_dtd && e_mic <= 1.6 * ref_tail_max);
+
+        // 4. Frequency-domain NLMS weight update + exact overlap-save gradient constraint
+        let strength = s.strength.clamp(0.0, 1.0);
+        if far_active && !dtd && strength > 0.005 {
+            // Zero-pad first half of error block for alias-free overlap-save gradient
+            b.re[..AEC_B].fill(0.0);
+            b.re[AEC_B..AEC_N].copy_from_slice(&e_lin);
+            b.im.fill(0.0);
+            fft_in_place(&mut b.re, &mut b.im);
+            b.err_re.copy_from_slice(&b.re[..AEC_K]);
+            b.err_im.copy_from_slice(&b.im[..AEC_K]);
+
+            let mu = 0.25 + 0.30 * strength; // 0.25..=0.55
+            let mean_p = total_power_sum / AEC_K as f32;
+            let reg = (mean_p * 0.008).max(1e-4);
+
+            // Compute per-bin normalized step `mu / (P[k] + reg)` and update active partitions
+            let mut diverged = false;
+            for p in 0..m_active {
+                let xi = (head + p) % AEC_M_MAX;
+                for k in 0..AEC_K {
+                    let xr = b.x_re[xi][k];
+                    let xi_im = b.x_im[xi][k];
+                    let er = b.err_re[k];
+                    let ei = b.err_im[k];
+                    let step = mu / (b.power[k] + reg);
+                    // conj(X) * E = (xr*er + xi*ei) + j*(xr*ei - xi*er)
+                    let dw_r = step * (xr * er + xi_im * ei);
+                    let dw_i = step * (xr * ei - xi_im * er);
+                    let nr = b.w_re[p][k] + dw_r;
+                    let ni = b.w_im[p][k] + dw_i;
+                    if !nr.is_finite() || !ni.is_finite() || nr.abs() > 64.0 || ni.abs() > 64.0 {
+                        diverged = true;
+                        break;
+                    }
+                    b.w_re[p][k] = nr;
+                    b.w_im[p][k] = ni;
+                }
+                if diverged {
+                    break;
+                }
+                // Gradient constraint: project W_p onto causal [0..AEC_B] time-domain support
+                // (zero-padding second half [AEC_B..AEC_N] so linear convolution stays alias-free).
+                // Constrain alternating halves each hop (stride 2) + always p==0 for low CPU & exact causality.
+                if p == 0 || ((p as u32 + self.hop_count) & 1) == 0 {
+                    b.re[..AEC_K].copy_from_slice(&b.w_re[p]);
+                    b.im[..AEC_K].copy_from_slice(&b.w_im[p]);
+                    b.im[0] = 0.0;
+                    b.im[AEC_B] = 0.0;
+                    for k in 1..AEC_B {
+                        b.re[AEC_N - k] = b.re[k];
+                        b.im[AEC_N - k] = -b.im[k];
+                    }
+                    for v in &mut b.im {
+                        *v = -*v;
+                    }
+                    fft_in_place(&mut b.re, &mut b.im);
+                    for v in &mut b.re[..AEC_B] {
+                        *v *= inv_n;
+                    }
+                    b.re[AEC_B..AEC_N].fill(0.0);
+                    b.im.fill(0.0);
+                    fft_in_place(&mut b.re, &mut b.im);
+                    b.w_re[p].copy_from_slice(&b.re[..AEC_K]);
+                    b.w_im[p].copy_from_slice(&b.im[..AEC_K]);
+                }
+            }
+            if diverged {
+                self.reset_state();
+                return *mic_hop;
+            }
+        }
+        self.hop_count = self.hop_count.wrapping_add(1);
+
+        // 5. Residual Echo Suppressor (RES): gentle sine-windowed 50% OLA Wiener post-filter
+        let res_eff = s.residual_suppression.clamp(0.0, 1.0) * strength;
+        for i in 0..AEC_B {
+            b.re[i] = self.e_prev[i] * b.win[i];
+            b.re[AEC_B + i] = e_lin[i] * b.win[AEC_B + i];
+        }
+        self.e_prev = e_lin;
+        b.im.fill(0.0);
+        fft_in_place(&mut b.re, &mut b.im);
+
+        let mut raw_g = [1.0f32; AEC_K];
+        if far_active && res_eff > 0.005 {
+            // During double-talk, protect near-end voice heavily (gentle floor & low subtraction)
+            let alpha = if dtd { 0.12 * res_eff } else { (0.20 + 0.85 * res_eff) * 0.5 };
+            let floor_db = if dtd {
+                -(2.5 * res_eff)
+            } else {
+                -(3.0 + 15.0 * res_eff)
+            };
+            let res_floor = db_to_lin(floor_db);
+            for (k, rg) in raw_g.iter_mut().enumerate() {
+                if k == 0 {
+                    *rg = 1.0;
+                    continue;
+                }
+                let p_err = b.re[k] * b.re[k] + b.im[k] * b.im[k];
+                // Sine window halves power relative to rectangular overlap-save Y[k]
+                let p_echo = b.y_mag2[k] * 0.5 * alpha;
+                let g = ((p_err - p_echo).max(0.0) / (p_err + 1e-12)).sqrt().clamp(res_floor, 1.0);
+                *rg = g;
+            }
+        }
+        for k in 0..AEC_K {
+            let prev = raw_g[k.saturating_sub(1)];
+            let next = raw_g[(k + 1).min(AEC_K - 1)];
+            let fs = 0.2 * prev + 0.6 * raw_g[k] + 0.2 * next;
+            let sm = if fs < b.res_gain[k] { 0.55 } else { 0.45 };
+            b.res_gain[k] = b.res_gain[k] * (1.0 - sm) + fs * sm;
+            let g = b.res_gain[k];
+            b.re[k] *= g;
+            b.im[k] *= g;
+            if k > 0 && k < AEC_B {
+                b.re[AEC_N - k] *= g;
+                b.im[AEC_N - k] *= g;
+            }
+        }
+        for v in &mut b.im {
+            *v = -*v;
+        }
+        fft_in_place(&mut b.re, &mut b.im);
+        let mut out_hop = [0.0f32; AEC_B];
+        let mut e_out = 0.0f32;
+        for i in 0..AEC_B {
+            let y = self.ola_tail[i] + b.re[i] * inv_n * b.win[i];
+            let y = if y.is_finite() { y } else { 0.0 };
+            out_hop[i] = y;
+            e_out += y * y;
+            self.ola_tail[i] = b.re[AEC_B + i] * inv_n * b.win[AEC_B + i];
+        }
+        e_out /= AEC_B as f32;
+
+        // 6. Live smoothed ERLE meter (0.0..=30.0 dB during active far-end, decays smoothly to 0 in silence)
+        let aligned_mic = self.prev_mic_pow;
+        self.prev_mic_pow = e_mic;
+        if far_active && !dtd && aligned_mic > 1e-8 {
+            self.mic_pow_smooth = self.mic_pow_smooth * 0.85 + aligned_mic * 0.15;
+            let eff_err = e_out.min(e_err);
+            self.err_pow_smooth = self.err_pow_smooth * 0.85 + eff_err * 0.15;
+            let erle_inst = (10.0 * ((self.mic_pow_smooth + 1e-12) / (self.err_pow_smooth + 1e-12)).log10())
+                .clamp(0.0, 30.0);
+            self.erle_db = self.erle_db * 0.82 + erle_inst * 0.18;
+        } else if !far_active {
+            self.erle_db *= 0.90;
+            if self.erle_db < 0.05 {
+                self.erle_db = 0.0;
+            }
+        }
+
+        out_hop
+    }
+
+    pub fn process(&mut self, block: &mut [f32; BLOCK], ref_block: &[f32; BLOCK], s: &AecSettings) {
+        let active = s.enabled && s.strength > 0.005;
+        let fade_out = self.was_active && !active;
+        if !active && !fade_out {
+            self.erle_db = 0.0;
+            return;
+        }
+        let fade_in = !self.was_active && active;
+        let dry = if fade_in || fade_out { Some(*block) } else { None };
+        self.was_active = active;
+
+        // Scrub non-finite samples so NaN/Inf can never poison the adaptive filter
+        let mut clean_mic = [0.0f32; BLOCK];
+        let mut clean_ref = [0.0f32; BLOCK];
+        let mut had_non_finite = false;
+        for i in 0..BLOCK {
+            if block[i].is_finite() {
+                clean_mic[i] = block[i];
+            } else {
+                had_non_finite = true;
+            }
+            if ref_block[i].is_finite() {
+                clean_ref[i] = ref_block[i];
+            } else {
+                had_non_finite = true;
+            }
+        }
+        if had_non_finite {
+            self.reset_state();
+            self.was_active = active;
+        }
+
+        // Append BLOCK (480) samples to fixed-capacity queues (zero heap allocation!)
+        if self.mic_len + BLOCK > AEC_Q_CAP || self.ref_len + BLOCK > AEC_Q_CAP {
+            self.reset_state();
+            self.was_active = active;
+        }
+        self.mic_q[self.mic_len..self.mic_len + BLOCK].copy_from_slice(&clean_mic);
+        self.mic_len += BLOCK;
+        self.ref_q[self.ref_len..self.ref_len + BLOCK].copy_from_slice(&clean_ref);
+        self.ref_len += BLOCK;
+
+        while self.mic_len >= AEC_B && self.ref_len >= AEC_B {
+            let mut m_hop = [0.0f32; AEC_B];
+            let mut r_hop = [0.0f32; AEC_B];
+            m_hop.copy_from_slice(&self.mic_q[..AEC_B]);
+            r_hop.copy_from_slice(&self.ref_q[..AEC_B]);
+            self.mic_q.copy_within(AEC_B..self.mic_len, 0);
+            self.mic_len -= AEC_B;
+            self.ref_q.copy_within(AEC_B..self.ref_len, 0);
+            self.ref_len -= AEC_B;
+
+            let y_hop = self.process_hop(&m_hop, &r_hop, s);
+            if self.out_len + AEC_B <= AEC_Q_CAP {
+                self.out_q[self.out_len..self.out_len + AEC_B].copy_from_slice(&y_hop);
+                self.out_len += AEC_B;
+            }
+        }
+
+        if self.out_len >= BLOCK {
+            block.copy_from_slice(&self.out_q[..BLOCK]);
+            self.out_q.copy_within(BLOCK..self.out_len, 0);
+            self.out_len -= BLOCK;
+        }
+
+        if let Some(d) = dry {
+            let wet = *block;
+            if fade_in {
+                crossfade(block, &d, &wet);
+            } else {
+                crossfade(block, &wet, &d);
+                self.reset_state();
+            }
+        }
+    }
+
+    /// Click-free fade-out when AEC reference disappears or AEC is toggled off without a reference block.
+    fn disable_or_fade_out(&mut self, block: &mut [f32; BLOCK]) {
+        if !self.was_active {
+            self.erle_db = 0.0;
+            return;
+        }
+        let silent_ref = [0.0f32; BLOCK];
+        let off = AecSettings { enabled: false, ..Default::default() };
+        self.process(block, &silent_ref, &off);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Item 18: Background-Voice / Roommate Rejection (Voiceprint Enrollment & Real-Time Gate)
+// 0 ms added latency (causal 25 ms rolling analysis buffer), zero external deps.
+// ---------------------------------------------------------------------------
+const VP_FFT_N: usize = 1024; // 21.3 ms @ 48 kHz (46.875 Hz/bin)
+const VP_HIST_N: usize = 1200; // 25.0 ms @ 48 kHz -> 300 samples @ 12 kHz for YIN F0 (70..380 Hz)
+const VP_BANDS: usize = 16;
+
+struct VpFeatures {
+    bands: [f32; VP_BANDS],
+    f0_hz: Option<f32>,
+    prox_db: f32,
+    prox_valid: bool,
+    rms_db: f32,
+}
+
+/// Precomputed 16-band log-spaced triangular filterbank across `120..=7500 Hz` for a 1024-pt FFT.
+struct VpFilterbank {
+    win: [f32; VP_FFT_N],
+    band_lo: [usize; VP_BANDS],
+    band_hi: [usize; VP_BANDS],
+    band_center_bin: [f32; VP_BANDS],
+    band_lo_bin: [f32; VP_BANDS],
+    band_hi_bin: [f32; VP_BANDS],
+}
+
+impl Default for VpFilterbank {
+    fn default() -> Self {
+        let win = std::array::from_fn(|i| {
+            0.5 * (1.0 - (std::f32::consts::TAU * i as f32 / (VP_FFT_N - 1) as f32).cos())
+        });
+        let bin_hz = SAMPLE_RATE / VP_FFT_N as f32;
+        let f_lo = 120.0f32;
+        let f_hi = 7500.0f32;
+        let ratio = (f_hi / f_lo).powf(1.0 / (VP_BANDS + 1) as f32);
+        let mut edges = [0.0f32; VP_BANDS + 2];
+        for (i, e) in edges.iter_mut().enumerate() {
+            *e = f_lo * ratio.powi(i as i32);
+        }
+        let mut band_lo = [0usize; VP_BANDS];
+        let mut band_hi = [0usize; VP_BANDS];
+        let mut band_center_bin = [0.0f32; VP_BANDS];
+        let mut band_lo_bin = [0.0f32; VP_BANDS];
+        let mut band_hi_bin = [0.0f32; VP_BANDS];
+        for b in 0..VP_BANDS {
+            let lo_b = edges[b] / bin_hz;
+            let ctr_b = edges[b + 1] / bin_hz;
+            let hi_b = edges[b + 2] / bin_hz;
+            band_lo_bin[b] = lo_b;
+            band_center_bin[b] = ctr_b;
+            band_hi_bin[b] = hi_b;
+            band_lo[b] = (lo_b.floor() as usize).clamp(1, VP_FFT_N / 2 - 1);
+            band_hi[b] = (hi_b.ceil() as usize).clamp(band_lo[b], VP_FFT_N / 2 - 1);
+        }
+        Self { win, band_lo, band_hi, band_center_bin, band_lo_bin, band_hi_bin }
+    }
+}
+
+/// Fast 4x-decimated (12 kHz) YIN CMND fundamental pitch detector across `70..=380 Hz`.
+fn vp_detect_f0(hist_48k: &[f32; VP_HIST_N]) -> Option<f32> {
+    const DS_N: usize = VP_HIST_N / 4; // 300 samples @ 12 kHz
+    const W: usize = 120; // 10 ms @ 12 kHz
+    const TAU_MIN: usize = 31; // 12000 / 31 = 387 Hz
+    const TAU_MAX: usize = 171; // 12000 / 171 = 70.2 Hz
+    const BASE: usize = DS_N - W; // 180 >= TAU_MAX
+
+    let mut ds = [0.0f32; DS_N];
+    let mut mean = 0.0f32;
+    for (i, slot) in ds.iter_mut().enumerate() {
+        let j = i * 4;
+        let v = 0.25 * (hist_48k[j] + hist_48k[j + 1] + hist_48k[j + 2] + hist_48k[j + 3]);
+        *slot = v;
+        mean += v;
+    }
+    mean /= DS_N as f32;
+    let mut energy = 0.0f32;
+    for slot in &mut ds {
+        *slot -= mean;
+        energy += *slot * *slot;
+    }
+    if energy < 1e-7 {
+        return None;
+    }
+
+    let mut cmnd = [1.0f32; TAU_MAX + 1];
+    let mut running_sum = 0.0f32;
+    for tau in 1..=TAU_MAX {
+        let mut diff_sq = 0.0f32;
+        for j in 0..W {
+            let d = ds[BASE + j] - ds[BASE + j - tau];
+            diff_sq += d * d;
+        }
+        running_sum += diff_sq;
+        cmnd[tau] = if running_sum > 1e-12 {
+            diff_sq * (tau as f32) / running_sum
+        } else {
+            1.0
+        };
+    }
+
+    // YIN absolute-threshold search: pick FIRST local dip below 0.20 (avoids octave halving)
+    let mut best_tau = 0usize;
+    let mut tau = TAU_MIN;
+    while tau <= TAU_MAX {
+        if cmnd[tau] < 0.20 {
+            while tau < TAU_MAX && cmnd[tau + 1] < cmnd[tau] {
+                tau += 1;
+            }
+            best_tau = tau;
+            break;
+        }
+        tau += 1;
+    }
+    if best_tau == 0 {
+        let mut min_val = 0.24f32;
+        for (t, &v) in cmnd.iter().enumerate().take(TAU_MAX + 1).skip(TAU_MIN) {
+            if v < min_val {
+                min_val = v;
+                best_tau = t;
+            }
+        }
+    }
+    if best_tau == 0 {
+        return None;
+    }
+
+    // Parabolic interpolation around best_tau for < 0.5 Hz resolution
+    let tau_exact = if best_tau > TAU_MIN && best_tau < TAU_MAX {
+        let y0 = cmnd[best_tau - 1];
+        let y1 = cmnd[best_tau];
+        let y2 = cmnd[best_tau + 1];
+        let denom = y0 - 2.0 * y1 + y2;
+        let delta = if denom.abs() > 1e-12 {
+            (0.5 * (y0 - y2) / denom).clamp(-0.5, 0.5)
+        } else {
+            0.0
+        };
+        best_tau as f32 + delta
+    } else {
+        best_tau as f32
+    };
+    let f0 = 12_000.0 / tau_exact;
+    (70.0..=380.0).contains(&f0).then_some(f0)
+}
+
+/// Extract 16-band mean-normalized log spectral envelope, YIN pitch `F0`, proximity ratio, and RMS
+/// from the causal 1200-sample rolling buffer (`hist[VP_HIST_N - BLOCK..]` is the latest 10 ms hop).
+fn vp_extract_features(
+    fb: &VpFilterbank,
+    hist: &[f32; VP_HIST_N],
+    re: &mut [f32; VP_FFT_N],
+    im: &mut [f32; VP_FFT_N],
+) -> VpFeatures {
+    // 1. RMS of the newest 10 ms hop (480 samples)
+    let hop = &hist[VP_HIST_N - BLOCK..];
+    let hop_dc = hop.iter().copied().sum::<f32>() / BLOCK as f32;
+    let hop_sq = hop.iter().map(|&x| { let d = x - hop_dc; d * d }).sum::<f32>();
+    let rms_db = lin_to_db((hop_sq / BLOCK as f32).sqrt());
+
+    // 2. 1024-pt Hann-windowed FFT on the newest 1024 samples
+    let slice = &hist[VP_HIST_N - VP_FFT_N..];
+    let dc = slice.iter().copied().sum::<f32>() / VP_FFT_N as f32;
+    for i in 0..VP_FFT_N {
+        re[i] = (slice[i] - dc) * fb.win[i];
+        im[i] = 0.0;
+    }
+    fft_in_place(re, im);
+
+    // 3. 16-band triangular log-energy spectral envelope (mean-normalized per frame for loudness invariance)
+    let mut raw_db = [0.0f32; VP_BANDS];
+    let mut sum_db = 0.0f32;
+    for b in 0..VP_BANDS {
+        let lo = fb.band_lo[b];
+        let hi = fb.band_hi[b];
+        let lo_f = fb.band_lo_bin[b];
+        let ctr_f = fb.band_center_bin[b];
+        let hi_f = fb.band_hi_bin[b];
+        let mut pow = 0.0f32;
+        let mut w_sum = 0.0f32;
+        for k in lo..=hi {
+            let kf = k as f32;
+            let w = if kf <= ctr_f {
+                ((kf - lo_f) / (ctr_f - lo_f).max(1e-3)).clamp(0.0, 1.0)
+            } else {
+                ((hi_f - kf) / (hi_f - ctr_f).max(1e-3)).clamp(0.0, 1.0)
+            };
+            if w > 0.0 {
+                pow += w * (re[k] * re[k] + im[k] * im[k]);
+                w_sum += w;
+            }
+        }
+        // Fallback to nearest bin if triangle missed integer bins
+        if w_sum <= 1e-4 {
+            let k = (ctr_f.round() as usize).clamp(1, VP_FFT_N / 2 - 1);
+            pow = re[k] * re[k] + im[k] * im[k];
+            w_sum = 1.0;
+        }
+        let db = 10.0 * (pow / w_sum + 1e-12).log10();
+        raw_db[b] = db;
+        sum_db += db;
+    }
+    let mean_db = sum_db / VP_BANDS as f32;
+    let mut bands = [0.0f32; VP_BANDS];
+    for b in 0..VP_BANDS {
+        bands[b] = (raw_db[b] - mean_db).clamp(-60.0, 60.0);
+    }
+
+    // 4. Near-field proximity ratio: 100..=260 Hz vs 600..=2400 Hz
+    let bin_hz = SAMPLE_RATE / VP_FFT_N as f32;
+    let p_lo0 = ((100.0 / bin_hz).floor() as usize).max(1);
+    let p_lo1 = ((260.0 / bin_hz).ceil() as usize).min(VP_FFT_N / 2 - 1);
+    let p_mid0 = ((600.0 / bin_hz).floor() as usize).max(1);
+    let p_mid1 = ((2400.0 / bin_hz).ceil() as usize).min(VP_FFT_N / 2 - 1);
+    let mut e_low = 0.0f32;
+    for k in p_lo0..=p_lo1 {
+        e_low += re[k] * re[k] + im[k] * im[k];
+    }
+    let mut e_mid = 0.0f32;
+    for k in p_mid0..=p_mid1 {
+        e_mid += re[k] * re[k] + im[k] * im[k];
+    }
+    let prox_valid = e_mid > 1e-6;
+    let prox_db = (10.0 * ((e_low + 1e-12) / (e_mid + 1e-12)).log10()).clamp(-30.0, 30.0);
+
+    // 5. YIN fundamental pitch F0 (70..=380 Hz)
+    let f0_hz = vp_detect_f0(hist);
+
+    VpFeatures { bands, f0_hz, prox_db, prox_valid, rms_db }
+}
+
+/// Enroll a target-speaker `VoiceprintProfile` from a 6–15 s 48 kHz mono voice recording.
+/// Strips DC offset, skips silent/non-speech frames, and extracts 16-band mean-normalized timbre
+/// statistics, YIN fundamental pitch (`F0`), near-field proximity ratio, and active speech RMS.
+#[allow(dead_code)]
+pub fn enroll_voiceprint(samples_48k: &[f32]) -> Result<VoiceprintProfile, String> {
+    if samples_48k.len() < VP_HIST_N + BLOCK {
+        return Err("Recording too short — speak clearly for at least 6 seconds to enroll your voiceprint.".into());
+    }
+    // DC-block a clean working copy so USB ADC DC offsets never skew RMS or proximity
+    let mut clean = vec![0.0f32; samples_48k.len()];
+    let mut dc = DcBlocker::default();
+    let mut idx = 0usize;
+    while idx + BLOCK <= samples_48k.len() {
+        let mut blk = [0.0f32; BLOCK];
+        blk.copy_from_slice(&samples_48k[idx..idx + BLOCK]);
+        dc.process_block(&mut blk);
+        clean[idx..idx + BLOCK].copy_from_slice(&blk);
+        idx += BLOCK;
+    }
+    if idx < samples_48k.len() {
+        let rem = samples_48k.len() - idx;
+        let mut blk = [0.0f32; BLOCK];
+        blk[..rem].copy_from_slice(&samples_48k[idx..]);
+        dc.process_block(&mut blk);
+        clean[idx..].copy_from_slice(&blk[..rem]);
+    }
+
+    // Pass 1: measure hop RMS distribution to set an adaptive speech activity gate
+    let mut all_rms: Vec<f32> = Vec::new();
+    let mut pos = VP_HIST_N;
+    while pos <= clean.len() {
+        let hop = &clean[pos - BLOCK..pos];
+        let sq = hop.iter().map(|&x| x * x).sum::<f32>();
+        let db = lin_to_db((sq / BLOCK as f32).sqrt());
+        if db > -65.0 {
+            all_rms.push(db);
+        }
+        pos += BLOCK;
+    }
+    all_rms.sort_by(|a, b| a.total_cmp(b));
+    let p85_rms = if all_rms.is_empty() { -60.0 } else { percentile_sorted(&all_rms, 85, 100) };
+    let gate_db = (p85_rms - 18.0).max(-48.0);
+
+    // Pass 2: extract features on every active speech frame using the exact real-time window geometry
+    let fb = VpFilterbank::default();
+    let mut re = [0.0f32; VP_FFT_N];
+    let mut im = [0.0f32; VP_FFT_N];
+    let mut hist = [0.0f32; VP_HIST_N];
+
+    let mut band_sum = [0.0f64; VP_BANDS];
+    let mut band_sq = [0.0f64; VP_BANDS];
+    let mut f0_vals: Vec<f32> = Vec::new();
+    let mut prox_vals: Vec<f32> = Vec::new();
+    let mut rms_vals: Vec<f32> = Vec::new();
+    let mut active_frames = 0u32;
+
+    let mut pos = VP_HIST_N;
+    while pos <= clean.len() {
+        hist.copy_from_slice(&clean[pos - VP_HIST_N..pos]);
+        let feat = vp_extract_features(&fb, &hist, &mut re, &mut im);
+        if feat.rms_db >= gate_db {
+            active_frames += 1;
+            rms_vals.push(feat.rms_db);
+            for b in 0..VP_BANDS {
+                let v = feat.bands[b] as f64;
+                band_sum[b] += v;
+                band_sq[b] += v * v;
+            }
+            if let Some(f0) = feat.f0_hz {
+                f0_vals.push(f0);
+            }
+            if feat.prox_valid {
+                prox_vals.push(feat.prox_db);
+            }
+        }
+        pos += BLOCK;
+    }
+
+    if active_frames < 30 {
+        return Err(format!(
+            "Not enough clear speech detected ({active_frames} frames, need at least 30) — speak clearly for 6–15 seconds."
+        ));
+    }
+
+    let nf = active_frames as f64;
+    let mut band_mean = [0.0f32; VP_BANDS];
+    let mut band_std = [1.0f32; VP_BANDS];
+    for b in 0..VP_BANDS {
+        let m = band_sum[b] / nf;
+        let var = (band_sq[b] / nf - m * m).max(0.0);
+        band_mean[b] = m as f32;
+        band_std[b] = (var.sqrt() as f32).clamp(0.5, 50.0);
+    }
+
+    // Robust trimmed mean & std for F0 (discards stray top/bottom 10% octave glitches)
+    let (f0_mean_hz, f0_std_hz, f0_valid) = if f0_vals.len() >= 10 {
+        f0_vals.sort_by(|a, b| a.total_cmp(b));
+        let trim = f0_vals.len() / 10;
+        let core = &f0_vals[trim..f0_vals.len() - trim];
+        let n = core.len() as f64;
+        let m = core.iter().map(|&v| v as f64).sum::<f64>() / n;
+        let var = core.iter().map(|&v| { let d = v as f64 - m; d * d }).sum::<f64>() / n;
+        ((m as f32).clamp(65.0, 400.0), (var.sqrt() as f32).clamp(8.0, 150.0), true)
+    } else {
+        (140.0, 35.0, false)
+    };
+
+    let (prox_mean_db, prox_std_db) = if prox_vals.len() >= 5 {
+        let n = prox_vals.len() as f64;
+        let m = prox_vals.iter().map(|&v| v as f64).sum::<f64>() / n;
+        let var = prox_vals.iter().map(|&v| { let d = v as f64 - m; d * d }).sum::<f64>() / n;
+        ((m as f32).clamp(-30.0, 30.0), (var.sqrt() as f32).clamp(1.5, 20.0))
+    } else {
+        (0.0, 6.0)
+    };
+
+    rms_vals.sort_by(|a, b| a.total_cmp(b));
+    let speech_rms_db = percentile_sorted(&rms_vals, 70, 100).clamp(-60.0, -3.0);
+
+    let mut profile = VoiceprintProfile {
+        band_mean,
+        band_std,
+        f0_mean_hz,
+        f0_std_hz,
+        f0_valid,
+        prox_mean_db,
+        prox_std_db,
+        speech_rms_db,
+        enrolled_frames: active_frames,
+    };
+    profile.sanitize();
+    Ok(profile)
+}
+
+/// Real-time 0 ms-latency target-speaker voiceprint gate that passes the enrolled speaker
+/// while smoothly attenuating off-axis / different-voice roommates & background speakers.
+pub struct VoiceprintGate {
+    profile: Option<VoiceprintProfile>,
+    fb: Box<VpFilterbank>,
+    hist: [f32; VP_HIST_N],
+    re: [f32; VP_FFT_N],
+    im: [f32; VP_FFT_N],
+    match_smooth: f32,
+    hold_blocks: u16,
+    gain_lin: f32,
+    was_active: bool,
+    pub match_prob: f32,
+    pub reduction_db: f32,
+}
+
+impl Default for VoiceprintGate {
+    fn default() -> Self {
+        Self {
+            profile: None,
+            fb: Box::default(),
+            hist: [0.0; VP_HIST_N],
+            re: [0.0; VP_FFT_N],
+            im: [0.0; VP_FFT_N],
+            match_smooth: 0.0,
+            hold_blocks: 0,
+            gain_lin: 1.0,
+            was_active: false,
+            match_prob: 0.0,
+            reduction_db: 0.0,
+        }
+    }
+}
+
+impl VoiceprintGate {
+    pub fn set_profile(&mut self, profile: Option<VoiceprintProfile>) {
+        self.profile = profile.map(|mut p| {
+            p.sanitize();
+            p
+        });
+        self.reset_state();
+    }
+
+    pub fn reset_state(&mut self) {
+        self.hist.fill(0.0);
+        self.match_smooth = 0.0;
+        self.hold_blocks = 0;
+        self.gain_lin = 1.0;
+        self.was_active = false;
+        self.match_prob = 0.0;
+        self.reduction_db = 0.0;
+    }
+
+    pub fn process(&mut self, block: &mut [f32; BLOCK], s: &VoiceprintSettings, vad_opt: Option<f32>) {
+        let active = s.enabled && self.profile.as_ref().is_some_and(VoiceprintProfile::is_valid);
+        if !active {
+            if self.was_active {
+                // Smoothly release back to unity across one block on disable
+                let g0 = self.gain_lin;
+                let inv = 1.0 / BLOCK as f32;
+                for (i, x) in block.iter_mut().enumerate() {
+                    let g = g0 + (1.0 - g0) * (i as f32 * inv);
+                    *x *= g;
+                }
+                self.reset_state();
+            } else {
+                self.match_prob = 0.0;
+                self.reduction_db = 0.0;
+            }
+            return;
+        }
+
+        let prof = match self.profile.as_ref() {
+            Some(p) => p,
+            None => return,
+        };
+        if !self.was_active {
+            // Start cleanly at floor on fresh enable so an ongoing background voice isn't burst-passed
+            self.was_active = true;
+            self.gain_lin = db_to_lin(s.floor_db.clamp(-48.0, -6.0));
+        }
+
+        // Shift causal 25 ms rolling history buffer (0 ms audio latency)
+        self.hist.copy_within(BLOCK.., 0);
+        self.hist[VP_HIST_N - BLOCK..].copy_from_slice(block);
+
+        let feat = vp_extract_features(&self.fb, &self.hist, &mut self.re, &mut self.im);
+        let speech_present = vad_opt.is_some_and(|v| v >= 0.25) || feat.rms_db > -52.0;
+
+        if speech_present {
+            // 1. 16-band variance-weighted timbre similarity
+            let mut sum_z2 = 0.0f32;
+            for b in 0..VP_BANDS {
+                let diff = feat.bands[b] - prof.band_mean[b];
+                let sig = prof.band_std[b].max(2.5);
+                let z = diff / sig;
+                sum_z2 += z * z;
+            }
+            let d_timbre = (sum_z2 / VP_BANDS as f32).sqrt();
+            let s_timbre = (-0.35 * d_timbre * d_timbre).exp();
+
+            // 2. Near-field proximity & relative level penalty (asymmetric: closer/louder is never penalized)
+            let s_prox = if feat.prox_valid {
+                let prox_drop = (prof.prox_mean_db - feat.prox_db - 1.5).max(0.0);
+                let prox_sig = prof.prox_std_db.max(3.5);
+                let z_prox = prox_drop / prox_sig;
+                (-0.25 * z_prox * z_prox).exp()
+            } else {
+                1.0
+            };
+            let lvl_drop = (prof.speech_rms_db - feat.rms_db - 8.0).max(0.0);
+            let s_lvl = (-0.015 * lvl_drop * lvl_drop).exp();
+            let s_space = (s_prox * s_lvl).clamp(1e-4, 1.0);
+
+            // 3. Pitch F0 similarity (when voiced & enrolled profile has valid F0)
+            let raw_match = if let Some(f0) = feat.f0_hz.filter(|_| prof.f0_valid) {
+                let f0_sig = prof.f0_std_hz.max(18.0);
+                let z_f0 = (f0 - prof.f0_mean_hz).abs() / f0_sig;
+                let s_f0 = (-0.28 * z_f0 * z_f0).exp().clamp(1e-4, 1.0);
+                (s_timbre.max(1e-4).powf(0.45) * s_f0.powf(0.35) * s_space.powf(0.20)).clamp(0.0, 1.0)
+            } else {
+                (s_timbre.max(1e-4).powf(0.68) * s_space.powf(0.32)).clamp(0.0, 1.0)
+            };
+
+            let alpha = if raw_match > self.match_smooth { 0.65 } else { 0.30 };
+            self.match_smooth = self.match_smooth * (1.0 - alpha) + raw_match * alpha;
+        } else {
+            self.match_smooth *= 0.85;
+            if self.match_smooth < 1e-4 {
+                self.match_smooth = 0.0;
+            }
+        }
+
+        // Asymmetric hysteresis + 240 ms hold (24 blocks) so unvoiced consonants (s/t/f/k) are never chopped
+        const VP_HOLD_BLOCKS: u16 = 24; // 240 ms @ 10 ms/block
+        let thresh = 0.22 + s.strictness.clamp(0.0, 1.0) * 0.50; // 0.22..=0.72
+        let keep_thresh = (thresh - 0.10).max(0.12);
+        let floor_lin = db_to_lin(s.floor_db.clamp(-48.0, -6.0));
+
+        let gate_open = if speech_present && self.match_smooth >= thresh {
+            self.hold_blocks = VP_HOLD_BLOCKS;
+            true
+        } else if self.hold_blocks > 0 {
+            if speech_present && self.match_smooth >= keep_thresh {
+                self.hold_blocks = VP_HOLD_BLOCKS;
+            } else {
+                self.hold_blocks -= 1;
+            }
+            true
+        } else {
+            false
+        };
+
+        let target_gain = if gate_open { 1.0 } else { floor_lin };
+        let att = coef(15.0);
+        let rel = coef(180.0);
+        let mut g = self.gain_lin;
+        for x in block.iter_mut() {
+            let c = if target_gain > g { att } else { rel };
+            g = target_gain + (g - target_gain) * c;
+            *x *= g;
+        }
+        self.gain_lin = g.clamp(floor_lin, 1.0);
+        self.match_prob = if speech_present {
+            self.match_smooth.clamp(0.0, 1.0)
+        } else {
+            (self.match_smooth * 0.5).clamp(0.0, 1.0)
+        };
+        self.reduction_db = (-lin_to_db(self.gain_lin)).max(0.0);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The full chain with click-free 10 ms crossfades on bypass, mute, & toggles
 // ---------------------------------------------------------------------------
 pub struct Chain {
     pub settings: ChainSettings,
+    aec: AcousticEchoCanceller,
     dc: DcBlocker,
     ns: NoiseSuppressor,
     declick: DeClicker,
     spectral: SpectralProcessor,
     hp: HighPass,
+    voiceprint: VoiceprintGate,
     exp: Expander,
     de: DeEsser,
     eq: Equalizer,
@@ -2228,10 +3646,18 @@ pub struct ChainMeters {
     pub expander_in_db: f32,
     pub deesser_db: f32,
     pub debreath_db: f32,
+    /// Live per-band Dynamic EQ gain offset in dB (`0.0` for static bands).
+    pub eq_dyn_db: [f32; EQ_BANDS],
     pub compressor_db: f32,
     pub compressor_in_db: f32,
     pub leveler_db: f32,
     pub limiter_db: f32,
+    /// Live Acoustic Echo Canceller Echo Return Loss Enhancement in dB (`0.0..=30.0`).
+    pub aec_erle_db: f32,
+    /// Live target-speaker voiceprint match probability (`0.0..=1.0`).
+    pub voiceprint_match: f32,
+    /// Live voiceprint gate attenuation in dB (`>= 0.0`).
+    pub voiceprint_red_db: f32,
 }
 
 fn mod_idx(k: ModuleKind) -> usize {
@@ -2258,11 +3684,13 @@ impl Chain {
         mute_lp.lowpass(3200.0, std::f32::consts::FRAC_1_SQRT_2);
         let mut c = Self {
             settings,
+            aec: AcousticEchoCanceller::default(),
             dc: DcBlocker::default(),
             ns: NoiseSuppressor::new(settings.noise.engine),
             declick: DeClicker::default(),
             spectral: SpectralProcessor::default(),
             hp: HighPass::default(),
+            voiceprint: VoiceprintGate::default(),
             exp: Expander::default(),
             de: DeEsser::default(),
             eq: Equalizer::default(),
@@ -2284,6 +3712,11 @@ impl Chain {
 
     pub fn set_noise_profile(&mut self, prof: Option<&[f32]>, profile_gain_db: Option<f32>) {
         self.spectral.set_profile(prof, profile_gain_db);
+    }
+
+    #[allow(dead_code)]
+    pub fn set_voiceprint_profile(&mut self, profile: Option<VoiceprintProfile>) {
+        self.voiceprint.set_profile(profile);
     }
 
     pub fn update(&mut self, s: ChainSettings) {
@@ -2324,7 +3757,10 @@ impl Chain {
                 m.deesser_db = self.de.reduction_db;
                 m.debreath_db = self.de.debreath_db;
             }
-            ModuleKind::Eq => self.eq.process(block, &s.eq),
+            ModuleKind::Eq => {
+                self.eq.process(block, &s.eq);
+                m.eq_dyn_db = self.eq.dyn_offsets();
+            }
             ModuleKind::Compressor => {
                 let vad_opt = (s.noise.enabled && self.ns.vad_valid).then_some(self.ns.vad);
                 self.comp.process(block, &s.compressor, vad_opt, s.muted);
@@ -2340,7 +3776,7 @@ impl Chain {
     }
 
     pub fn process(&mut self, block: &mut [f32; BLOCK]) -> ChainMeters {
-        self.process_with_tap(block, None)
+        self.process_full(block, None, None)
     }
 
     /// Process one 10 ms block through the full chain and optionally capture a clean,
@@ -2349,45 +3785,102 @@ impl Chain {
     pub fn process_with_tap(
         &mut self,
         block: &mut [f32; BLOCK],
+        light_tap_out: Option<&mut [f32; BLOCK]>,
+    ) -> ChainMeters {
+        self.process_full(block, None, light_tap_out)
+    }
+
+    /// Full chain processor supporting optional far-end speaker AEC reference (`aec_ref`, applied
+    /// BEFORE `input_gain_db` so acoustic echo path stays independent of digital gain drags)
+    /// and optional clean secondary tap (`light_tap_out`).
+    pub fn process_full(
+        &mut self,
+        block: &mut [f32; BLOCK],
+        aec_ref: Option<&[f32; BLOCK]>,
         mut light_tap_out: Option<&mut [f32; BLOCK]>,
     ) -> ChainMeters {
         let s = self.settings;
         let inv = 1.0 / BLOCK as f32;
 
-        // Smooth input gain ramp (click-free gain slider drags) + scrub any non-finite driver sample
-        // at entry so NaN/Inf can never poison stateful downstream filters or neural denoisers.
-        let in_g0 = self.last_in_gain;
-        let in_g1 = db_to_lin(s.input_gain_db);
-        self.last_in_gain = in_g1;
-        for (i, x) in block.iter_mut().enumerate() {
-            let s_in = if x.is_finite() { *x } else { 0.0 };
-            *x = s_in * (in_g0 + (in_g1 - in_g0) * (i as f32 * inv));
+        // Scrub any non-finite driver sample at entry so NaN/Inf can never poison stateful filters or AEC.
+        for x in block.iter_mut() {
+            if !x.is_finite() {
+                *x = 0.0;
+            }
         }
+        let raw_entry = *block;
 
         let mut m = ChainMeters { expander_in_db: -90.0, compressor_in_db: -90.0, ..Default::default() };
-        let dry_chain = *block;
-        let mut light_buf = dry_chain;
-
         let need_wet = !s.bypass || !self.was_bypass;
         if !s.bypass && self.was_bypass {
             // Returning from bypass: flush stale delay lines / filter state so no old ghost audio leaks out.
+            self.aec.reset_state();
             self.dc.reset();
             self.ns.reset_buffers();
             self.declick.reset_state();
             self.spectral.reset_state();
             self.hp.reset_state();
+            self.voiceprint.reset_state();
             self.exp.reset_state();
             self.de.reset_state();
             self.eq.reset_state();
             self.comp.reset_state();
             self.lim.reset_state();
         }
+
+        // Stage -1: Acoustic Echo Canceller BEFORE input_gain_db (keeps acoustic echo path gain
+        // invariant to digital Input Gain slider changes; 0 CPU when disabled or no reference).
+        if need_wet {
+            if s.aec.enabled {
+                if let Some(ref_blk) = aec_ref {
+                    self.aec.process(block, ref_blk, &s.aec);
+                    m.aec_erle_db = self.aec.erle_db;
+                } else if self.aec.is_running() {
+                    self.aec.disable_or_fade_out(block);
+                    m.aec_erle_db = self.aec.erle_db;
+                }
+            } else if self.aec.is_running() {
+                if let Some(ref_blk) = aec_ref {
+                    self.aec.process(block, ref_blk, &s.aec);
+                } else {
+                    self.aec.disable_or_fade_out(block);
+                }
+                m.aec_erle_db = self.aec.erle_db;
+            }
+        } else if self.aec.is_running() {
+            self.aec.reset_state();
+        }
+
+        // Smooth input gain ramp (click-free gain slider drags) applied identically to wet & dry_chain
+        let in_g0 = self.last_in_gain;
+        let in_g1 = db_to_lin(s.input_gain_db);
+        self.last_in_gain = in_g1;
+        let mut dry_chain = [0.0f32; BLOCK];
+        for i in 0..BLOCK {
+            let g = in_g0 + (in_g1 - in_g0) * (i as f32 * inv);
+            dry_chain[i] = raw_entry[i] * g;
+            block[i] *= g;
+        }
+        let mut light_buf = dry_chain;
+
         if need_wet {
             // Strip any USB ADC DC offset on the wet path before neural denoisers, Noise-Print, or dynamics.
             self.dc.process_block(block);
             light_buf = *block;
             let mut hit_heavy = false;
+            let mut ran_voiceprint = false;
             for kind in s.order {
+                let is_light_stage = matches!(kind, ModuleKind::NoiseSuppression | ModuleKind::HighPass);
+                if !is_light_stage && !ran_voiceprint {
+                    // Run target-speaker VoiceprintGate right after NoiseSuppression + HighPass
+                    // and before Expander / De-Esser / EQ / Compressor / Limiter (0 CPU when off).
+                    let vad_opt = (s.noise.enabled && self.ns.vad_valid).then_some(self.ns.vad);
+                    self.voiceprint.process(block, &s.voiceprint, vad_opt);
+                    m.voiceprint_match = self.voiceprint.match_prob;
+                    m.voiceprint_red_db = self.voiceprint.reduction_db;
+                    ran_voiceprint = true;
+                }
+
                 let idx = mod_idx(kind);
                 let now_on = s.is_enabled(kind);
                 let prev_on = self.was_enabled[idx];
@@ -2421,13 +3914,19 @@ impl Chain {
                     crossfade(block, &after, &before);
                 }
 
-                if matches!(kind, ModuleKind::NoiseSuppression | ModuleKind::HighPass) {
+                if is_light_stage {
                     if !hit_heavy {
                         light_buf = *block;
                     }
                 } else if now_on || prev_on {
                     hit_heavy = true;
                 }
+            }
+            if !ran_voiceprint {
+                let vad_opt = (s.noise.enabled && self.ns.vad_valid).then_some(self.ns.vad);
+                self.voiceprint.process(block, &s.voiceprint, vad_opt);
+                m.voiceprint_match = self.voiceprint.match_prob;
+                m.voiceprint_red_db = self.voiceprint.reduction_db;
             }
         } else {
             for kind in ModuleKind::ALL {
@@ -2608,17 +4107,37 @@ fn fft_in_place(re: &mut [f32], im: &mut [f32]) {
 }
 
 // ---------------------------------------------------------------------------
-// Streaming windowed-sinc resampler (16 taps, 256 interpolated phases, Blackman window).
+// Streaming windowed-sinc resampler (32/48 taps, 256 interpolated phases, Kaiser beta=7.5).
+// Uses 32 taps normally and 48 taps automatically when downsampling > 1.5x (96/192 -> 48 kHz).
 // Adaptive instances allow tiny ratio nudges for clock-drift compensation.
 // ---------------------------------------------------------------------------
-const RS_TAPS: usize = 16;
-const RS_HALF: usize = RS_TAPS / 2;
+const RS_TAPS_STD: usize = 32;
+const RS_TAPS_WIDE: usize = 48;
 const RS_PHASES: usize = 256;
+const RS_KAISER_BETA: f64 = 7.5;
+
+/// Zeroth-order modified Bessel function of the first kind `I_0(x)` via exact power series.
+fn bessel_i0(x: f64) -> f64 {
+    let half_x = 0.5 * x;
+    let mut sum = 1.0f64;
+    let mut t = 1.0f64;
+    for k in 1..=32 {
+        t *= half_x / k as f64;
+        let term = t * t;
+        sum += term;
+        if term < 1e-16 * sum {
+            break;
+        }
+    }
+    sum
+}
 
 pub struct Resampler {
     nominal: f64,
     step: f64,
     pos: f64,
+    taps: usize,
+    half: usize,
     hist: Vec<f32>,
     table: Vec<f32>,
     passthrough: bool,
@@ -2635,30 +4154,51 @@ impl Resampler {
     fn build(from_rate: u32, to_rate: u32, adaptive: bool) -> Self {
         let nominal = from_rate.max(1) as f64 / to_rate.max(1) as f64;
         let passthrough = !adaptive && from_rate == to_rate;
-        // Normalized cutoff (1.0 = input Nyquist); lower it when downsampling to prevent aliasing.
-        let cutoff = (1.0 / nominal).min(1.0) * 0.92;
-        let mut table = vec![0f32; (RS_PHASES + 1) * RS_TAPS];
+        let taps = if nominal > 1.5 { RS_TAPS_WIDE } else { RS_TAPS_STD };
+        let half = taps / 2;
+        if passthrough {
+            return Self {
+                nominal,
+                step: nominal,
+                pos: 0.0,
+                taps,
+                half,
+                hist: Vec::new(),
+                table: Vec::new(),
+                passthrough: true,
+            };
+        }
+        // Normalized cutoff (1.0 = input Nyquist); scale by out/in when downsampling for >80 dB stopband rejection.
+        let cutoff = (1.0 / nominal).min(1.0) * 0.94;
+        let inv_i0_beta = 1.0 / bessel_i0(RS_KAISER_BETA);
+        let mut table = vec![0f32; (RS_PHASES + 1) * taps];
+        let mut vals = [0f64; RS_TAPS_WIDE];
+        let half_w = half as f64 - 0.5;
         for p in 0..=RS_PHASES {
             let frac = p as f64 / RS_PHASES as f64;
-            let row = &mut table[p * RS_TAPS..(p + 1) * RS_TAPS];
+            let row = &mut table[p * taps..(p + 1) * taps];
             let mut sum = 0.0f64;
-            let mut vals = [0f64; RS_TAPS];
-            for (k, v) in vals.iter_mut().enumerate() {
-                let t = k as f64 + 1.0 - RS_HALF as f64 - frac;
+            for (k, v) in vals[..taps].iter_mut().enumerate() {
+                let t = k as f64 + 1.0 - half as f64 - frac;
+                if t.abs() > half_w {
+                    *v = 0.0;
+                    continue;
+                }
                 let x = std::f64::consts::PI * cutoff * t;
                 let sinc = if x.abs() < 1e-9 { 1.0 } else { x.sin() / x };
-                let u = (t / RS_HALF as f64).clamp(-1.0, 1.0);
-                let w = 0.42 + 0.5 * (std::f64::consts::PI * u).cos() + 0.08 * (2.0 * std::f64::consts::PI * u).cos();
+                let u = (t / half_w).clamp(-1.0, 1.0);
+                let rad = (1.0 - u * u).max(0.0).sqrt();
+                let w = bessel_i0(RS_KAISER_BETA * rad) * inv_i0_beta;
                 *v = cutoff * sinc * w;
                 sum += *v;
             }
-            for (r, v) in row.iter_mut().zip(vals.iter()) {
+            for (r, v) in row.iter_mut().zip(vals[..taps].iter()) {
                 *r = (*v / sum.max(1e-9)) as f32;
             }
         }
         let mut hist = Vec::with_capacity(32_768);
-        hist.resize(RS_HALF - 1, 0.0);
-        Self { nominal, step: nominal, pos: (RS_HALF - 1) as f64, hist, table, passthrough }
+        hist.resize(half - 1, 0.0);
+        Self { nominal, step: nominal, pos: (half - 1) as f64, taps, half, hist, table, passthrough: false }
     }
     /// Nudge the conversion ratio (e.g. 1.0005 = consume input 0.05% faster).
     pub fn set_ratio_adjust(&mut self, adj: f64) {
@@ -2678,24 +4218,26 @@ impl Resampler {
             out.extend_from_slice(input);
             return;
         }
+        let taps = self.taps;
+        let half = self.half;
         self.hist.extend_from_slice(input);
-        while (self.pos as usize) + RS_HALF < self.hist.len() {
+        while (self.pos as usize) + half < self.hist.len() {
             let i = self.pos as usize;
             let frac = self.pos - i as f64;
             let pf = frac * RS_PHASES as f64;
             let p = (pf as usize).min(RS_PHASES - 1);
             let t = (pf - p as f64) as f32;
-            let r0 = &self.table[p * RS_TAPS..(p + 1) * RS_TAPS];
-            let r1 = &self.table[(p + 1) * RS_TAPS..(p + 2) * RS_TAPS];
-            let src = &self.hist[i + 1 - RS_HALF..i + 1 + RS_HALF];
+            let r0 = &self.table[p * taps..(p + 1) * taps];
+            let r1 = &self.table[(p + 1) * taps..(p + 2) * taps];
+            let src = &self.hist[i + 1 - half..i + 1 + half];
             let mut acc = 0f32;
-            for k in 0..RS_TAPS {
+            for k in 0..taps {
                 acc += src[k] * (r0[k] + (r1[k] - r0[k]) * t);
             }
             out.push(acc);
             self.pos += self.step;
         }
-        let consumed = (self.pos as usize).saturating_sub(RS_HALF - 1).min(self.hist.len());
+        let consumed = (self.pos as usize).saturating_sub(half - 1).min(self.hist.len());
         self.hist.drain(..consumed);
         self.pos -= consumed as f64;
     }
@@ -5605,5 +7147,492 @@ mod tests {
         main_blk.fill(0.2);
         chain.process_with_tap(&mut main_blk, Some(&mut tap_blk));
         assert!(tap_blk.iter().all(|&x| x == 0.0), "light tap must mute cleanly");
+    }
+
+    #[test]
+    fn tpt_svf_lowpass_notch_and_dynamic_eq() {
+        // 1. TPT-SVF LowPass and Notch attenuate accurately in both frequency response and audio processing
+        let mut s = EqSettings::default();
+        for b in &mut s.bands {
+            b.enabled = false;
+            b.gain_db = 0.0;
+        }
+        s.bands[0] = EqBand {
+            enabled: true,
+            kind: BandKind::LowPass,
+            freq: 2000.0,
+            gain_db: 0.0,
+            q: std::f32::consts::FRAC_1_SQRT_2,
+            ..Default::default()
+        };
+        s.bands[1] = EqBand {
+            enabled: true,
+            kind: BandKind::Notch,
+            freq: 1000.0,
+            gain_db: 0.0,
+            q: 4.0,
+            ..Default::default()
+        };
+        let mut eq = Equalizer::default();
+        eq.configure(&s);
+        assert!(eq.response_db(&s, 300.0).abs() < 0.5, "LP+Notch should pass 300 Hz");
+        assert!(eq.response_db(&s, 1000.0) < -30.0, "Notch at 1 kHz failed: {}", eq.response_db(&s, 1000.0));
+        assert!(eq.response_db(&s, 10_000.0) < -24.0, "LP at 10 kHz failed: {}", eq.response_db(&s, 10_000.0));
+        assert!((eq_response_db(&s, None, 1000.0) - eq.response_db(&s, 1000.0)).abs() < 0.05);
+
+        let measure_tone_rms = |eq: &mut Equalizer, cfg: &EqSettings, freq: f32| -> f32 {
+            eq.reset_state();
+            let mut blk = [0.0f32; BLOCK];
+            let mut rms = 0.0f32;
+            for f in 0..8 {
+                for (i, x) in blk.iter_mut().enumerate() {
+                    let t = (f * BLOCK + i) as f32 / SAMPLE_RATE;
+                    *x = (std::f32::consts::TAU * freq * t).sin() * 0.4;
+                }
+                eq.process(&mut blk, cfg);
+                rms = (blk.iter().map(|v| v * v).sum::<f32>() / BLOCK as f32).sqrt();
+            }
+            rms
+        };
+        let in_rms = 0.4 / std::f32::consts::SQRT_2;
+        let rms_300 = measure_tone_rms(&mut eq, &s, 300.0);
+        let rms_1k = measure_tone_rms(&mut eq, &s, 1000.0);
+        let rms_10k = measure_tone_rms(&mut eq, &s, 10_000.0);
+        assert!((rms_300 - in_rms).abs() < in_rms * 0.08, "300 Hz passband altered: {rms_300} vs {in_rms}");
+        assert!(rms_1k < in_rms * 0.05, "1 kHz notch failed in audio path: {rms_1k} vs {in_rms}");
+        assert!(rms_10k < in_rms * 0.08, "10 kHz lowpass failed in audio path: {rms_10k} vs {in_rms}");
+
+        // 2. Per-band Dynamic EQ: dips smoothly above threshold, exposes live `eq_dyn_db`, stays idle below threshold
+        let mut cs = ChainSettings::default();
+        cs.noise.enabled = false;
+        cs.highpass.enabled = false;
+        cs.expander.enabled = false;
+        cs.deesser.enabled = false;
+        cs.compressor.enabled = false;
+        cs.limiter.enabled = false;
+        cs.eq.enabled = true;
+        for b in &mut cs.eq.bands {
+            b.enabled = false;
+            b.gain_db = 0.0;
+        }
+        cs.eq.bands[2] = EqBand {
+            enabled: true,
+            kind: BandKind::Peak,
+            freq: 2500.0,
+            gain_db: 0.0,
+            q: 1.5,
+            dyn_threshold_db: -24.0,
+            dyn_range_db: -9.0,
+        };
+        let mut chain = Chain::new(cs);
+        let mut blk = [0.0f32; BLOCK];
+
+        // Quiet 2.5 kHz tone (-36 dBFS, well below -24 dB threshold) -> ~0 dB dynamic offset
+        let mut m_quiet = ChainMeters::default();
+        for f in 0..10 {
+            for (i, x) in blk.iter_mut().enumerate() {
+                let t = (f * BLOCK + i) as f32 / SAMPLE_RATE;
+                *x = (std::f32::consts::TAU * 2500.0 * t).sin() * db_to_lin(-36.0);
+            }
+            m_quiet = chain.process(&mut blk);
+        }
+        assert!(
+            m_quiet.eq_dyn_db[2].abs() < 0.1,
+            "Dynamic EQ moved below threshold: {}",
+            m_quiet.eq_dyn_db[2]
+        );
+
+        // Loud 2.5 kHz tone (-10 dBFS, +14 dB above threshold) -> dips strongly & updates eq_dyn_db[2]
+        let mut m_loud = ChainMeters::default();
+        let mut loud_out_rms = 0.0f32;
+        let loud_amp = db_to_lin(-10.0);
+        for f in 10..28 {
+            for (i, x) in blk.iter_mut().enumerate() {
+                let t = (f * BLOCK + i) as f32 / SAMPLE_RATE;
+                *x = (std::f32::consts::TAU * 2500.0 * t).sin() * loud_amp;
+            }
+            m_loud = chain.process(&mut blk);
+            loud_out_rms = (blk.iter().map(|v| v * v).sum::<f32>() / BLOCK as f32).sqrt();
+        }
+        assert!(
+            m_loud.eq_dyn_db[2] < -5.0,
+            "Dynamic EQ should dip above threshold, got {} dB",
+            m_loud.eq_dyn_db[2]
+        );
+        let loud_in_rms = loud_amp / std::f32::consts::SQRT_2;
+        assert!(
+            loud_out_rms < loud_in_rms * 0.65,
+            "Dynamic EQ audio not attenuated: out={loud_out_rms:.4} vs in={loud_in_rms:.4}"
+        );
+        let dyn_curve_db = eq_response_db(&cs.eq, Some(&m_loud.eq_dyn_db), 2500.0);
+        assert!(
+            (dyn_curve_db - m_loud.eq_dyn_db[2]).abs() < 0.2,
+            "eq_response_db dynamic curve mismatch: {dyn_curve_db} vs {}",
+            m_loud.eq_dyn_db[2]
+        );
+
+        // 3. Live frequency drag interpolation produces finite, zipper-free output
+        cs.eq.bands[2].dyn_range_db = 0.0;
+        cs.eq.bands[2].gain_db = 6.0;
+        for step in 0..8 {
+            cs.eq.bands[2].freq = 500.0 + step as f32 * 500.0;
+            chain.update(cs);
+            for (i, x) in blk.iter_mut().enumerate() {
+                let t = (step * BLOCK + i) as f32 / SAMPLE_RATE;
+                *x = (std::f32::consts::TAU * 1000.0 * t).sin() * 0.2;
+            }
+            chain.process(&mut blk);
+            assert!(blk.iter().all(|v| v.is_finite() && v.abs() <= 1.0));
+        }
+    }
+
+    #[test]
+    fn adaa_warmth_reduces_aliasing_and_handles_zero_delta() {
+        let mut s = EqSettings::default();
+        for b in &mut s.bands {
+            b.enabled = false;
+        }
+        s.warmth_enabled = true;
+        s.warmth = 1.0;
+
+        // 1. Zero-delta / constant input must never produce NaN or Inf and must DC-block cleanly
+        let mut eq = Equalizer::default();
+        eq.configure(&s);
+        for _ in 0..6 {
+            let mut blk = [0.25f32; BLOCK];
+            eq.process(&mut blk, &s);
+            assert!(blk.iter().all(|v| v.is_finite()), "ADAA emitted non-finite on constant input");
+        }
+        let mut zblk = [0.0f32; BLOCK];
+        eq.process(&mut zblk, &s);
+        assert!(zblk.iter().all(|v| v.is_finite()));
+
+        // 2. High-frequency sibilant-like drive (11 kHz): 1st-order ADAA reduces aliased distortion
+        //    products (e.g. 5th harmonic 55 kHz -> 7 kHz, 3rd harmonic 33 kHz -> 15 kHz) vs raw 1x tanh!
+        let freq = 11_000.0f32;
+        let amp = 0.65f32;
+        let drive = 1.0 + 1.0 * 2.8;
+        let bias: f32 = 0.14;
+        let bias_t = bias.tanh();
+        let norm = 1.0 / (drive * (1.0 - bias_t * bias_t));
+
+        eq.reset_state();
+        let mut adaa_sig = Vec::with_capacity(FFT_SIZE * 2);
+        let mut raw_sig = Vec::with_capacity(FFT_SIZE * 2);
+        let mut raw_x1 = 0.0f32;
+        let mut raw_y1 = 0.0f32;
+        for f in 0..10 {
+            let mut blk = [0.0f32; BLOCK];
+            for (i, x) in blk.iter_mut().enumerate() {
+                let t = (f * BLOCK + i) as f32 / SAMPLE_RATE;
+                let s_in = (std::f32::consts::TAU * freq * t).sin() * amp;
+                *x = s_in;
+                let sat = ((s_in * drive + bias).tanh() - bias_t) * norm;
+                let y = sat - raw_x1 + 0.9975 * raw_y1;
+                raw_x1 = sat;
+                raw_y1 = y;
+                raw_sig.push(y);
+            }
+            eq.process(&mut blk, &s);
+            assert!(blk.iter().all(|v| v.is_finite()));
+            adaa_sig.extend_from_slice(&blk);
+        }
+
+        let mut spec_adaa = SpectrumAnalyzer::default();
+        let mut spec_raw = SpectrumAnalyzer::default();
+        let tail_adaa: [f32; FFT_SIZE] = adaa_sig[adaa_sig.len() - FFT_SIZE..].try_into().unwrap();
+        let tail_raw: [f32; FFT_SIZE] = raw_sig[raw_sig.len() - FFT_SIZE..].try_into().unwrap();
+        spec_adaa.update(&tail_adaa, 0.0);
+        spec_raw.update(&tail_raw, 0.0);
+
+        let bin_of = |hz: f32| ((hz * FFT_SIZE as f32 / SAMPLE_RATE).round() as usize).min(FFT_SIZE / 2 - 2);
+        let peak_around = |db: &[f32], hz: f32| -> f32 {
+            let b = bin_of(hz);
+            db[b - 1].max(db[b]).max(db[b + 1])
+        };
+        // Aliased 3rd harmonic: 48 - 33 = 15 kHz; aliased 2nd harmonic: 22 kHz
+        let alias_15k_adaa = peak_around(&spec_adaa.raw_db, 15_000.0);
+        let alias_15k_raw = peak_around(&spec_raw.raw_db, 15_000.0);
+        assert!(
+            alias_15k_adaa < alias_15k_raw - 4.0,
+            "ADAA should cut 15 kHz aliased 3rd harmonic by >4 dB: adaa={alias_15k_adaa:.1} vs raw={alias_15k_raw:.1}"
+        );
+    }
+
+    #[test]
+    fn kaiser_resampler_32_and_48_tap_accuracy_and_stopband_rejection() {
+        let r_std = Resampler::new(44_100, 48_000);
+        assert_eq!(r_std.taps, 32);
+        let r_wide = Resampler::new(96_000, 48_000);
+        assert_eq!(r_wide.taps, 48);
+        let r_192 = Resampler::new(192_000, 48_000);
+        assert_eq!(r_192.taps, 48);
+
+        // 1. Passband accuracy at 96 -> 48 kHz (1 kHz and 18 kHz tones stay flat!)
+        for &tone_hz in &[1000.0f32, 18_000.0f32] {
+            let mut r = Resampler::new(96_000, 48_000);
+            let inp: Vec<f32> = (0..16_000)
+                .map(|i| (std::f32::consts::TAU * tone_hz * i as f32 / 96_000.0).sin() * 0.5)
+                .collect();
+            let mut out = Vec::new();
+            for chunk in inp.chunks(512) {
+                r.process(chunk, &mut out);
+            }
+            assert!(r.pending() <= 48, "unexpected resampler pending: {}", r.pending());
+            let steady = &out[1000..];
+            let rms = (steady.iter().map(|v| v * v).sum::<f32>() / steady.len() as f32).sqrt();
+            let expected = 0.5 / std::f32::consts::SQRT_2;
+            assert!(
+                (rms - expected).abs() < expected * 0.03,
+                "96->48 passband {tone_hz} Hz RMS mismatch: {rms:.4} vs {expected:.4}"
+            );
+        }
+
+        // 2. Stopband rejection at 96 -> 48 kHz: 32 kHz alias tone (above 24 kHz Nyquist) rejected > 80 dB!
+        //    (Use f64 phase so the test tone itself doesn't inject -62 dB f32 phase-truncation noise.)
+        let mut r = Resampler::new(96_000, 48_000);
+        let inp: Vec<f32> = (0..24_000)
+            .map(|i| (std::f64::consts::TAU * 32_000.0 * i as f64 / 96_000.0).sin() as f32 * 0.5)
+            .collect();
+        let mut out = Vec::new();
+        for chunk in inp.chunks(512) {
+            r.process(chunk, &mut out);
+        }
+        let steady = &out[2000..];
+        let alias_rms = (steady.iter().map(|v| v * v).sum::<f32>() / steady.len() as f32).sqrt();
+        let in_rms = 0.5 / std::f32::consts::SQRT_2;
+        let rej_db = lin_to_db(in_rms / alias_rms.max(1e-12));
+        assert!(
+            rej_db > 80.0,
+            "48-tap Kaiser stopband rejection too low at 32 kHz: {rej_db:.1} dB (alias_rms={alias_rms:.6})"
+        );
+    }
+
+    #[test]
+    fn aec_pbfdaf_converges_on_delayed_echo_and_preserves_double_talk() {
+        let mut s = ChainSettings::default();
+        s.noise.enabled = false;
+        s.highpass.enabled = false;
+        s.expander.enabled = false;
+        s.deesser.enabled = false;
+        s.eq.enabled = false;
+        s.compressor.enabled = false;
+        s.limiter.enabled = false;
+        s.aec = AecSettings {
+            enabled: true,
+            strength: 0.85,
+            tail_ms: 120.0,
+            residual_suppression: 0.55,
+        };
+        let mut chain = Chain::new(s);
+
+        // Generate 2.2 seconds of broadband speaker reference + realistic multi-tap delayed room echo
+        let total_blocks = 220;
+        let total_samples = total_blocks * BLOCK;
+        let mut rng = 0x9E37_79B9u32;
+        let mut ref_sig = vec![0.0f32; total_samples];
+        let mut lp = 0.0f32;
+        for sample in &mut ref_sig {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            let u = ((rng >> 8) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0;
+            // Speech-colored broadband speaker audio
+            lp = lp * 0.45 + u * 0.55;
+            *sample = lp * 0.35;
+        }
+
+        // Acoustic room impulse response: 7.3 ms direct bleed (350) + 19.2 ms reflection (920)
+        let echo_at = |idx: usize| -> f32 {
+            let e1 = if idx >= 350 { ref_sig[idx - 350] * 0.45 } else { 0.0 };
+            let e2 = if idx >= 920 { ref_sig[idx - 920] * 0.18 } else { 0.0 };
+            e1 + e2
+        };
+
+        // Phase 1 (0..150 blocks = 1.5 s): Pure far-end speaker echo -> filter must converge with ERLE > 10 dB!
+        let mut mic_sq = 0.0f64;
+        let mut out_sq = 0.0f64;
+        let mut last_m = ChainMeters::default();
+        for blk_idx in 0..150 {
+            let base = blk_idx * BLOCK;
+            let mut mic_blk = [0.0f32; BLOCK];
+            let mut ref_blk = [0.0f32; BLOCK];
+            for i in 0..BLOCK {
+                ref_blk[i] = ref_sig[base + i];
+                mic_blk[i] = echo_at(base + i);
+            }
+            if blk_idx >= 120 {
+                mic_sq += mic_blk.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>();
+            }
+            last_m = chain.process_full(&mut mic_blk, Some(&ref_blk), None);
+            assert!(mic_blk.iter().all(|v| v.is_finite()));
+            if blk_idx >= 120 {
+                out_sq += mic_blk.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>();
+            }
+        }
+        let measured_erle = (10.0 * ((mic_sq + 1e-12) / (out_sq + 1e-12)).log10()) as f32;
+        assert!(
+            measured_erle > 12.0,
+            "AEC failed to cancel delayed speaker echo: measured_erle={measured_erle:.1} dB, meter={:.1} dB",
+            last_m.aec_erle_db
+        );
+        assert!(
+            last_m.aec_erle_db > 10.0,
+            "AEC live ERLE meter too low: {:.1} dB",
+            last_m.aec_erle_db
+        );
+
+        // Phase 2 (150..210 blocks = 0.6 s): Double-talk! Inject near-end user speech ON TOP OF echo!
+        let mut near_sq = 0.0f64;
+        let mut dt_out_sq = 0.0f64;
+        for blk_idx in 150..210 {
+            let base = blk_idx * BLOCK;
+            let mut mic_blk = [0.0f32; BLOCK];
+            let mut ref_blk = [0.0f32; BLOCK];
+            for i in 0..BLOCK {
+                let t = (base + i) as f32 / SAMPLE_RATE;
+                let near = (0.55 * (std::f32::consts::TAU * 220.0 * t).sin()
+                    + 0.30 * (std::f32::consts::TAU * 440.0 * t).sin()
+                    + 0.15 * (std::f32::consts::TAU * 880.0 * t).sin())
+                    * 0.25;
+                ref_blk[i] = ref_sig[base + i];
+                mic_blk[i] = echo_at(base + i) + near;
+                if blk_idx >= 165 {
+                    near_sq += (near as f64) * (near as f64);
+                }
+            }
+            chain.process_full(&mut mic_blk, Some(&ref_blk), None);
+            assert!(mic_blk.iter().all(|v| v.is_finite()));
+            if blk_idx >= 165 {
+                dt_out_sq += mic_blk.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>();
+            }
+        }
+        let near_rms = (near_sq / (45 * BLOCK) as f64).sqrt() as f32;
+        let dt_rms = (dt_out_sq / (45 * BLOCK) as f64).sqrt() as f32;
+        assert!(
+            dt_rms > near_rms * 0.65 && dt_rms < near_rms * 1.45,
+            "AEC double-talk distorted/canceled near-end voice: dt_rms={dt_rms:.4} vs near_rms={near_rms:.4}"
+        );
+    }
+
+    #[test]
+    fn voiceprint_enrollment_and_gate_passes_target_rejects_roommate() {
+        // 1. Short/quiet recording must cleanly return Err
+        let silence = vec![0.0f32; 48_000 * 2];
+        assert!(enroll_voiceprint(&silence).is_err());
+
+        // Helper: synthesize a distinct speaker voice (harmonic glottal pulse + formant coloring + proximity)
+        let synth_target = |n: usize| -> f32 {
+            let t = n as f32 / SAMPLE_RATE;
+            // Subtle natural pitch vibrato around 125 Hz + rich low chest warmth (proximity)
+            let f0 = 125.0 + 4.0 * (std::f32::consts::TAU * 1.3 * t).sin();
+            let ph = std::f32::consts::TAU * f0 * t;
+            let raw = 0.62 * ph.sin()
+                + 0.45 * (2.0 * ph).sin()
+                + 0.30 * (3.0 * ph).sin()
+                + 0.22 * (4.0 * ph).sin()
+                + 0.14 * (6.0 * ph).sin()
+                + 0.08 * (10.0 * ph).sin();
+            raw * db_to_lin(-18.0)
+        };
+        let synth_roommate = |n: usize| -> f32 {
+            let t = n as f32 / SAMPLE_RATE;
+            // Distinct far-field off-axis voice: higher 265 Hz pitch, thin bass (no proximity), bright mids, quieter
+            let f0 = 265.0 + 6.0 * (std::f32::consts::TAU * 1.7 * t).sin();
+            let ph = std::f32::consts::TAU * f0 * t;
+            let raw = 0.10 * ph.sin()
+                + 0.25 * (3.0 * ph).sin()
+                + 0.55 * (5.0 * ph).sin()
+                + 0.60 * (7.0 * ph).sin()
+                + 0.45 * (9.0 * ph).sin()
+                + 0.35 * (12.0 * ph).sin();
+            raw * db_to_lin(-30.0)
+        };
+
+        // 2. Enroll 3 seconds of target close-mic speech (with a brief pause in the middle)
+        let mut enroll_clip = Vec::with_capacity(48_000 * 3);
+        for n in 0..(48_000 * 3) {
+            if (60_000..72_000).contains(&n) {
+                enroll_clip.push(0.0);
+            } else {
+                enroll_clip.push(synth_target(n));
+            }
+        }
+        let prof = enroll_voiceprint(&enroll_clip).expect("target enrollment should succeed");
+        assert!(prof.is_valid(), "enrolled profile should be valid: frames={}", prof.enrolled_frames);
+        assert!(prof.f0_valid, "expected valid F0 estimate on voiced target speaker");
+        assert!(
+            (prof.f0_mean_hz - 125.0).abs() < 12.0,
+            "expected F0 ~125 Hz, got {:.1} Hz",
+            prof.f0_mean_hz
+        );
+
+        // 3. Wire VoiceprintGate into Chain and verify target passes (~0 dB) while roommate is rejected!
+        let mut cs = ChainSettings::default();
+        cs.noise.enabled = false;
+        cs.highpass.enabled = false;
+        cs.expander.enabled = false;
+        cs.deesser.enabled = false;
+        cs.eq.enabled = false;
+        cs.compressor.enabled = false;
+        cs.limiter.enabled = false;
+        cs.voiceprint = VoiceprintSettings {
+            enabled: true,
+            strictness: 0.55,
+            floor_db: -24.0,
+        };
+        let mut chain = Chain::new(cs);
+        chain.set_voiceprint_profile(Some(prof));
+
+        let mut blk = [0.0f32; BLOCK];
+        let mut m_target = ChainMeters::default();
+        for f in 0..45 {
+            for (i, x) in blk.iter_mut().enumerate() {
+                *x = synth_target(f * BLOCK + i);
+            }
+            m_target = chain.process(&mut blk);
+        }
+        assert!(
+            m_target.voiceprint_match > 0.65,
+            "target speaker match too low: {:.3}",
+            m_target.voiceprint_match
+        );
+        assert!(
+            m_target.voiceprint_red_db < 1.0,
+            "target speaker should pass near 0 dB reduction, got {:.2} dB",
+            m_target.voiceprint_red_db
+        );
+
+        // Brief 100 ms unvoiced consonant ('s' hiss at 6 kHz) right after target speech must stay open via 240 ms hold!
+        let mut m_cons = ChainMeters::default();
+        for f in 0..10 {
+            for (i, x) in blk.iter_mut().enumerate() {
+                let t = (f * BLOCK + i) as f32 / SAMPLE_RATE;
+                *x = (std::f32::consts::TAU * 6000.0 * t).sin() * db_to_lin(-32.0);
+            }
+            m_cons = chain.process(&mut blk);
+        }
+        assert!(
+            m_cons.voiceprint_red_db < 1.0,
+            "240 ms hold should protect target unvoiced consonant, got {:.2} dB reduction",
+            m_cons.voiceprint_red_db
+        );
+
+        // Now feed distinct off-axis roommate voice for 1.2 s -> hold expires and gate strongly attenuates!
+        let mut m_roommate = ChainMeters::default();
+        for f in 0..120 {
+            for (i, x) in blk.iter_mut().enumerate() {
+                *x = synth_roommate(f * BLOCK + i);
+            }
+            m_roommate = chain.process(&mut blk);
+        }
+        assert!(
+            m_roommate.voiceprint_match < 0.35,
+            "roommate match should be low, got {:.3}",
+            m_roommate.voiceprint_match
+        );
+        assert!(
+            m_roommate.voiceprint_red_db > 16.0,
+            "roommate voice should be strongly attenuated toward -24 dB floor, got {:.2} dB",
+            m_roommate.voiceprint_red_db
+        );
     }
 }
