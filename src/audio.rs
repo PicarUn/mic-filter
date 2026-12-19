@@ -8,7 +8,9 @@
 //!                             └──► monitor_ring ──► resample ──► monitor headphones (Pro Audio)
 
 use crate::dsp::{self, db_to_lin, Chain, DcBlocker, LoudnessMeter, Resampler, BLOCK, DFN3_DELAY, FFT_SIZE, STFT_N};
-use crate::settings::{self, AppConfig, ChainSettings, DenoiserEngine, ScreenShareIsolation, SecondaryTap};
+use crate::settings::{
+    self, AppConfig, ChainSettings, DenoiserEngine, ScreenShareIsolation, SecondaryTap, VoiceprintProfile, EQ_BANDS,
+};
 use crate::sys_win;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample};
@@ -21,6 +23,11 @@ const INTERNAL_RATE: u32 = 48_000;
 pub const MAX_RECORD_SECS: usize = 15;
 const MAX_RECORD_SAMPLES: usize = INTERNAL_RATE as usize * MAX_RECORD_SECS;
 const NOISE_LEARN_SAMPLES: usize = INTERNAL_RATE as usize * 2; // 2 seconds of room noise
+/// Duration (seconds) of target-speaker voiceprint enrollment capture at 48 kHz.
+#[allow(dead_code)]
+pub const VOICEPRINT_ENROLL_SECS: usize = 10;
+#[allow(dead_code)]
+pub const VOICEPRINT_ENROLL_SAMPLES: usize = INTERNAL_RATE as usize * VOICEPRINT_ENROLL_SECS;
 /// 0.3s settle (ignores mouse-click release) + 2.0s clean quiet measurement.
 pub const CALIB_QUIET_SAMPLES: usize = (INTERNAL_RATE as usize * 23) / 10;
 /// Active talking duration collected during Step 2 before completing analysis.
@@ -396,6 +403,16 @@ pub struct Shared {
     #[allow(dead_code)]
     pub secondary_error: Mutex<Option<String>>,
 
+    // speaker-bleed AEC loopback reference stream
+    pub aec_active: AtomicBool,
+    aec_ref_ring: Arc<Ring>,
+    #[allow(dead_code)]
+    pub aec_erle_db: AtomicF32,
+    #[allow(dead_code)]
+    pub aec_failed: AtomicBool,
+    #[allow(dead_code)]
+    pub aec_error: Mutex<Option<String>>,
+
     // mic-check recorder / looper
     rec_mode: AtomicU8,
     pub rec_raw: AtomicBool,
@@ -412,6 +429,14 @@ pub struct Shared {
     np_ready: AtomicBool,
     np_buf: Mutex<Vec<f32>>,
     np_len: AtomicUsize,
+
+    // target-speaker voiceprint profile & live 10-second enrollment capture
+    voiceprint_profile: Mutex<Option<VoiceprintProfile>>,
+    voiceprint_ver: AtomicU64,
+    vp_enrolling: AtomicBool,
+    vp_ready: AtomicBool,
+    vp_buf: Mutex<Vec<f32>>,
+    vp_len: AtomicUsize,
 
     // smart auto-calibrate 48 kHz raw pre-gain capture (quiet + speech-triggered voice)
     calib_mode: AtomicU8,
@@ -450,10 +475,16 @@ pub struct Shared {
     pub expander_in: AtomicF32,
     pub deesser_red: AtomicF32,
     pub debreath_red: AtomicF32,
+    #[allow(dead_code)]
+    pub eq_dyn_db: [AtomicF32; EQ_BANDS],
     pub compressor_red: AtomicF32,
     pub compressor_in: AtomicF32,
     pub leveler_db: AtomicF32,
     pub limiter_red: AtomicF32,
+    #[allow(dead_code)]
+    pub voiceprint_match: AtomicF32,
+    #[allow(dead_code)]
+    pub voiceprint_red_db: AtomicF32,
 
     // diagnostics (latency, CPU load, drift compensation, capture stall watchdog)
     pub underruns: AtomicU64,
@@ -483,6 +514,11 @@ impl Shared {
             secondary_ring: Arc::new(Ring::new(INTERNAL_RATE as usize * 2)),
             secondary_failed: AtomicBool::new(false),
             secondary_error: Mutex::new(None),
+            aec_active: AtomicBool::new(false),
+            aec_ref_ring: Arc::new(Ring::new(INTERNAL_RATE as usize)),
+            aec_erle_db: AtomicF32::default(),
+            aec_failed: AtomicBool::new(false),
+            aec_error: Mutex::new(None),
             rec_mode: AtomicU8::new(RecMode::Idle as u8),
             rec_raw: AtomicBool::new(false),
             rec_buf: Mutex::new(Vec::with_capacity(MAX_RECORD_SAMPLES)),
@@ -496,6 +532,12 @@ impl Shared {
             np_ready: AtomicBool::new(false),
             np_buf: Mutex::new(Vec::new()),
             np_len: AtomicUsize::new(0),
+            voiceprint_profile: Mutex::new(cfg.voiceprint_profile.clone()),
+            voiceprint_ver: AtomicU64::new(if cfg.voiceprint_profile.is_some() { 1 } else { 0 }),
+            vp_enrolling: AtomicBool::new(false),
+            vp_ready: AtomicBool::new(false),
+            vp_buf: Mutex::new(Vec::new()),
+            vp_len: AtomicUsize::new(0),
             calib_mode: AtomicU8::new(CalibCapMode::Idle as u8),
             calib_quiet_ready: AtomicBool::new(false),
             calib_voice_ready: AtomicBool::new(false),
@@ -527,10 +569,13 @@ impl Shared {
             expander_in: AtomicF32::default(),
             deesser_red: AtomicF32::default(),
             debreath_red: AtomicF32::default(),
+            eq_dyn_db: std::array::from_fn(|_| AtomicF32::default()),
             compressor_red: AtomicF32::default(),
             compressor_in: AtomicF32::default(),
             leveler_db: AtomicF32::default(),
             limiter_red: AtomicF32::default(),
+            voiceprint_match: AtomicF32::default(),
+            voiceprint_red_db: AtomicF32::default(),
             underruns: AtomicU64::new(0),
             in_frames_total: AtomicU64::new(0),
             buffered_ms: AtomicF32::default(),
@@ -556,6 +601,64 @@ impl Shared {
     pub fn publish_noise_profile(&self, prof: Option<Vec<f32>>, profile_gain_db: Option<f32>) {
         *self.noise_profile.lock().unwrap_or_else(|e| e.into_inner()) = prof.map(|p| (p, profile_gain_db));
         self.noise_profile_ver.fetch_add(1, Ordering::Release);
+    }
+
+    /// Hot-swap the active target-speaker voiceprint profile on the live DSP chain.
+    #[allow(dead_code)]
+    pub fn set_voiceprint_profile(&self, profile: Option<VoiceprintProfile>) {
+        *self.voiceprint_profile.lock().unwrap_or_else(|e| e.into_inner()) = profile;
+        self.voiceprint_ver.fetch_add(1, Ordering::Release);
+    }
+
+    /// Begin capturing 10 seconds of pre-gain 48 kHz DC-blocked speech for voiceprint enrollment.
+    #[allow(dead_code)]
+    pub fn start_voiceprint_enroll(&self) {
+        self.vp_enrolling.store(false, Ordering::Release);
+        self.vp_ready.store(false, Ordering::Release);
+        if let Ok(mut b) = self.vp_buf.lock() {
+            b.clear();
+            b.reserve(VOICEPRINT_ENROLL_SAMPLES);
+        }
+        self.vp_len.store(0, Ordering::Relaxed);
+        self.vp_enrolling.store(true, Ordering::Release);
+    }
+
+    /// Abort an in-progress voiceprint enrollment capture and release its buffer.
+    #[allow(dead_code)]
+    pub fn cancel_voiceprint_enroll(&self) {
+        self.vp_enrolling.store(false, Ordering::Release);
+        self.vp_ready.store(false, Ordering::Release);
+        self.vp_len.store(0, Ordering::Relaxed);
+        if let Ok(mut b) = self.vp_buf.lock() {
+            b.clear();
+            b.shrink_to_fit();
+        }
+    }
+
+    /// Progress (`0.0..=1.0`) while 10-second voiceprint enrollment capture is running, or `None` when idle.
+    #[allow(dead_code)]
+    pub fn voiceprint_enroll_progress(&self) -> Option<f32> {
+        if self.vp_enrolling.load(Ordering::Acquire) {
+            Some((self.vp_len.load(Ordering::Relaxed) as f32 / VOICEPRINT_ENROLL_SAMPLES as f32).clamp(0.0, 1.0))
+        } else {
+            None
+        }
+    }
+
+    /// Returns `true` once 10 seconds of speech have been buffered and are ready to enroll.
+    #[allow(dead_code)]
+    pub fn is_voiceprint_enroll_ready(&self) -> bool {
+        self.vp_ready.load(Ordering::Acquire)
+    }
+
+    /// Atomically consume the completed 10-second enrollment sample buffer (`48_000 * 10` samples).
+    #[allow(dead_code)]
+    pub fn take_voiceprint_enroll_samples(&self) -> Option<Vec<f32>> {
+        if !self.vp_ready.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        self.vp_len.store(0, Ordering::Relaxed);
+        self.vp_buf.lock().ok().map(|mut b| std::mem::take(&mut *b))
     }
 
     pub fn start_noise_print_learn(&self) {
@@ -704,6 +807,13 @@ impl Shared {
     pub fn take_secondary_error(&self) -> Option<String> {
         self.secondary_failed.store(false, Ordering::Release);
         self.secondary_error.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// Atomically take any pending AEC loopback error message and clear the failed flag.
+    #[allow(dead_code)]
+    pub fn take_aec_error(&self) -> Option<String> {
+        self.aec_failed.store(false, Ordering::Release);
+        self.aec_error.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
     fn effective_rec_bounds(&self, len: usize) -> (usize, usize) {
@@ -883,6 +993,11 @@ impl Shared {
             if let Some((ref p, g)) = prof {
                 chain.set_noise_profile(Some(p.as_slice()), g);
             }
+            if let Ok(vp) = self.voiceprint_profile.lock() {
+                if let Some(ref profile) = *vp {
+                    chain.set_voiceprint_profile(Some(profile.clone()));
+                }
+            }
             let mut full = Vec::with_capacity(orig_len + skip + BLOCK * 2);
             for chunk in samples.chunks(BLOCK) {
                 let mut block = [0.0f32; BLOCK];
@@ -933,6 +1048,14 @@ impl Shared {
             }
         }
         self.secondary_failed.store(true, Ordering::Release);
+    }
+    fn report_aec_error(&self, msg: String) {
+        if let Ok(mut e) = self.aec_error.lock() {
+            if e.is_none() {
+                *e = Some(msg);
+            }
+        }
+        self.aec_failed.store(true, Ordering::Release);
     }
 }
 
@@ -1035,17 +1158,32 @@ pub enum ActiveIsolation {
     Exclusive,
 }
 
+enum InputStream {
+    Shared(cpal::Stream),
+    #[allow(dead_code)]
+    Native(sys_win::WasapiInputStream),
+}
+
+impl InputStream {
+    fn play(&self) -> Result<(), String> {
+        match self {
+            Self::Shared(s) => s.play().map_err(|e| e.to_string()),
+            Self::Native(_) => Ok(()),
+        }
+    }
+}
+
 enum OutputStream {
     Shared(cpal::Stream),
     #[allow(dead_code)]
-    Isolated(sys_win::WasapiOutputStream),
+    Wasapi(sys_win::WasapiOutputStream),
 }
 
 impl OutputStream {
     fn play(&self) -> Result<(), String> {
         match self {
             Self::Shared(s) => s.play().map_err(|e| e.to_string()),
-            Self::Isolated(_) => Ok(()),
+            Self::Wasapi(_) => Ok(()),
         }
     }
 }
@@ -1059,11 +1197,12 @@ pub fn should_isolate_monitor(mode: ScreenShareIsolation) -> bool {
 }
 
 pub struct Engine {
-    input: Option<cpal::Stream>,
+    input: Option<InputStream>,
     dsp_stop: Arc<AtomicBool>,
     dsp_wake: Arc<sys_win::WinEvent>,
     dsp_thread: Option<std::thread::JoinHandle<()>>,
     _output: OutputStream,
+    low_latency_shared: bool,
     monitor: Option<OutputStream>,
     monitor_dev_id: Option<String>,
     monitor_dev_name: Option<String>,
@@ -1072,6 +1211,9 @@ pub struct Engine {
     secondary_dev_id: Option<String>,
     secondary_dev_name: Option<String>,
     secondary_iso_wanted: ScreenShareIsolation,
+    aec_loopback: Option<sys_win::WasapiLoopbackStream>,
+    aec_dev_id: Option<String>,
+    aec_dev_name: Option<String>,
     shared: Arc<Shared>,
     pub active_input_id: String,
     pub active_output_id: String,
@@ -1090,17 +1232,31 @@ pub struct Engine {
     pub monitor_isolated: bool,
     #[allow(dead_code)]
     pub secondary_isolated: bool,
+    #[allow(dead_code)]
+    pub input_raw_active: bool,
+    #[allow(dead_code)]
+    pub input_low_latency_active: bool,
+    #[allow(dead_code)]
+    pub input_period_frames: u32,
+    #[allow(dead_code)]
+    pub output_low_latency_active: bool,
+    #[allow(dead_code)]
+    pub output_period_frames: u32,
     pub info: String,
     pub monitor_info: Option<String>,
     #[allow(dead_code)]
     pub secondary_info: Option<String>,
+    #[allow(dead_code)]
+    pub aec_info: Option<String>,
 }
 
 impl Drop for Engine {
     fn drop(&mut self) {
         self.shared.monitor_active.store(false, Ordering::Release);
         self.shared.secondary_active.store(false, Ordering::Release);
-        // Stop capture first so no new raw samples arrive, then wake and join the DSP worker cleanly.
+        self.shared.aec_active.store(false, Ordering::Release);
+        // Stop capture & AEC loopback first so no new raw/reference samples arrive, then wake and join the DSP worker cleanly.
+        self.aec_loopback.take();
         self.input.take();
         self.dsp_stop.store(true, Ordering::Release);
         self.dsp_wake.signal();
@@ -1167,29 +1323,50 @@ impl Engine {
             fade_in_rem: 0,
         };
 
-        let mut isolated_stream: Option<sys_win::WasapiOutputStream> = None;
+        let mut wasapi_stream: Option<sys_win::WasapiOutputStream> = None;
         if isolate {
             if let Some(ref mon_id) = actual_mon_id {
                 let sh_p = self.shared.clone();
                 let sh_e = self.shared.clone();
-                if let Ok(s) = sys_win::WasapiOutputStream::start(
+                if let Ok(s) = sys_win::WasapiOutputStream::start_with_opts(
                     mon_id,
                     out_rate,
                     sys_win::WasapiRenderMode::SharedCommunications,
+                    self.low_latency_shared,
                     move |sr, ch| {
                         let mut p = make_monitor_player(sh_p, sr, ch);
                         Box::new(move |buf: &mut [f32]| p.fill(buf))
                     },
                     move |msg| sh_e.report_monitor_error(format!("Monitor stream error: {msg}")),
                 ) {
-                    isolated_stream = Some(s);
+                    wasapi_stream = Some(s);
+                }
+            }
+        }
+        if wasapi_stream.is_none() && self.low_latency_shared {
+            if let Some(ref mon_id) = actual_mon_id {
+                let sh_p = self.shared.clone();
+                let sh_e = self.shared.clone();
+                if let Ok(s) = sys_win::WasapiOutputStream::start_shared_normal(
+                    mon_id,
+                    out_rate,
+                    true,
+                    move |sr, ch| {
+                        let mut p = make_monitor_player(sh_p, sr, ch);
+                        Box::new(move |buf: &mut [f32]| p.fill(buf))
+                    },
+                    move |msg| sh_e.report_monitor_error(format!("Monitor stream error: {msg}")),
+                ) {
+                    wasapi_stream = Some(s);
                 }
             }
         }
 
-        let (stream, actual_rate, monitor_isolated) = if let Some(s) = isolated_stream {
+        let (stream, actual_rate, monitor_isolated, monitor_ll) = if let Some(s) = wasapi_stream {
             let sr = s.format.sample_rate;
-            (OutputStream::Isolated(s), sr, true)
+            let iso = !s.shared_normal;
+            let ll = s.format.low_latency_active;
+            (OutputStream::Wasapi(s), sr, iso, ll)
         } else {
             let player = make_monitor_player(self.shared.clone(), out_rate, out_ch);
             let oc = cfg.config();
@@ -1204,7 +1381,7 @@ impl Engine {
             }
             .map_err(|e| format!("Could not open monitor: {e}"))?;
             s.play().map_err(|e| format!("Could not start monitor: {e}"))?;
-            (OutputStream::Shared(s), out_rate, false)
+            (OutputStream::Shared(s), out_rate, false, false)
         };
 
         let name = dev.description().map(|x| x.name().to_string()).unwrap_or_default();
@@ -1214,11 +1391,9 @@ impl Engine {
         self.monitor_isolate_wanted = isolate;
         self.monitor_isolated = monitor_isolated;
         self.active_monitor_id = actual_mon_id;
-        self.monitor_info = Some(if monitor_isolated {
-            format!("{name} ({actual_rate} Hz · Isolated)")
-        } else {
-            format!("{name} ({actual_rate} Hz)")
-        });
+        let iso_tag = if monitor_isolated { " · Isolated" } else { "" };
+        let ll_tag = if monitor_ll { " · LL" } else { "" };
+        self.monitor_info = Some(format!("{name} ({actual_rate} Hz{iso_tag}{ll_tag})"));
         self.shared.monitor_active.store(true, Ordering::Release);
         Ok(())
     }
@@ -1310,16 +1485,18 @@ impl Engine {
         let is_vc = is_virtual_cable_output(&sec_name);
         let ducking_disabled = sys_win::get_windows_ducking_disabled();
 
+        let ll_shared = self.low_latency_shared;
         let try_wasapi = |mode: sys_win::WasapiRenderMode| -> Result<sys_win::WasapiOutputStream, String> {
             let Some(ref sec_id) = actual_sec_id else {
                 return Err("Secondary output device ID unavailable".into());
             };
             let sh_p = self.shared.clone();
             let sh_e = self.shared.clone();
-            sys_win::WasapiOutputStream::start(
+            sys_win::WasapiOutputStream::start_with_opts(
                 sec_id,
                 out_rate,
                 mode,
+                ll_shared,
                 move |sr, ch| {
                     let mut p = make_secondary_player(sh_p, sr, ch);
                     Box::new(move |buf: &mut [f32]| p.fill(buf))
@@ -1328,45 +1505,68 @@ impl Engine {
             )
         };
 
-        let mut isolated_stream: Option<sys_win::WasapiOutputStream> = None;
+        let mut wasapi_stream: Option<sys_win::WasapiOutputStream> = None;
         match isolation {
             ScreenShareIsolation::Off => {}
             ScreenShareIsolation::Auto => {
                 if ducking_disabled {
                     if let Ok(s) = try_wasapi(sys_win::WasapiRenderMode::SharedCommunications) {
-                        isolated_stream = Some(s);
+                        wasapi_stream = Some(s);
                     } else if is_vc {
                         if let Ok(s) = try_wasapi(sys_win::WasapiRenderMode::Exclusive) {
-                            isolated_stream = Some(s);
+                            wasapi_stream = Some(s);
                         }
                     }
                 } else if is_vc {
                     if let Ok(s) = try_wasapi(sys_win::WasapiRenderMode::Exclusive) {
-                        isolated_stream = Some(s);
+                        wasapi_stream = Some(s);
                     }
                 }
             }
             ScreenShareIsolation::SharedCommunications => {
                 if let Ok(s) = try_wasapi(sys_win::WasapiRenderMode::SharedCommunications) {
-                    isolated_stream = Some(s);
+                    wasapi_stream = Some(s);
                 }
             }
             ScreenShareIsolation::Exclusive => {
                 if is_vc {
                     if let Ok(s) = try_wasapi(sys_win::WasapiRenderMode::Exclusive) {
-                        isolated_stream = Some(s);
+                        wasapi_stream = Some(s);
                     }
                 }
             }
         }
+        if wasapi_stream.is_none() && ll_shared {
+            if let Some(ref sec_id) = actual_sec_id {
+                let sh_p = self.shared.clone();
+                let sh_e = self.shared.clone();
+                if let Ok(s) = sys_win::WasapiOutputStream::start_shared_normal(
+                    sec_id,
+                    out_rate,
+                    true,
+                    move |sr, ch| {
+                        let mut p = make_secondary_player(sh_p, sr, ch);
+                        Box::new(move |buf: &mut [f32]| p.fill(buf))
+                    },
+                    move |msg| sh_e.report_secondary_error(format!("Secondary output stream error: {msg}")),
+                ) {
+                    wasapi_stream = Some(s);
+                }
+            }
+        }
 
-        let (stream, actual_rate, secondary_isolated, iso_tag) = if let Some(s) = isolated_stream {
+        let (stream, actual_rate, secondary_isolated, iso_tag, sec_ll) = if let Some(s) = wasapi_stream {
             let sr = s.format.sample_rate;
-            let tag = match s.mode {
-                sys_win::WasapiRenderMode::SharedCommunications => " · Isolated",
-                sys_win::WasapiRenderMode::Exclusive => " · Exclusive",
-            };
-            (OutputStream::Isolated(s), sr, true, tag)
+            let ll = s.format.low_latency_active;
+            if s.shared_normal {
+                (OutputStream::Wasapi(s), sr, false, "", ll)
+            } else {
+                let tag = match s.mode {
+                    sys_win::WasapiRenderMode::SharedCommunications => " · Isolated",
+                    sys_win::WasapiRenderMode::Exclusive => " · Exclusive",
+                };
+                (OutputStream::Wasapi(s), sr, true, tag, ll)
+            }
         } else {
             let player = make_secondary_player(self.shared.clone(), out_rate, out_ch);
             let oc = cfg.config();
@@ -1381,16 +1581,17 @@ impl Engine {
             }
             .map_err(|e| format!("Could not open secondary output: {e}"))?;
             s.play().map_err(|e| format!("Could not start secondary output: {e}"))?;
-            (OutputStream::Shared(s), out_rate, false, "")
+            (OutputStream::Shared(s), out_rate, false, "", false)
         };
 
+        let ll_tag = if sec_ll { " · LL" } else { "" };
         self.secondary = Some(stream);
         self.secondary_dev_id = wanted;
         self.secondary_dev_name = wanted_name;
         self.secondary_iso_wanted = isolation;
         self.secondary_isolated = secondary_isolated;
         self.active_secondary_id = actual_sec_id;
-        self.secondary_info = Some(format!("{sec_name} ({actual_rate} Hz{iso_tag})"));
+        self.secondary_info = Some(format!("{sec_name} ({actual_rate} Hz{iso_tag}{ll_tag})"));
         self.shared.secondary_active.store(true, Ordering::Release);
         Ok(())
     }
@@ -1406,6 +1607,109 @@ impl Engine {
         self.secondary_info = None;
         self.shared.secondary_failed.store(false, Ordering::Release);
         *self.shared.secondary_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Start, stop, or switch the speaker-bleed AEC loopback reference stream without
+    /// interrupting the main microphone input or output streams.
+    #[allow(dead_code)]
+    pub fn sync_aec(
+        &mut self,
+        enabled: bool,
+        ref_device_id: Option<&str>,
+        ref_fallback_name: Option<&str>,
+    ) -> Result<(), String> {
+        if !enabled {
+            self.stop_aec();
+            return Ok(());
+        }
+        let wanted_id = ref_device_id.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let wanted_name = ref_fallback_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if self.aec_loopback.is_some()
+            && self.aec_dev_id == wanted_id
+            && self.aec_dev_name == wanted_name
+            && !self.shared.aec_failed.load(Ordering::Acquire)
+        {
+            return Ok(());
+        }
+        self.stop_aec();
+
+        let (resolved_id, label_name): (Option<String>, String) = if wanted_id.is_some() || wanted_name.is_some() {
+            let host = cpal::default_host();
+            let dev = find_device_resilient(&host, wanted_id.as_deref(), wanted_name.as_deref(), false)?;
+            let dev_id = dev.id().ok().map(|id| id.to_string());
+            let dev_name = dev
+                .description()
+                .map(|d| d.name().to_string())
+                .unwrap_or_else(|_| "Playback Device".into());
+            (dev_id, dev_name)
+        } else {
+            let host = cpal::default_host();
+            let def_name = host
+                .default_output_device()
+                .and_then(|d| d.description().ok().map(|x| x.name().to_string()))
+                .unwrap_or_else(|| "System Default Playback".into());
+            (None, def_name)
+        };
+
+        let ref_ring = self.shared.aec_ref_ring.clone();
+        let sh_err = self.shared.clone();
+        let stream = sys_win::WasapiLoopbackStream::start(
+            resolved_id.as_deref(),
+            move |info: sys_win::WasapiLoopbackInfo| {
+                let ch = info.channels.max(1);
+                let inv_ch = 1.0 / ch as f32;
+                let mut resampler = Resampler::new(info.sample_rate.max(8_000), INTERNAL_RATE);
+                let mut mono = Vec::with_capacity(4096);
+                let mut out48 = Vec::with_capacity(8192);
+                let max_buffered = BLOCK * 16;
+                Box::new(move |samples: &[f32]| {
+                    mono.clear();
+                    for frame in samples.chunks_exact(ch) {
+                        let sum: f32 = frame.iter().copied().sum();
+                        let v = sum * inv_ch;
+                        mono.push(if v.is_finite() { v } else { 0.0 });
+                    }
+                    if mono.is_empty() {
+                        return;
+                    }
+                    out48.clear();
+                    resampler.process(&mono, &mut out48);
+                    if !out48.is_empty() {
+                        let cur = ref_ring.len();
+                        let room = max_buffered.saturating_sub(cur);
+                        if room > 0 {
+                            let n = out48.len().min(room);
+                            let start = out48.len() - n;
+                            ref_ring.push(&out48[start..]);
+                        }
+                    }
+                })
+            },
+            move |msg| sh_err.report_aec_error(format!("AEC loopback stream error: {msg}")),
+        )?;
+
+        let sr = stream.info.sample_rate;
+        self.aec_loopback = Some(stream);
+        self.aec_dev_id = wanted_id;
+        self.aec_dev_name = wanted_name;
+        self.aec_info = Some(format!("{label_name} ({sr} Hz)"));
+        self.shared.aec_active.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn stop_aec(&mut self) {
+        self.shared.aec_active.store(false, Ordering::Release);
+        self.aec_loopback = None;
+        self.aec_dev_id = None;
+        self.aec_dev_name = None;
+        self.aec_info = None;
+        self.shared.aec_erle_db.store(0.0);
+        self.shared.aec_failed.store(false, Ordering::Release);
+        *self.shared.aec_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
@@ -1517,10 +1821,12 @@ struct Processor {
     last_settings: ChainSettings,
     seen_version: u64,
     seen_prof_ver: u64,
+    seen_vp_ver: u64,
     last_raw_override: bool,
     dsp_load_smooth: f32,
     calib_clip_det: ClipDetector,
     muted_talk: MutedTalkTracker,
+    aec_ref_buf: [f32; BLOCK],
     light_buf: [f32; BLOCK],
     ring: Arc<Ring>,
 }
@@ -1643,6 +1949,21 @@ impl Processor {
             }
         }
 
+        // Capture raw pre-gain 48 kHz DC-blocked speech for 10-second voiceprint enrollment.
+        if sh.vp_enrolling.load(Ordering::Acquire) {
+            if let Ok(mut buf) = sh.vp_buf.try_lock() {
+                let rem = VOICEPRINT_ENROLL_SAMPLES.saturating_sub(buf.len());
+                let take = rem.min(BLOCK);
+                buf.extend_from_slice(&block[..take]);
+                sh.vp_len.store(buf.len(), Ordering::Relaxed);
+                if buf.len() >= VOICEPRINT_ENROLL_SAMPLES
+                    && sh.vp_enrolling.compare_exchange(true, false, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+                {
+                    sh.vp_ready.store(true, Ordering::Release);
+                }
+            }
+        }
+
         let in_peak = block.iter().fold(0f32, |a, x| a.max(x.abs()));
         let in_rms = ac_rms(block);
         sh.input_peak.fetch_max(in_peak);
@@ -1728,6 +2049,14 @@ impl Processor {
             }
         }
 
+        let vv = sh.voiceprint_ver.load(Ordering::Acquire);
+        if vv != self.seen_vp_ver {
+            if let Ok(vp) = sh.voiceprint_profile.try_lock() {
+                self.chain.set_voiceprint_profile(vp.clone());
+                self.seen_vp_ver = vv;
+            }
+        }
+
         let v = sh.version.load(Ordering::Acquire);
         let raw_override = rec_mode == RecMode::Looping && sh.rec_raw.load(Ordering::Acquire);
         if v != self.seen_version || raw_override != self.last_raw_override {
@@ -1745,12 +2074,34 @@ impl Processor {
             self.last_raw_override = raw_override;
         }
 
+        let aec_active = sh.aec_active.load(Ordering::Acquire);
+        let aec_ref_opt = if aec_active {
+            let avail = sh.aec_ref_ring.len();
+            if avail > BLOCK * 10 {
+                sh.aec_ref_ring.skip(avail - BLOCK * 2);
+            }
+            if sh.aec_ref_ring.len() >= BLOCK {
+                let got = sh.aec_ref_ring.pop(&mut self.aec_ref_buf);
+                if got < BLOCK {
+                    self.aec_ref_buf[got..].fill(0.0);
+                }
+            } else {
+                self.aec_ref_buf.fill(0.0);
+            }
+            Some(&self.aec_ref_buf)
+        } else {
+            if sh.aec_ref_ring.len() > 0 {
+                sh.aec_ref_ring.clear();
+            }
+            None
+        };
+
         let sec_active = sh.secondary_active.load(Ordering::Acquire);
         let sec_light = sec_active && sh.secondary_tap_light.load(Ordering::Acquire);
-        let m = if sec_light {
-            self.chain.process_with_tap(block, Some(&mut self.light_buf))
-        } else {
-            self.chain.process_with_tap(block, None)
+        let light_tap_opt = if sec_light { Some(&mut self.light_buf) } else { None };
+        let m = match aec_ref_opt {
+            Some(aec_ref) => self.chain.process_full(block, Some(aec_ref), light_tap_opt),
+            None => self.chain.process_with_tap(block, light_tap_opt),
         };
         sh.muted_vad.store(m.muted_vad);
         if self.muted_talk.update(self.last_settings.muted, m.muted_vad) {
@@ -1773,10 +2124,16 @@ impl Processor {
         sh.expander_in.fetch_max(db_to_lin(m.expander_in_db));
         sh.deesser_red.fetch_max(-m.deesser_db);
         sh.debreath_red.fetch_max(-m.debreath_db);
+        for i in 0..EQ_BANDS {
+            sh.eq_dyn_db[i].store(m.eq_dyn_db[i]);
+        }
         sh.compressor_red.fetch_max(-m.compressor_db);
         sh.compressor_in.fetch_max(db_to_lin(m.compressor_in_db));
         sh.leveler_db.store(m.leveler_db);
         sh.limiter_red.fetch_max(-m.limiter_db);
+        sh.aec_erle_db.store(m.aec_erle_db);
+        sh.voiceprint_match.store(m.voiceprint_match);
+        sh.voiceprint_red_db.store(m.voiceprint_red_db);
 
         // Push 48 kHz processed audio to main output ring, optional monitor ring, and optional secondary output ring
         if sh.monitor_active.load(Ordering::Acquire) {
@@ -2206,6 +2563,11 @@ pub fn start(shared: Arc<Shared>, cfg: &AppConfig) -> Result<Engine, String> {
     shared.secondary_ring.clear();
     shared.secondary_failed.store(false, Ordering::Release);
     *shared.secondary_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    shared.aec_active.store(false, Ordering::Release);
+    shared.aec_ref_ring.clear();
+    shared.aec_erle_db.store(0.0);
+    shared.aec_failed.store(false, Ordering::Release);
+    *shared.aec_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
 
     let host = cpal::default_host();
     let has_failover = cfg.failover_input_device.is_some()
@@ -2276,13 +2638,18 @@ pub fn start(shared: Arc<Shared>, cfg: &AppConfig) -> Result<Engine, String> {
     shared.input_clipped.store(false, Ordering::Release);
     shared.input_clip_events.store(0, Ordering::Relaxed);
     shared.input_clip_rms.store(0.0);
+    for d in &shared.eq_dyn_db {
+        d.store(0.0);
+    }
     shared.leveler_db.store(0.0);
+    shared.voiceprint_match.store(0.0);
+    shared.voiceprint_red_db.store(0.0);
     shared.dsp_load_pct.store(0.0);
     shared.drift_ppm.store(0.0);
     shared.lufs_momentary.store(-70.0);
     shared.lufs_short_term.store(-70.0);
 
-    let raw_ring = Arc::new(Ring::new((in_rate as usize / 2).max(16_384)));
+    let raw_ring = Arc::new(Ring::new((in_rate as usize).max(48_000)));
     let ring = Arc::new(Ring::new(INTERNAL_RATE as usize * 2));
     let dsp_wake = Arc::new(sys_win::WinEvent::new().ok_or_else(|| "Could not create DSP wakeup event".to_string())?);
     let dsp_stop = Arc::new(AtomicBool::new(false));
@@ -2294,23 +2661,92 @@ pub fn start(shared: Arc<Shared>, cfg: &AppConfig) -> Result<Engine, String> {
             chain.set_noise_profile(Some(prof.as_slice()), ref_gain);
         }
     }
-
-    let ingest = CaptureIngest {
-        shared: shared.clone(),
-        in_rate: in_rate as f32,
-        channels: in_ch,
-        pick_channel: cfg.input_channel.map(|c| c as usize).filter(|c| *c < in_ch),
-        mono: Vec::with_capacity(16_384),
-        clip_det: ClipDetector::default(),
-        raw_ring: raw_ring.clone(),
-        dsp_wake: dsp_wake.clone(),
-        rt_guard: None,
+    let vp_ver = shared.voiceprint_ver.load(Ordering::Acquire);
+    let seeded_vp = if vp_ver > 0 {
+        shared.voiceprint_profile.lock().ok().and_then(|g| g.clone())
+    } else {
+        shared
+            .voiceprint_profile
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .or_else(|| cfg.voiceprint_profile.clone())
     };
+    chain.set_voiceprint_profile(seeded_vp);
+
+    let pick_ch = cfg.input_channel.map(|c| c as usize);
+    let native_in = if (cfg.raw_capture || cfg.low_latency_shared) && !active_input_id.is_empty() {
+        let sh_in = shared.clone();
+        let sh_err = shared.clone();
+        let raw_ring_in = raw_ring.clone();
+        let dsp_wake_in = dsp_wake.clone();
+        sys_win::WasapiInputStream::start(
+            &active_input_id,
+            cfg.raw_capture,
+            cfg.low_latency_shared,
+            move |info| {
+                let mut ingest = CaptureIngest {
+                    shared: sh_in,
+                    in_rate: info.sample_rate as f32,
+                    channels: info.channels,
+                    pick_channel: pick_ch.filter(|c| *c < info.channels),
+                    mono: Vec::with_capacity(16_384),
+                    clip_det: ClipDetector::default(),
+                    raw_ring: raw_ring_in,
+                    dsp_wake: dsp_wake_in,
+                    rt_guard: None,
+                };
+                Box::new(move |samples: &[f32]| ingest.handle(samples))
+            },
+            move |msg| sh_err.report_error(format!("Input stream error: {msg}")),
+        )
+        .ok()
+    } else {
+        None
+    };
+
+    let (input, actual_in_rate, actual_in_ch, input_raw_active, input_low_latency_active, input_period_frames) =
+        if let Some(s) = native_in {
+            let info = s.info;
+            (
+                InputStream::Native(s),
+                info.sample_rate,
+                info.channels,
+                info.raw_active,
+                info.low_latency_active,
+                info.period_frames,
+            )
+        } else {
+            let ingest = CaptureIngest {
+                shared: shared.clone(),
+                in_rate: in_rate as f32,
+                channels: in_ch,
+                pick_channel: pick_ch.filter(|c| *c < in_ch),
+                mono: Vec::with_capacity(16_384),
+                clip_det: ClipDetector::default(),
+                raw_ring: raw_ring.clone(),
+                dsp_wake: dsp_wake.clone(),
+                rt_guard: None,
+            };
+            let ic = in_cfg.config();
+            let s = match in_cfg.sample_format() {
+                SampleFormat::F32 => build_input::<f32>(&in_dev, ic, ingest),
+                SampleFormat::I16 => build_input::<i16>(&in_dev, ic, ingest),
+                SampleFormat::I32 => build_input::<i32>(&in_dev, ic, ingest),
+                SampleFormat::U16 => build_input::<u16>(&in_dev, ic, ingest),
+                SampleFormat::U8 => build_input::<u8>(&in_dev, ic, ingest),
+                SampleFormat::F64 => build_input::<f64>(&in_dev, ic, ingest),
+                f => return Err(format!("Unsupported input sample format {f}")),
+            }
+            .map_err(|e| format!("Could not open input: {e}"))?;
+            (InputStream::Shared(s), in_rate, in_ch, false, false, 0)
+        };
+
     let processor = Processor {
         shared: shared.clone(),
         raw_ring,
         raw_scratch: vec![0.0; 4096],
-        to_internal: Resampler::new(in_rate, INTERNAL_RATE),
+        to_internal: Resampler::new(actual_in_rate, INTERNAL_RATE),
         dc_blocker: DcBlocker::default(),
         pending: Vec::with_capacity(32_768),
         chain,
@@ -2318,10 +2754,12 @@ pub fn start(shared: Arc<Shared>, cfg: &AppConfig) -> Result<Engine, String> {
         last_settings: chain_settings,
         seen_version: shared.version.load(Ordering::Acquire),
         seen_prof_ver: prof_ver,
+        seen_vp_ver: vp_ver,
         last_raw_override: false,
         dsp_load_smooth: 0.0,
         calib_clip_det: ClipDetector::default(),
         muted_talk: MutedTalkTracker::default(),
+        aec_ref_buf: [0.0; BLOCK],
         light_buf: [0.0; BLOCK],
         ring: ring.clone(),
     };
@@ -2341,18 +2779,6 @@ pub fn start(shared: Arc<Shared>, cfg: &AppConfig) -> Result<Engine, String> {
         fade_in_rem: 0,
     };
 
-    let ic = in_cfg.config();
-    let input = match in_cfg.sample_format() {
-        SampleFormat::F32 => build_input::<f32>(&in_dev, ic, ingest),
-        SampleFormat::I16 => build_input::<i16>(&in_dev, ic, ingest),
-        SampleFormat::I32 => build_input::<i32>(&in_dev, ic, ingest),
-        SampleFormat::U16 => build_input::<u16>(&in_dev, ic, ingest),
-        SampleFormat::U8 => build_input::<u8>(&in_dev, ic, ingest),
-        SampleFormat::F64 => build_input::<f64>(&in_dev, ic, ingest),
-        f => return Err(format!("Unsupported input sample format {f}")),
-    }
-    .map_err(|e| format!("Could not open input: {e}"))?;
-
     let is_vc = is_virtual_cable_output(&out_name);
     let ducking_disabled = sys_win::get_windows_ducking_disabled();
 
@@ -2360,10 +2786,11 @@ pub fn start(shared: Arc<Shared>, cfg: &AppConfig) -> Result<Engine, String> {
         let sh_p = shared.clone();
         let ring_p = ring.clone();
         let sh_e = shared.clone();
-        sys_win::WasapiOutputStream::start(
+        sys_win::WasapiOutputStream::start_with_opts(
             &active_output_id,
             out_rate,
             mode,
+            cfg.low_latency_shared,
             move |sr, ch| {
                 let mut p = make_player(sh_p, ring_p, sr, ch);
                 Box::new(move |buf: &mut [f32]| p.fill(buf))
@@ -2372,7 +2799,7 @@ pub fn start(shared: Arc<Shared>, cfg: &AppConfig) -> Result<Engine, String> {
         )
     };
 
-    let mut isolated_out: Option<sys_win::WasapiOutputStream> = None;
+    let mut wasapi_out: Option<sys_win::WasapiOutputStream> = None;
     let mut output_isolation_note: Option<String> = None;
 
     match cfg.screen_share_isolation {
@@ -2380,11 +2807,11 @@ pub fn start(shared: Arc<Shared>, cfg: &AppConfig) -> Result<Engine, String> {
         ScreenShareIsolation::Auto => {
             if ducking_disabled {
                 match try_wasapi(sys_win::WasapiRenderMode::SharedCommunications) {
-                    Ok(s) => isolated_out = Some(s),
+                    Ok(s) => wasapi_out = Some(s),
                     Err(e1) => {
                         if is_vc {
                             match try_wasapi(sys_win::WasapiRenderMode::Exclusive) {
-                                Ok(s) => isolated_out = Some(s),
+                                Ok(s) => wasapi_out = Some(s),
                                 Err(e2) => {
                                     output_isolation_note =
                                         Some(format!("Screen-share isolation fell back to standard mode ({e1}; {e2})"));
@@ -2397,7 +2824,7 @@ pub fn start(shared: Arc<Shared>, cfg: &AppConfig) -> Result<Engine, String> {
                 }
             } else if is_vc {
                 match try_wasapi(sys_win::WasapiRenderMode::Exclusive) {
-                    Ok(s) => isolated_out = Some(s),
+                    Ok(s) => wasapi_out = Some(s),
                     Err(e) => {
                         output_isolation_note = Some(format!(
                             "{e}. Set Windows Sound Panel → Communications → \"Do nothing\" for OBS-safe Shared Isolated mode, or enable Exclusive Mode on VB-Cable."
@@ -2407,13 +2834,13 @@ pub fn start(shared: Arc<Shared>, cfg: &AppConfig) -> Result<Engine, String> {
             }
         }
         ScreenShareIsolation::SharedCommunications => match try_wasapi(sys_win::WasapiRenderMode::SharedCommunications) {
-            Ok(s) => isolated_out = Some(s),
+            Ok(s) => wasapi_out = Some(s),
             Err(e) => output_isolation_note = Some(e),
         },
         ScreenShareIsolation::Exclusive => {
             if is_vc {
                 match try_wasapi(sys_win::WasapiRenderMode::Exclusive) {
-                    Ok(s) => isolated_out = Some(s),
+                    Ok(s) => wasapi_out = Some(s),
                     Err(e) => output_isolation_note = Some(e),
                 }
             } else {
@@ -2425,29 +2852,54 @@ pub fn start(shared: Arc<Shared>, cfg: &AppConfig) -> Result<Engine, String> {
         }
     }
 
-    let (output, output_isolation, actual_out_rate, actual_out_ch) = if let Some(s) = isolated_out {
-        let iso = match s.mode {
-            sys_win::WasapiRenderMode::SharedCommunications => ActiveIsolation::SharedCommunications,
-            sys_win::WasapiRenderMode::Exclusive => ActiveIsolation::Exclusive,
-        };
-        let sr = s.format.sample_rate;
-        let ch = s.format.channels;
-        (OutputStream::Isolated(s), iso, sr, ch)
-    } else {
-        let player = make_player(shared.clone(), ring, out_rate, out_ch);
-        let oc = out_cfg.config();
-        let s = match out_cfg.sample_format() {
-            SampleFormat::F32 => build_output::<f32>(&out_dev, oc, player),
-            SampleFormat::I16 => build_output::<i16>(&out_dev, oc, player),
-            SampleFormat::I32 => build_output::<i32>(&out_dev, oc, player),
-            SampleFormat::U16 => build_output::<u16>(&out_dev, oc, player),
-            SampleFormat::U8 => build_output::<u8>(&out_dev, oc, player),
-            SampleFormat::F64 => build_output::<f64>(&out_dev, oc, player),
-            f => return Err(format!("Unsupported output sample format {f}")),
+    if wasapi_out.is_none() && cfg.low_latency_shared && !active_output_id.is_empty() {
+        let sh_p = shared.clone();
+        let ring_p = ring.clone();
+        let sh_e = shared.clone();
+        if let Ok(s) = sys_win::WasapiOutputStream::start_shared_normal(
+            &active_output_id,
+            out_rate,
+            true,
+            move |sr, ch| {
+                let mut p = make_player(sh_p, ring_p, sr, ch);
+                Box::new(move |buf: &mut [f32]| p.fill(buf))
+            },
+            move |msg| sh_e.report_error(format!("Output stream error: {msg}")),
+        ) {
+            wasapi_out = Some(s);
         }
-        .map_err(|e| format!("Could not open output: {e}"))?;
-        (OutputStream::Shared(s), ActiveIsolation::None, out_rate, out_ch)
-    };
+    }
+
+    let (output, output_isolation, actual_out_rate, actual_out_ch, output_low_latency_active, output_period_frames) =
+        if let Some(s) = wasapi_out {
+            let iso = if s.shared_normal {
+                ActiveIsolation::None
+            } else {
+                match s.mode {
+                    sys_win::WasapiRenderMode::SharedCommunications => ActiveIsolation::SharedCommunications,
+                    sys_win::WasapiRenderMode::Exclusive => ActiveIsolation::Exclusive,
+                }
+            };
+            let sr = s.format.sample_rate;
+            let ch = s.format.channels;
+            let ll = s.format.low_latency_active;
+            let pf = s.format.period_frames;
+            (OutputStream::Wasapi(s), iso, sr, ch, ll, pf)
+        } else {
+            let player = make_player(shared.clone(), ring, out_rate, out_ch);
+            let oc = out_cfg.config();
+            let s = match out_cfg.sample_format() {
+                SampleFormat::F32 => build_output::<f32>(&out_dev, oc, player),
+                SampleFormat::I16 => build_output::<i16>(&out_dev, oc, player),
+                SampleFormat::I32 => build_output::<i32>(&out_dev, oc, player),
+                SampleFormat::U16 => build_output::<u16>(&out_dev, oc, player),
+                SampleFormat::U8 => build_output::<u8>(&out_dev, oc, player),
+                SampleFormat::F64 => build_output::<f64>(&out_dev, oc, player),
+                f => return Err(format!("Unsupported output sample format {f}")),
+            }
+            .map_err(|e| format!("Could not open output: {e}"))?;
+            (OutputStream::Shared(s), ActiveIsolation::None, out_rate, out_ch, false, 0)
+        };
 
     let stop_flag = dsp_stop.clone();
     let wake_flag = dsp_wake.clone();
@@ -2456,15 +2908,28 @@ pub fn start(shared: Arc<Shared>, cfg: &AppConfig) -> Result<Engine, String> {
         .spawn(move || processor.run_worker(stop_flag, wake_flag))
         .map_err(|e| format!("Could not start DSP thread: {e}"))?;
 
+    let in_raw_tag = if input_raw_active { " · RAW" } else { "" };
+    let in_ll_tag = if input_low_latency_active { " · LL" } else { "" };
     let iso_tag = match output_isolation {
         ActiveIsolation::SharedCommunications => " · Isolated",
         ActiveIsolation::Exclusive => " · Exclusive",
         ActiveIsolation::None => "",
     };
+    let out_ll_tag = if output_low_latency_active { " · LL" } else { "" };
     let failover_tag = if using_failover_input { " [Failover]" } else { "" };
     let info = format!(
-        "{}{} ({} Hz, {} ch)  →  {} ({} Hz, {} ch{})",
-        in_name, failover_tag, in_rate, in_ch, out_name, actual_out_rate, actual_out_ch, iso_tag
+        "{}{} ({} Hz, {} ch{}{})  →  {} ({} Hz, {} ch{}{})",
+        in_name,
+        failover_tag,
+        actual_in_rate,
+        actual_in_ch,
+        in_raw_tag,
+        in_ll_tag,
+        out_name,
+        actual_out_rate,
+        actual_out_ch,
+        iso_tag,
+        out_ll_tag,
     );
     let mut engine = Engine {
         input: Some(input),
@@ -2472,6 +2937,7 @@ pub fn start(shared: Arc<Shared>, cfg: &AppConfig) -> Result<Engine, String> {
         dsp_wake,
         dsp_thread: Some(dsp_thread),
         _output: output,
+        low_latency_shared: cfg.low_latency_shared,
         monitor: None,
         monitor_dev_id: None,
         monitor_dev_name: None,
@@ -2480,6 +2946,9 @@ pub fn start(shared: Arc<Shared>, cfg: &AppConfig) -> Result<Engine, String> {
         secondary_dev_id: None,
         secondary_dev_name: None,
         secondary_iso_wanted: ScreenShareIsolation::Auto,
+        aec_loopback: None,
+        aec_dev_id: None,
+        aec_dev_name: None,
         shared,
         active_input_id,
         active_output_id,
@@ -2493,9 +2962,15 @@ pub fn start(shared: Arc<Shared>, cfg: &AppConfig) -> Result<Engine, String> {
         windows_ducking_disabled: ducking_disabled,
         monitor_isolated: false,
         secondary_isolated: false,
+        input_raw_active,
+        input_low_latency_active,
+        input_period_frames,
+        output_low_latency_active,
+        output_period_frames,
         info,
         monitor_info: None,
         secondary_info: None,
+        aec_info: None,
     };
 
     engine
@@ -2529,6 +3004,15 @@ pub fn start(shared: Arc<Shared>, cfg: &AppConfig) -> Result<Engine, String> {
             cfg.screen_share_isolation,
         ) {
             engine.shared.report_secondary_error(e);
+        }
+    }
+    if cfg.chain.aec.enabled {
+        if let Err(e) = engine.sync_aec(
+            true,
+            cfg.aec_ref_device.as_deref(),
+            cfg.aec_ref_device_name.as_deref(),
+        ) {
+            engine.shared.report_aec_error(e);
         }
     }
     Ok(engine)
@@ -3276,6 +3760,119 @@ mod tests {
         assert_eq!(sh.take_secondary_error().as_deref(), Some("secondary unplugged"));
         assert!(!sh.secondary_failed.load(Ordering::Acquire));
         assert_eq!(sh.take_secondary_error(), None);
+    }
+
+    #[test]
+    fn shared_items_16_to_18_telemetry_defaults_and_aec_error_lifecycle() {
+        let cfg = AppConfig::default();
+        let sh = Shared::new(&cfg);
+
+        // Item 16: Dynamic EQ gain offsets default to 0.0 dB
+        for band in &sh.eq_dyn_db {
+            assert_eq!(band.load(), 0.0);
+        }
+
+        // Item 17: AEC defaults & error take/clear lifecycle
+        assert!(!sh.aec_active.load(Ordering::Acquire));
+        assert_eq!(sh.aec_erle_db.load(), 0.0);
+        assert!(!sh.aec_failed.load(Ordering::Acquire));
+        assert_eq!(sh.take_aec_error(), None);
+        sh.report_aec_error("loopback endpoint removed".into());
+        assert!(sh.aec_failed.load(Ordering::Acquire));
+        assert_eq!(sh.take_aec_error().as_deref(), Some("loopback endpoint removed"));
+        assert!(!sh.aec_failed.load(Ordering::Acquire));
+        assert_eq!(sh.take_aec_error(), None);
+
+        // Item 18: Voiceprint telemetry & profile version lifecycle
+        assert_eq!(sh.voiceprint_match.load(), 0.0);
+        assert_eq!(sh.voiceprint_red_db.load(), 0.0);
+        assert_eq!(sh.voiceprint_ver.load(Ordering::Acquire), 0);
+        let prof = VoiceprintProfile { enrolled_frames: 120, ..Default::default() };
+        sh.set_voiceprint_profile(Some(prof));
+        assert_eq!(sh.voiceprint_ver.load(Ordering::Acquire), 1);
+        sh.set_voiceprint_profile(None);
+        assert_eq!(sh.voiceprint_ver.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn voiceprint_enrollment_buffer_lifecycle_and_aec_ring_trim() {
+        assert_eq!(VOICEPRINT_ENROLL_SECS, 10);
+        assert_eq!(VOICEPRINT_ENROLL_SAMPLES, 480_000);
+
+        let mut cfg = AppConfig::default();
+        cfg.chain.bypass = true; // fast deterministic path through Processor::process_block
+        let sh = Shared::new(&cfg);
+
+        // Initial idle state
+        assert_eq!(sh.voiceprint_enroll_progress(), None);
+        assert!(!sh.is_voiceprint_enroll_ready());
+        assert!(sh.take_voiceprint_enroll_samples().is_none());
+
+        // Start then cancel resets state cleanly
+        sh.start_voiceprint_enroll();
+        assert_eq!(sh.voiceprint_enroll_progress(), Some(0.0));
+        sh.cancel_voiceprint_enroll();
+        assert_eq!(sh.voiceprint_enroll_progress(), None);
+        assert!(!sh.is_voiceprint_enroll_ready());
+
+        // Drive Processor::process_block through a full 10-second enrollment capture
+        let mut proc = Processor {
+            shared: sh.clone(),
+            raw_ring: Arc::new(Ring::new(4096)),
+            raw_scratch: vec![0.0; 4096],
+            to_internal: Resampler::new(INTERNAL_RATE, INTERNAL_RATE),
+            dc_blocker: DcBlocker::default(),
+            pending: Vec::new(),
+            chain: Chain::new(cfg.chain),
+            loudness: LoudnessMeter::default(),
+            last_settings: cfg.chain,
+            seen_version: sh.version.load(Ordering::Acquire),
+            seen_prof_ver: sh.noise_profile_ver.load(Ordering::Acquire),
+            seen_vp_ver: sh.voiceprint_ver.load(Ordering::Acquire),
+            last_raw_override: false,
+            dsp_load_smooth: 0.0,
+            calib_clip_det: ClipDetector::default(),
+            muted_talk: MutedTalkTracker::default(),
+            aec_ref_buf: [0.0; BLOCK],
+            light_buf: [0.0; BLOCK],
+            ring: Arc::new(Ring::new(INTERNAL_RATE as usize * 2)),
+        };
+
+        // Also verify AEC ref ring tight-latency trimming (> BLOCK * 10 skips down to BLOCK * 2 before popping BLOCK)
+        sh.aec_active.store(true, Ordering::Release);
+        let stale = vec![0.25f32; BLOCK * 12];
+        assert_eq!(sh.aec_ref_ring.push(&stale), BLOCK * 12);
+        let mut blk = [0.0f32; BLOCK];
+        proc.process_block(&mut blk);
+        // After skipping 12 -> 2 blocks and popping 1 block, exactly 1 block remains
+        assert_eq!(sh.aec_ref_ring.len(), BLOCK);
+        sh.aec_active.store(false, Ordering::Release);
+        proc.process_block(&mut blk);
+        assert_eq!(sh.aec_ref_ring.len(), 0);
+
+        // Full 10-second voiceprint enrollment capture (1000 blocks of 480 samples)
+        sh.start_voiceprint_enroll();
+        let total_blocks = VOICEPRINT_ENROLL_SAMPLES / BLOCK;
+        for b in 0..total_blocks {
+            let mut block = [0.0f32; BLOCK];
+            for (i, s) in block.iter_mut().enumerate() {
+                let n = (b * BLOCK + i) as f32;
+                *s = 0.2 * (std::f32::consts::TAU * 220.0 * n / INTERNAL_RATE as f32).sin();
+            }
+            proc.process_block(&mut block);
+            if b + 1 == total_blocks / 2 {
+                let p = sh.voiceprint_enroll_progress().expect("enrolling mid-capture");
+                assert!((p - 0.5).abs() < 0.01, "mid progress={p}");
+                assert!(!sh.is_voiceprint_enroll_ready());
+            }
+        }
+        assert_eq!(sh.voiceprint_enroll_progress(), None);
+        assert!(sh.is_voiceprint_enroll_ready());
+        let samples = sh.take_voiceprint_enroll_samples().expect("completed samples");
+        assert_eq!(samples.len(), VOICEPRINT_ENROLL_SAMPLES);
+        // Consumed once -> subsequent reads return idle/None
+        assert!(!sh.is_voiceprint_enroll_ready());
+        assert!(sh.take_voiceprint_enroll_samples().is_none());
     }
 
     #[test]
