@@ -224,10 +224,9 @@ impl ClipDetector {
             }
         }
         if max_run >= 3 {
-            if triggered_hard {
-                self.recent_hard = 0;
-                self.window_samples = 0;
-            }
+            // Reset dense hard-rail counter too so a flat-top clip doesn't immediately double-fire.
+            self.recent_hard = 0;
+            self.window_samples = 0;
             if crossed_three { total_rail.max(3) } else { total_rail }
         } else if triggered_hard {
             self.recent_hard = 0;
@@ -1302,6 +1301,13 @@ impl Engine {
         let host = cpal::default_host();
         let dev = find_device_resilient(&host, device_id, fallback_name, false)?;
         let actual_mon_id = dev.id().ok().map(|id| id.to_string());
+        let name = dev.description().map(|x| x.name().to_string()).unwrap_or_default();
+        if is_feedback_loop_pair(&self.active_input_name, &name) {
+            return Err(format!(
+                "Blocked feedback loop: monitor output \"{name}\" loops back into input \"{}\".",
+                self.active_input_name
+            ));
+        }
         let cfg = dev.default_output_config().map_err(|e| format!("Monitor device: {e}"))?;
         let out_rate = cfg.sample_rate();
         let out_ch = cfg.channels() as usize;
@@ -1384,7 +1390,6 @@ impl Engine {
             (OutputStream::Shared(s), out_rate, false, false)
         };
 
-        let name = dev.description().map(|x| x.name().to_string()).unwrap_or_default();
         self.monitor = Some(stream);
         self.monitor_dev_id = wanted;
         self.monitor_dev_name = wanted_name;
@@ -1679,12 +1684,12 @@ impl Engine {
                     resampler.process(&mono, &mut out48);
                     if !out48.is_empty() {
                         let cur = ref_ring.len();
-                        let room = max_buffered.saturating_sub(cur);
-                        if room > 0 {
-                            let n = out48.len().min(room);
-                            let start = out48.len() - n;
-                            ref_ring.push(&out48[start..]);
+                        let overflow = cur.saturating_add(out48.len()).saturating_sub(max_buffered);
+                        if overflow > 0 {
+                            ref_ring.skip(overflow.min(cur));
                         }
+                        let start = out48.len().saturating_sub(max_buffered);
+                        ref_ring.push(&out48[start..]);
                     }
                 })
             },
@@ -1722,6 +1727,7 @@ struct CaptureIngest {
     channels: usize,
     pick_channel: Option<usize>,
     mono: Vec<f32>,
+    clip_peaks: Vec<f32>,
     clip_det: ClipDetector,
     raw_ring: Arc<Ring>,
     dsp_wake: Arc<sys_win::WinEvent>,
@@ -1739,6 +1745,7 @@ impl CaptureIngest {
             sys_win::enable_denormals_ftz_daz();
         }
         self.mono.clear();
+        self.clip_peaks.clear();
         let ch = self.channels.max(1);
         let frames = data.len() / ch;
         if frames > 0 {
@@ -1746,14 +1753,31 @@ impl CaptureIngest {
             self.shared.in_frames_total.fetch_add(frames as u64, Ordering::Relaxed);
         }
         for frame in data.chunks_exact(ch) {
-            let v = match self.pick_channel {
-                Some(c) if c < frame.len() => frame[c].to_sample::<f32>(),
-                _ => frame.iter().map(|s| s.to_sample::<f32>()).sum::<f32>() / frame.len() as f32,
+            let (v, pk) = match self.pick_channel {
+                Some(c) if c < frame.len() => {
+                    let s = frame[c].to_sample::<f32>();
+                    let clean = if s.is_finite() { s } else { 0.0 };
+                    (clean, clean)
+                }
+                _ => {
+                    let mut sum = 0.0f32;
+                    let mut max_s = 0.0f32;
+                    for s in frame {
+                        let f = s.to_sample::<f32>();
+                        let clean = if f.is_finite() { f } else { 0.0 };
+                        sum += clean;
+                        if clean.abs() > max_s.abs() {
+                            max_s = clean;
+                        }
+                    }
+                    (sum / frame.len() as f32, max_s)
+                }
             };
             self.mono.push(v);
+            self.clip_peaks.push(pk);
         }
         if self.shared.rec_mode() != RecMode::Looping {
-            if self.clip_det.feed(&self.mono) > 0 {
+            if self.clip_det.feed(&self.clip_peaks) > 0 {
                 let rms = ac_rms(&self.mono);
                 self.shared.input_clip_rms.fetch_max(rms);
                 self.shared.input_clip_events.fetch_add(1, Ordering::Relaxed);
@@ -1807,6 +1831,15 @@ impl MutedTalkTracker {
     }
 }
 
+/// Returns `true` when any local audition/tuning mode is active (Mic-Check Loop,
+/// De-Esser Audition, or EQ Band Solo). When headphone Monitor is active, live outputs
+/// (Discord / OBS / Secondary Output) are smoothly muted so these diagnostic feeds never leak live.
+pub fn is_auditioning(rec_mode: RecMode, s: &ChainSettings) -> bool {
+    rec_mode == RecMode::Looping
+        || (!s.bypass
+            && ((s.deesser.enabled && s.deesser.audition) || (s.eq.enabled && s.eq.solo.is_some())))
+}
+
 /// Dedicated real-time DSP worker thread: drains `raw_ring`, resamples to 48 kHz,
 /// runs the full filter chain (including DeepFilterNet3 / RNNoise), and feeds output & monitor rings.
 struct Processor {
@@ -1823,6 +1856,7 @@ struct Processor {
     seen_prof_ver: u64,
     seen_vp_ver: u64,
     last_raw_override: bool,
+    was_live_muted_for_audition: bool,
     dsp_load_smooth: f32,
     calib_clip_det: ClipDetector,
     muted_talk: MutedTalkTracker,
@@ -1933,9 +1967,12 @@ impl Processor {
         }
 
         let sh = &self.shared;
+        let is_looping = rec_mode == RecMode::Looping;
+
         // Capture raw pre-gain room noise (profile_gain_db = 0.0) so SpectralProcessor
         // automatically tracks any future Input Gain changes or Auto-Calibrate adjustments.
-        if sh.np_learning.load(Ordering::Acquire) {
+        // Skip while Mic-Check Loop is playing so looped audio never poisons live calibration captures.
+        if !is_looping && sh.np_learning.load(Ordering::Acquire) {
             if let Ok(mut buf) = sh.np_buf.try_lock() {
                 let rem = NOISE_LEARN_SAMPLES.saturating_sub(buf.len());
                 let take = rem.min(BLOCK);
@@ -1950,7 +1987,7 @@ impl Processor {
         }
 
         // Capture raw pre-gain 48 kHz DC-blocked speech for 10-second voiceprint enrollment.
-        if sh.vp_enrolling.load(Ordering::Acquire) {
+        if !is_looping && sh.vp_enrolling.load(Ordering::Acquire) {
             if let Ok(mut buf) = sh.vp_buf.try_lock() {
                 let rem = VOICEPRINT_ENROLL_SAMPLES.saturating_sub(buf.len());
                 let take = rem.min(BLOCK);
@@ -1971,67 +2008,69 @@ impl Processor {
         sh.pre_tap.push(block);
 
         // Smart Auto-Calibrate 48 kHz raw pre-gain capture (zero-cost single atomic check when idle)
-        match calib_mode {
-            CalibCapMode::Idle => {}
-            CalibCapMode::Quiet => {
-                if let Ok(mut buf) = sh.calib_quiet_buf.try_lock() {
-                    let rem = CALIB_QUIET_SAMPLES.saturating_sub(buf.len());
-                    let take = rem.min(BLOCK);
-                    buf.extend_from_slice(&block[..take]);
-                    sh.calib_quiet_len.store(buf.len(), Ordering::Relaxed);
-                    if buf.len() >= CALIB_QUIET_SAMPLES
-                        && sh
-                            .calib_mode
-                            .compare_exchange(
-                                CalibCapMode::Quiet as u8,
-                                CalibCapMode::Idle as u8,
-                                Ordering::AcqRel,
-                                Ordering::Relaxed,
-                            )
-                            .is_ok()
-                    {
-                        sh.calib_quiet_ready.store(true, Ordering::Release);
-                    }
-                }
-            }
-            CalibCapMode::Voice => {
-                let thresh = sh.calib_voice_thresh_lin.load();
-                let above = in_rms >= thresh;
-                if above {
-                    sh.calib_voice_started.store(true, Ordering::Release);
-                    sh.calib_voice_tail.store(18, Ordering::Relaxed); // 180 ms syllable tail
-                }
-                if sh.calib_voice_started.load(Ordering::Acquire) {
-                    if calib_clips > 0 {
-                        sh.calib_clipped_samples.fetch_add(calib_clips, Ordering::Relaxed);
-                    }
-                    if let Ok(mut buf) = sh.calib_voice_buf.try_lock() {
-                        let rem = CALIB_VOICE_MAX_SAMPLES.saturating_sub(buf.len());
+        if !is_looping {
+            match calib_mode {
+                CalibCapMode::Idle => {}
+                CalibCapMode::Quiet => {
+                    if let Ok(mut buf) = sh.calib_quiet_buf.try_lock() {
+                        let rem = CALIB_QUIET_SAMPLES.saturating_sub(buf.len());
                         let take = rem.min(BLOCK);
                         buf.extend_from_slice(&block[..take]);
-                        let active_now = if above {
-                            sh.calib_voice_active.fetch_add(take, Ordering::Relaxed) + take
-                        } else {
-                            let tail = sh.calib_voice_tail.load(Ordering::Relaxed);
-                            if tail > 0 {
-                                sh.calib_voice_tail.store(tail - 1, Ordering::Relaxed);
-                                sh.calib_voice_active.fetch_add(take, Ordering::Relaxed) + take
-                            } else {
-                                sh.calib_voice_active.load(Ordering::Relaxed)
-                            }
-                        };
-                        if (active_now >= CALIB_VOICE_TARGET_ACTIVE || buf.len() >= CALIB_VOICE_MAX_SAMPLES)
+                        sh.calib_quiet_len.store(buf.len(), Ordering::Relaxed);
+                        if buf.len() >= CALIB_QUIET_SAMPLES
                             && sh
                                 .calib_mode
                                 .compare_exchange(
-                                    CalibCapMode::Voice as u8,
+                                    CalibCapMode::Quiet as u8,
                                     CalibCapMode::Idle as u8,
                                     Ordering::AcqRel,
                                     Ordering::Relaxed,
                                 )
                                 .is_ok()
                         {
-                            sh.calib_voice_ready.store(true, Ordering::Release);
+                            sh.calib_quiet_ready.store(true, Ordering::Release);
+                        }
+                    }
+                }
+                CalibCapMode::Voice => {
+                    let thresh = sh.calib_voice_thresh_lin.load();
+                    let above = in_rms >= thresh;
+                    if above {
+                        sh.calib_voice_started.store(true, Ordering::Release);
+                        sh.calib_voice_tail.store(18, Ordering::Relaxed); // 180 ms syllable tail
+                    }
+                    if sh.calib_voice_started.load(Ordering::Acquire) {
+                        if calib_clips > 0 {
+                            sh.calib_clipped_samples.fetch_add(calib_clips, Ordering::Relaxed);
+                        }
+                        if let Ok(mut buf) = sh.calib_voice_buf.try_lock() {
+                            let rem = CALIB_VOICE_MAX_SAMPLES.saturating_sub(buf.len());
+                            let take = rem.min(BLOCK);
+                            buf.extend_from_slice(&block[..take]);
+                            let active_now = if above {
+                                sh.calib_voice_active.fetch_add(take, Ordering::Relaxed) + take
+                            } else {
+                                let tail = sh.calib_voice_tail.load(Ordering::Relaxed);
+                                if tail > 0 {
+                                    sh.calib_voice_tail.store(tail - 1, Ordering::Relaxed);
+                                    sh.calib_voice_active.fetch_add(take, Ordering::Relaxed) + take
+                                } else {
+                                    sh.calib_voice_active.load(Ordering::Relaxed)
+                                }
+                            };
+                            if (active_now >= CALIB_VOICE_TARGET_ACTIVE || buf.len() >= CALIB_VOICE_MAX_SAMPLES)
+                                && sh
+                                    .calib_mode
+                                    .compare_exchange(
+                                        CalibCapMode::Voice as u8,
+                                        CalibCapMode::Idle as u8,
+                                        Ordering::AcqRel,
+                                        Ordering::Relaxed,
+                                    )
+                                    .is_ok()
+                            {
+                                sh.calib_voice_ready.store(true, Ordering::Release);
+                            }
                         }
                     }
                 }
@@ -2075,9 +2114,9 @@ impl Processor {
         }
 
         let aec_active = sh.aec_active.load(Ordering::Acquire);
-        let aec_ref_opt = if aec_active {
+        let aec_ref_opt = if aec_active && !is_looping {
             let avail = sh.aec_ref_ring.len();
-            if avail > BLOCK * 10 {
+            if avail > BLOCK * 5 {
                 sh.aec_ref_ring.skip(avail - BLOCK * 2);
             }
             if sh.aec_ref_ring.len() >= BLOCK {
@@ -2103,9 +2142,13 @@ impl Processor {
             Some(aec_ref) => self.chain.process_full(block, Some(aec_ref), light_tap_opt),
             None => self.chain.process_with_tap(block, light_tap_opt),
         };
-        sh.muted_vad.store(m.muted_vad);
-        if self.muted_talk.update(self.last_settings.muted, m.muted_vad) {
-            sh.muted_talk_alert.store(true, Ordering::Release);
+        if is_looping {
+            sh.muted_vad.store(0.0);
+        } else {
+            sh.muted_vad.store(m.muted_vad);
+            if self.muted_talk.update(self.last_settings.muted, m.muted_vad) {
+                sh.muted_talk_alert.store(true, Ordering::Release);
+            }
         }
 
         self.loudness.process(block);
@@ -2135,18 +2178,55 @@ impl Processor {
         sh.voiceprint_match.store(m.voiceprint_match);
         sh.voiceprint_red_db.store(m.voiceprint_red_db);
 
-        // Push 48 kHz processed audio to main output ring, optional monitor ring, and optional secondary output ring
-        if sh.monitor_active.load(Ordering::Acquire) {
+        // Push 48 kHz processed audio to optional monitor ring, main output ring, and optional secondary ring.
+        // When headphone Monitor is active during Mic-Check Loop, De-Esser Audition, or EQ Solo,
+        // smoothly mute main & secondary live outputs so diagnostic feeds stay private to Monitor.
+        let monitor_on = sh.monitor_active.load(Ordering::Acquire);
+        if monitor_on {
             sh.monitor_ring.push(block);
         }
-        if sec_active {
-            if sec_light {
-                sh.secondary_ring.push(&self.light_buf);
-            } else {
-                sh.secondary_ring.push(block);
+        let mute_live = monitor_on && is_auditioning(rec_mode, &self.last_settings);
+        let prev_mute_live = self.was_live_muted_for_audition;
+        self.was_live_muted_for_audition = mute_live;
+
+        if mute_live && prev_mute_live {
+            let silence = [0.0f32; BLOCK];
+            if sec_active {
+                sh.secondary_ring.push(&silence);
             }
+            self.ring.push(&silence);
+        } else if mute_live != prev_mute_live {
+            let inv = 1.0 / BLOCK as f32;
+            let mut main_fade = *block;
+            for (i, x) in main_fade.iter_mut().enumerate() {
+                let t = i as f32 * inv;
+                let g = if mute_live { 1.0 - t } else { t };
+                *x *= g;
+            }
+            if sec_active {
+                if sec_light {
+                    let mut light_fade = self.light_buf;
+                    for (i, x) in light_fade.iter_mut().enumerate() {
+                        let t = i as f32 * inv;
+                        let g = if mute_live { 1.0 - t } else { t };
+                        *x *= g;
+                    }
+                    sh.secondary_ring.push(&light_fade);
+                } else {
+                    sh.secondary_ring.push(&main_fade);
+                }
+            }
+            self.ring.push(&main_fade);
+        } else {
+            if sec_active {
+                if sec_light {
+                    sh.secondary_ring.push(&self.light_buf);
+                } else {
+                    sh.secondary_ring.push(block);
+                }
+            }
+            self.ring.push(block);
         }
-        self.ring.push(block);
 
         // Track DSP CPU load as % of the 10 ms (10_000 µs) real-time block budget
         let load = t0.elapsed().as_secs_f32() * 100.0 * 100.0; // elapsed_s / 0.01s * 100%
@@ -2197,13 +2277,14 @@ impl Player {
             .max(target_eff * 4)
             .min(self.ring.cap().saturating_sub(BLOCK * 4));
         if avail > emergency_cap {
-            self.ring.skip(avail - target_eff - need_48k);
+            self.ring.skip(avail.saturating_sub(target_eff + need_48k));
             self.err_smooth = 0.0;
             self.err_int = 0.0;
         }
         if !self.primed && self.ring.len() >= target_eff + need_48k {
             self.primed = true;
             self.err_smooth = 0.0;
+            self.err_int = 0.0;
         }
 
         // Gentle PI drift-compensation controller: nudges resample ratio by tiny amounts (±0.4% max)
@@ -2236,12 +2317,10 @@ impl Player {
 
         let fade_len = ((self.out_rate as usize * 3) / 1000).max(16);
         let avail_out = self.resampled.len().min(frames);
-        if avail_out < frames {
-            self.fade_in_rem = fade_len;
-        }
         for (i, frame) in data.chunks_mut(ch).enumerate() {
             let v = if i < avail_out {
-                let mut s = self.resampled[i].clamp(-1.0, 1.0);
+                let raw = self.resampled[i];
+                let mut s = if raw.is_finite() { raw.clamp(-1.0, 1.0) } else { 0.0 };
                 if self.fade_in_rem > 0 {
                     s *= 1.0 - (self.fade_in_rem as f32 / fade_len as f32);
                     self.fade_in_rem -= 1;
@@ -2256,6 +2335,9 @@ impl Player {
                 self.last_sample
             };
             frame.fill(T::from_sample(v));
+        }
+        if avail_out < frames {
+            self.fade_in_rem = fade_len;
         }
         self.resampled.drain(..avail_out);
         let buffered_48k = self.ring.len() as f32
@@ -2304,13 +2386,14 @@ impl MonitorPlayer {
             .max(target_eff * 4)
             .min(self.ring.cap().saturating_sub(BLOCK * 4));
         if avail > emergency_cap {
-            self.ring.skip(avail - target_eff - need_48k);
+            self.ring.skip(avail.saturating_sub(target_eff + need_48k));
             self.err_smooth = 0.0;
             self.err_int = 0.0;
         }
         if !self.primed && self.ring.len() >= target_eff + need_48k {
             self.primed = true;
             self.err_smooth = 0.0;
+            self.err_int = 0.0;
         }
 
         if self.primed {
@@ -2343,13 +2426,11 @@ impl MonitorPlayer {
 
         let fade_len = ((self.out_rate as usize * 3) / 1000).max(16);
         let avail_out = self.resampled.len().min(frames);
-        if avail_out < frames {
-            self.fade_in_rem = fade_len;
-        }
         for (i, frame) in data.chunks_mut(ch).enumerate() {
             let g = g0 + (g1 - g0) * (i as f32 * inv);
             let v = if i < avail_out {
-                let mut s = (self.resampled[i] * g).clamp(-1.0, 1.0);
+                let raw = self.resampled[i] * g;
+                let mut s = if raw.is_finite() { raw.clamp(-1.0, 1.0) } else { 0.0 };
                 if self.fade_in_rem > 0 {
                     s *= 1.0 - (self.fade_in_rem as f32 / fade_len as f32);
                     self.fade_in_rem -= 1;
@@ -2364,6 +2445,9 @@ impl MonitorPlayer {
                 self.last_sample
             };
             frame.fill(T::from_sample(v));
+        }
+        if avail_out < frames {
+            self.fade_in_rem = fade_len;
         }
         self.resampled.drain(..avail_out);
     }
@@ -2407,13 +2491,14 @@ impl SecondaryPlayer {
             .max(target_eff * 4)
             .min(self.ring.cap().saturating_sub(BLOCK * 4));
         if avail > emergency_cap {
-            self.ring.skip(avail - target_eff - need_48k);
+            self.ring.skip(avail.saturating_sub(target_eff + need_48k));
             self.err_smooth = 0.0;
             self.err_int = 0.0;
         }
         if !self.primed && self.ring.len() >= target_eff + need_48k {
             self.primed = true;
             self.err_smooth = 0.0;
+            self.err_int = 0.0;
         }
 
         if self.primed {
@@ -2441,12 +2526,10 @@ impl SecondaryPlayer {
 
         let fade_len = ((self.out_rate as usize * 3) / 1000).max(16);
         let avail_out = self.resampled.len().min(frames);
-        if avail_out < frames {
-            self.fade_in_rem = fade_len;
-        }
         for (i, frame) in data.chunks_mut(ch).enumerate() {
             let v = if i < avail_out {
-                let mut s = self.resampled[i].clamp(-1.0, 1.0);
+                let raw = self.resampled[i];
+                let mut s = if raw.is_finite() { raw.clamp(-1.0, 1.0) } else { 0.0 };
                 if self.fade_in_rem > 0 {
                     s *= 1.0 - (self.fade_in_rem as f32 / fade_len as f32);
                     self.fade_in_rem -= 1;
@@ -2461,6 +2544,9 @@ impl SecondaryPlayer {
                 self.last_sample
             };
             frame.fill(T::from_sample(v));
+        }
+        if avail_out < frames {
+            self.fade_in_rem = fade_len;
         }
         self.resampled.drain(..avail_out);
     }
@@ -2555,8 +2641,14 @@ pub fn start(shared: Arc<Shared>, cfg: &AppConfig) -> Result<Engine, String> {
     shared.muted_vad.store(0.0);
     shared.muted_talk_alert.store(false, Ordering::Release);
     shared.monitor_active.store(false, Ordering::Release);
+    shared.monitor_failed.store(false, Ordering::Release);
+    *shared.monitor_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
     shared.monitor_ring.clear();
     shared.secondary_active.store(false, Ordering::Release);
+    shared.secondary_failed.store(false, Ordering::Release);
+    *shared.secondary_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    shared.aec_failed.store(false, Ordering::Release);
+    *shared.aec_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
     shared
         .secondary_tap_light
         .store(cfg.secondary_output_tap == SecondaryTap::LightDenoised, Ordering::Release);
@@ -2653,6 +2745,7 @@ pub fn start(shared: Arc<Shared>, cfg: &AppConfig) -> Result<Engine, String> {
     let ring = Arc::new(Ring::new(INTERNAL_RATE as usize * 2));
     let dsp_wake = Arc::new(sys_win::WinEvent::new().ok_or_else(|| "Could not create DSP wakeup event".to_string())?);
     let dsp_stop = Arc::new(AtomicBool::new(false));
+    let init_ver = shared.version.load(Ordering::Acquire);
     let chain_settings = *shared.settings.lock().unwrap_or_else(|e| e.into_inner());
     let mut chain = Chain::new(chain_settings);
     let prof_ver = shared.noise_profile_ver.load(Ordering::Acquire);
@@ -2691,6 +2784,7 @@ pub fn start(shared: Arc<Shared>, cfg: &AppConfig) -> Result<Engine, String> {
                     channels: info.channels,
                     pick_channel: pick_ch.filter(|c| *c < info.channels),
                     mono: Vec::with_capacity(16_384),
+                    clip_peaks: Vec::with_capacity(16_384),
                     clip_det: ClipDetector::default(),
                     raw_ring: raw_ring_in,
                     dsp_wake: dsp_wake_in,
@@ -2723,6 +2817,7 @@ pub fn start(shared: Arc<Shared>, cfg: &AppConfig) -> Result<Engine, String> {
                 channels: in_ch,
                 pick_channel: pick_ch.filter(|c| *c < in_ch),
                 mono: Vec::with_capacity(16_384),
+                clip_peaks: Vec::with_capacity(16_384),
                 clip_det: ClipDetector::default(),
                 raw_ring: raw_ring.clone(),
                 dsp_wake: dsp_wake.clone(),
@@ -2744,7 +2839,7 @@ pub fn start(shared: Arc<Shared>, cfg: &AppConfig) -> Result<Engine, String> {
 
     let processor = Processor {
         shared: shared.clone(),
-        raw_ring,
+        raw_ring: raw_ring.clone(),
         raw_scratch: vec![0.0; 4096],
         to_internal: Resampler::new(actual_in_rate, INTERNAL_RATE),
         dc_blocker: DcBlocker::default(),
@@ -2752,10 +2847,11 @@ pub fn start(shared: Arc<Shared>, cfg: &AppConfig) -> Result<Engine, String> {
         chain,
         loudness: LoudnessMeter::default(),
         last_settings: chain_settings,
-        seen_version: shared.version.load(Ordering::Acquire),
+        seen_version: init_ver,
         seen_prof_ver: prof_ver,
         seen_vp_ver: vp_ver,
         last_raw_override: false,
+        was_live_muted_for_audition: false,
         dsp_load_smooth: 0.0,
         calib_clip_det: ClipDetector::default(),
         muted_talk: MutedTalkTracker::default(),
@@ -2901,6 +2997,8 @@ pub fn start(shared: Arc<Shared>, cfg: &AppConfig) -> Result<Engine, String> {
             (OutputStream::Shared(s), ActiveIsolation::None, out_rate, out_ch, false, 0)
         };
 
+    // Discard any packets buffered by WasapiInputStream while outputs were opening so startup latency stays minimal.
+    raw_ring.clear();
     let stop_flag = dsp_stop.clone();
     let wake_flag = dsp_wake.clone();
     let dsp_thread = std::thread::Builder::new()
@@ -3348,8 +3446,13 @@ pub fn play_chime(kind: ChimeKind, preferred_device_id: Option<&str>) {
         };
         if let Ok(stream) = stream {
             if stream.play().is_ok() {
-                for _ in 0..18 {
-                    if done.load(Ordering::Acquire) || CHIME_GEN.load(Ordering::Acquire) != gen_id {
+                for _ in 0..20 {
+                    if CHIME_GEN.load(Ordering::Acquire) != gen_id {
+                        break;
+                    }
+                    if done.load(Ordering::Acquire) {
+                        // Let the final output packet drain cleanly before closing the stream.
+                        std::thread::sleep(std::time::Duration::from_millis(32));
                         break;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(16));
@@ -3830,6 +3933,7 @@ mod tests {
             seen_prof_ver: sh.noise_profile_ver.load(Ordering::Acquire),
             seen_vp_ver: sh.voiceprint_ver.load(Ordering::Acquire),
             last_raw_override: false,
+            was_live_muted_for_audition: false,
             dsp_load_smooth: 0.0,
             calib_clip_det: ClipDetector::default(),
             muted_talk: MutedTalkTracker::default(),
@@ -3873,6 +3977,69 @@ mod tests {
         // Consumed once -> subsequent reads return idle/None
         assert!(!sh.is_voiceprint_enroll_ready());
         assert!(sh.take_voiceprint_enroll_samples().is_none());
+    }
+
+    #[test]
+    fn audition_and_loop_route_privately_to_monitor_when_monitor_active() {
+        let mut cfg = AppConfig::default();
+        cfg.chain.noise.enabled = false;
+        cfg.chain.highpass.enabled = false;
+        cfg.chain.expander.enabled = false;
+        cfg.chain.deesser.enabled = true;
+        cfg.chain.deesser.audition = true;
+        cfg.chain.eq.enabled = false;
+        cfg.chain.compressor.enabled = false;
+        cfg.chain.limiter.enabled = false;
+
+        let sh = Shared::new(&cfg);
+        sh.monitor_active.store(true, Ordering::Release);
+        sh.secondary_active.store(true, Ordering::Release);
+        let main_ring = Arc::new(Ring::new(INTERNAL_RATE as usize));
+        let mut proc = Processor {
+            shared: sh.clone(),
+            raw_ring: Arc::new(Ring::new(4096)),
+            raw_scratch: vec![0.0; 4096],
+            to_internal: Resampler::new(INTERNAL_RATE, INTERNAL_RATE),
+            dc_blocker: DcBlocker::default(),
+            pending: Vec::new(),
+            chain: Chain::new(cfg.chain),
+            loudness: LoudnessMeter::default(),
+            last_settings: cfg.chain,
+            seen_version: sh.version.load(Ordering::Acquire),
+            seen_prof_ver: sh.noise_profile_ver.load(Ordering::Acquire),
+            seen_vp_ver: sh.voiceprint_ver.load(Ordering::Acquire),
+            last_raw_override: false,
+            was_live_muted_for_audition: false,
+            dsp_load_smooth: 0.0,
+            calib_clip_det: ClipDetector::default(),
+            muted_talk: MutedTalkTracker::default(),
+            aec_ref_buf: [0.0; BLOCK],
+            light_buf: [0.0; BLOCK],
+            ring: main_ring.clone(),
+        };
+
+        let tone: [f32; BLOCK] = std::array::from_fn(|i| {
+            (std::f32::consts::TAU * 6500.0 * i as f32 / INTERNAL_RATE as f32).sin() * 0.4
+        });
+        // Block 1 fades live output smoothly to silence; block 2+ must be pure silence on live/secondary
+        // while Monitor still receives the audible De-Esser audition signal!
+        for _ in 0..3 {
+            let mut blk = tone;
+            proc.process_block(&mut blk);
+        }
+        let mut mon_out = vec![0.0f32; BLOCK * 3];
+        let mut main_out = vec![0.0f32; BLOCK * 3];
+        let mut sec_out = vec![0.0f32; BLOCK * 3];
+        assert_eq!(sh.monitor_ring.pop(&mut mon_out), BLOCK * 3);
+        assert_eq!(main_ring.pop(&mut main_out), BLOCK * 3);
+        assert_eq!(sh.secondary_ring.pop(&mut sec_out), BLOCK * 3);
+
+        let mon_pk = mon_out[BLOCK..].iter().fold(0.0f32, |a, &x| a.max(x.abs()));
+        let main_pk = main_out[BLOCK..].iter().fold(0.0f32, |a, &x| a.max(x.abs()));
+        let sec_pk = sec_out[BLOCK..].iter().fold(0.0f32, |a, &x| a.max(x.abs()));
+        assert!(mon_pk > 0.05, "Monitor should receive audition signal, got peak {mon_pk}");
+        assert!(main_pk < 1e-6, "Main live output must be silent during monitor-only audition, got {main_pk}");
+        assert!(sec_pk < 1e-6, "Secondary live output must be silent during monitor-only audition, got {sec_pk}");
     }
 
     #[test]

@@ -606,7 +606,8 @@ impl ChainSettings {
         }
     }
     /// Return `incoming` sanitized while preserving the user's microphone/room calibration
-    /// (input gain, electrical hum notches, tonal whine notches, spectral noise-print, and target-speaker voiceprint settings).
+    /// (input gain, electrical hum notches, tonal whine notches, spectral noise-print,
+    /// speaker-bleed AEC, and target-speaker voiceprint settings).
     #[allow(dead_code)]
     pub fn with_preserved_calibration(&self, mut incoming: ChainSettings) -> ChainSettings {
         incoming.input_gain_db = self.input_gain_db;
@@ -616,6 +617,7 @@ impl ChainSettings {
         incoming.noise.noise_print_enabled = self.noise.noise_print_enabled;
         incoming.noise.noise_print_amount = self.noise.noise_print_amount;
         incoming.noise.noise_print_adaptive = self.noise.noise_print_adaptive;
+        incoming.aec = self.aec;
         incoming.voiceprint = self.voiceprint;
         incoming.sanitize();
         incoming
@@ -1915,6 +1917,26 @@ pub fn next_numbered_path(dir: &std::path::Path, prefix: &str, suffix: &str) -> 
     dir.join(format!("{prefix}_overflow{suffix}"))
 }
 
+/// Maximum JSON file size read from disk (2 MiB) to guard against accidental/corrupted multi-GB files.
+const MAX_JSON_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Read a UTF-8 file up to `max_bytes` so corrupted or hostile huge files never OOM the app.
+fn read_bounded_string(path: &std::path::Path, max_bytes: u64) -> Result<String, String> {
+    use std::io::Read;
+    let f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let meta_len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    if meta_len > max_bytes {
+        return Err(format!("File exceeds maximum size ({max_bytes} bytes)"));
+    }
+    let mut buf = Vec::with_capacity((meta_len as usize).min(64 * 1024));
+    let mut reader = f.take(max_bytes.saturating_add(1));
+    reader.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!("File exceeds maximum size ({max_bytes} bytes)"));
+    }
+    String::from_utf8(buf).map_err(|e| e.to_string())
+}
+
 /// Strip a UTF-8 BOM (`\u{feff}`) if a user edited a JSON file in Windows Notepad or PowerShell.
 fn strip_bom(s: &str) -> &str {
     s.trim_start_matches('\u{feff}')
@@ -2000,7 +2022,7 @@ pub fn load_settings_backup(file_name: &str) -> Result<AppConfig, String> {
     if !valid {
         return Err("Invalid backup name".into());
     }
-    let s = std::fs::read_to_string(backups_dir().join(file_name)).map_err(|e| e.to_string())?;
+    let s = read_bounded_string(&backups_dir().join(file_name), MAX_JSON_FILE_BYTES)?;
     let mut c: AppConfig =
         serde_json::from_str(strip_bom(&s)).map_err(|e| format!("Not a valid Mic Filter settings file: {e}"))?;
     c.sanitize();
@@ -2048,6 +2070,9 @@ impl AppConfig {
         self.api_port = self.api_port.max(1024);
 
         for opt in [
+            &mut self.input_device,
+            &mut self.output_device,
+            &mut self.monitor_device,
             &mut self.input_device_name,
             &mut self.output_device_name,
             &mut self.failover_input_device,
@@ -2066,6 +2091,13 @@ impl AppConfig {
                     *s = trimmed.to_string();
                 }
             }
+        }
+        let norm_skip = self
+            .skipped_update_version
+            .trim()
+            .trim_start_matches(['v', 'V']);
+        if norm_skip.len() != self.skipped_update_version.len() {
+            self.skipped_update_version = norm_skip.to_string();
         }
 
         self.device_profiles.retain_mut(|p| {
@@ -2153,7 +2185,7 @@ impl AppConfig {
         bak.push(".bak");
         let bak_path = PathBuf::from(bak);
 
-        let mut c: AppConfig = match std::fs::read_to_string(&path) {
+        let mut c: AppConfig = match read_bounded_string(&path, MAX_JSON_FILE_BYTES) {
             Ok(s) => match serde_json::from_str::<AppConfig>(strip_bom(&s)) {
                 Ok(parsed) => parsed,
                 Err(_) => {
@@ -2161,13 +2193,13 @@ impl AppConfig {
                     let mut corrupt = path.as_os_str().to_os_string();
                     corrupt.push(".corrupt");
                     let _ = std::fs::copy(&path, PathBuf::from(corrupt));
-                    std::fs::read_to_string(&bak_path)
+                    read_bounded_string(&bak_path, MAX_JSON_FILE_BYTES)
                         .ok()
                         .and_then(|bs| serde_json::from_str(strip_bom(&bs)).ok())
                         .unwrap_or_default()
                 }
             },
-            Err(_) => std::fs::read_to_string(&bak_path)
+            Err(_) => read_bounded_string(&bak_path, MAX_JSON_FILE_BYTES)
                 .ok()
                 .and_then(|bs| serde_json::from_str(strip_bom(&bs)).ok())
                 .unwrap_or_default(),
@@ -2175,17 +2207,25 @@ impl AppConfig {
         c.sanitize();
         c
     }
+    fn save_to_path(&self, path: &std::path::Path) -> Result<(), String> {
+        if path.is_file() {
+            // Only rotate the existing file into `.bak` if it parses cleanly as AppConfig;
+            // otherwise we would clobber a known-good `.bak` with corrupt bytes after recovery.
+            if let Ok(existing) = read_bounded_string(path, MAX_JSON_FILE_BYTES) {
+                if serde_json::from_str::<AppConfig>(strip_bom(&existing)).is_ok() {
+                    let mut bak = path.as_os_str().to_os_string();
+                    bak.push(".bak");
+                    let _ = atomic_write(&PathBuf::from(bak), &existing);
+                }
+            }
+        }
+        let s = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        atomic_write(path, &s)
+    }
     pub fn save(&self) -> Result<(), String> {
         let dir = data_dir();
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let path = dir.join("mic_filter_config.json");
-        if path.is_file() {
-            let mut bak = path.as_os_str().to_os_string();
-            bak.push(".bak");
-            let _ = std::fs::copy(&path, PathBuf::from(bak));
-        }
-        let s = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        atomic_write(&path, &s)
+        self.save_to_path(&dir.join("mic_filter_config.json"))
     }
 }
 
@@ -2252,7 +2292,11 @@ fn safe_name(name: &str) -> String {
 
 fn resolve_preset_path_in_dir(dir: &std::path::Path, name: &str) -> Result<PathBuf, String> {
     let trimmed = name.trim();
-    if trimmed.is_empty() || trimmed.contains(['/', '\\', ':']) || trimmed.contains("..") {
+    if trimmed.is_empty()
+        || trimmed.contains(['/', '\\', ':'])
+        || trimmed.contains("..")
+        || is_windows_reserved_name(trimmed)
+    {
         return Err("Invalid preset name".into());
     }
     let direct = dir.join(format!("{trimmed}.json"));
@@ -2289,7 +2333,7 @@ pub fn save_preset(name: &str, chain: &ChainSettings) -> Result<String, String> 
 
 pub fn load_preset(name: &str) -> Result<ChainSettings, String> {
     let path = resolve_preset_path(name)?;
-    let s = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let s = read_bounded_string(&path, MAX_JSON_FILE_BYTES)?;
     let mut c: ChainSettings = serde_json::from_str(strip_bom(&s)).map_err(|e| e.to_string())?;
     c.sanitize();
     c.bypass = false;
@@ -2301,7 +2345,7 @@ pub fn delete_preset(name: &str) -> Result<(), String> {
     std::fs::remove_file(path).map_err(|e| e.to_string())
 }
 
-fn rename_preset_in_dir(dir: &std::path::Path, old_name: &str, new_name: &str) -> Result<(), String> {
+fn rename_preset_in_dir(dir: &std::path::Path, old_name: &str, new_name: &str) -> Result<String, String> {
     let old_path = resolve_preset_path_in_dir(dir, old_name)?;
     if !old_path.is_file() {
         return Err(format!("Preset '{old_name}' does not exist"));
@@ -2315,7 +2359,7 @@ fn rename_preset_in_dir(dir: &std::path::Path, old_name: &str, new_name: &str) -
     }
     let new_path = dir.join(format!("{new_clean}.json"));
     if old_path == new_path {
-        return Ok(());
+        return Ok(new_clean);
     }
     let same_case_insensitive = old_path
         .file_stem()
@@ -2324,12 +2368,13 @@ fn rename_preset_in_dir(dir: &std::path::Path, old_name: &str, new_name: &str) -
     if !same_case_insensitive && new_path.exists() {
         return Err(format!("A preset named '{new_clean}' already exists"));
     }
-    std::fs::rename(&old_path, &new_path).map_err(|e| e.to_string())
+    std::fs::rename(&old_path, &new_path).map_err(|e| e.to_string())?;
+    Ok(new_clean)
 }
 
-/// Safely rename a saved user preset file inside `presets_dir()`.
+/// Safely rename a saved user preset file inside `presets_dir()`, returning the sanitized final name.
 #[allow(dead_code)]
-pub fn rename_preset(old_name: &str, new_name: &str) -> Result<(), String> {
+pub fn rename_preset(old_name: &str, new_name: &str) -> Result<String, String> {
     rename_preset_in_dir(&presets_dir(), old_name, new_name)
 }
 
@@ -2787,13 +2832,15 @@ mod tests {
         assert!(rename_preset_in_dir(&dir, "My Preset", "Existing").is_err());
         assert!(rename_preset_in_dir(&dir, "Missing", "Other").is_err());
 
-        rename_preset_in_dir(&dir, "My Preset", "Renamed Mic").unwrap();
+        let r1 = rename_preset_in_dir(&dir, "My Preset", "Renamed: Mic").unwrap();
+        assert_eq!(r1, "Renamed_ Mic");
         assert!(!p1.exists());
-        assert!(dir.join("Renamed Mic.json").is_file());
+        assert!(dir.join("Renamed_ Mic.json").is_file());
 
         // Case-only rename on Windows must succeed
-        rename_preset_in_dir(&dir, "Renamed Mic", "renamed mic").unwrap();
-        assert!(dir.join("renamed mic.json").is_file());
+        let r2 = rename_preset_in_dir(&dir, "Renamed_ Mic", "renamed_ mic").unwrap();
+        assert_eq!(r2, "renamed_ mic");
+        assert!(dir.join("renamed_ mic.json").is_file());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3031,5 +3078,69 @@ mod tests {
 
         cfg.apply_preset_chain(incoming, false);
         assert_eq!(cfg.chain.voiceprint, VoiceprintSettings::default());
+    }
+
+    #[test]
+    fn settings_fixes_aec_preservation_bak_protection_and_bounds() {
+        // 1. with_preserved_calibration preserves AEC alongside Voiceprint
+        let mut cfg = AppConfig::default();
+        cfg.chain.aec = AecSettings {
+            enabled: true,
+            strength: 0.88,
+            tail_ms: 150.0,
+            residual_suppression: 0.62,
+        };
+        let (_, incoming) = built_in_presets().into_iter().next().unwrap();
+        assert!(!incoming.aec.enabled);
+        let preserved = cfg.chain.with_preserved_calibration(incoming);
+        assert_eq!(preserved.aec, cfg.chain.aec);
+
+        // 2. sanitize trims input/output/monitor device IDs and normalizes skipped_update_version
+        let mut s_cfg = AppConfig {
+            input_device: Some("   ".into()),
+            output_device: Some("  dev-out  ".into()),
+            monitor_device: Some("\t".into()),
+            skipped_update_version: "  v1.8.0 ".into(),
+            ..Default::default()
+        };
+        s_cfg.sanitize();
+        assert_eq!(s_cfg.input_device, None);
+        assert_eq!(s_cfg.output_device.as_deref(), Some("dev-out"));
+        assert_eq!(s_cfg.monitor_device, None);
+        assert_eq!(s_cfg.skipped_update_version, "1.8.0");
+
+        // 3. resolve_preset_path_in_dir rejects Windows reserved device names upfront
+        let dir = std::env::temp_dir().join(format!("mic_filter_settings_fix_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(resolve_preset_path_in_dir(&dir, "CON").is_err());
+        assert!(resolve_preset_path_in_dir(&dir, "nul").is_err());
+        assert!(resolve_preset_path_in_dir(&dir, "LPT1").is_err());
+
+        // 4. save_to_path must NOT overwrite a good `.bak` when the primary config is corrupt
+        let primary = dir.join("mic_filter_config.json");
+        let bak = dir.join("mic_filter_config.json.bak");
+        let good_bak = serde_json::to_string_pretty(&AppConfig { buffer_ms: 55.0, ..Default::default() }).unwrap();
+        std::fs::write(&bak, &good_bak).unwrap();
+        std::fs::write(&primary, "{corrupt json").unwrap();
+
+        let next_cfg = AppConfig { buffer_ms: 40.0, ..Default::default() };
+        next_cfg.save_to_path(&primary).unwrap();
+        let bak_after = std::fs::read_to_string(&bak).unwrap();
+        assert_eq!(bak_after, good_bak, "corrupt primary must not clobber known-good .bak");
+
+        // Subsequent save with a valid primary SHOULD rotate the valid primary into `.bak`
+        let third_cfg = AppConfig { buffer_ms: 60.0, ..Default::default() };
+        third_cfg.save_to_path(&primary).unwrap();
+        let bak_rotated: AppConfig = serde_json::from_str(&std::fs::read_to_string(&bak).unwrap()).unwrap();
+        assert!((bak_rotated.buffer_ms - 40.0).abs() < 1e-4);
+
+        // 5. read_bounded_string enforces size cap
+        let big = dir.join("oversized.json");
+        std::fs::write(&big, vec![b' '; 256]).unwrap();
+        assert!(read_bounded_string(&big, 128).is_err());
+        assert!(read_bounded_string(&big, 256).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -4,11 +4,15 @@
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+const MAX_HEADER_BYTES: usize = 8192;
+const MAX_PRESET_NAME_BYTES: usize = 128;
+const MAX_CMD_QUEUE: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ApiCmd {
@@ -89,7 +93,7 @@ impl ApiServer {
                 while !stop_bg.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((stream, _addr)) => {
-                            handle_connection(stream, &status_bg, &cmds_bg, ctx.as_ref());
+                            handle_connection(stream, bound_port, &status_bg, &cmds_bg, ctx.as_ref());
                         }
                         Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(15));
@@ -115,7 +119,16 @@ impl ApiServer {
         self.port
     }
 
-    pub fn update_status(&self, snap: ApiStatusSnapshot) {
+    pub fn update_status(&self, mut snap: ApiStatusSnapshot) {
+        if !snap.lufs_momentary.is_finite() {
+            snap.lufs_momentary = -70.0;
+        }
+        if !snap.dsp_load_pct.is_finite() {
+            snap.dsp_load_pct = 0.0;
+        }
+        if !snap.muted_vad.is_finite() {
+            snap.muted_vad = 0.0;
+        }
         if let Ok(mut guard) = self.status.lock() {
             *guard = snap;
         }
@@ -141,55 +154,235 @@ impl Drop for ApiServer {
     }
 }
 
+fn is_loopback_host(host: &str, bound_port: u16) -> bool {
+    let h = host.trim();
+    if h.is_empty() {
+        return false;
+    }
+    let (name, port_opt) = if let Some(rest) = h.strip_prefix('[') {
+        let Some((ip, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        let port = match tail {
+            "" => None,
+            t => t.strip_prefix(':').and_then(|p| p.parse::<u16>().ok()),
+        };
+        if !tail.is_empty() && port.is_none() {
+            return false;
+        }
+        (ip, port)
+    } else if let Some((ip, p)) = h.rsplit_once(':') {
+        let Ok(parsed) = p.parse::<u16>() else {
+            return false;
+        };
+        (ip, Some(parsed))
+    } else {
+        (h, None)
+    };
+    let host_ok = name.eq_ignore_ascii_case("127.0.0.1")
+        || name.eq_ignore_ascii_case("localhost")
+        || name == "::1";
+    host_ok && port_opt.is_none_or(|p| p == bound_port)
+}
+
+fn is_loopback_origin(origin: &str) -> bool {
+    let o = origin.trim();
+    if o.contains('\r') || o.contains('\n') {
+        return false;
+    }
+    let Some(rest) = o.strip_prefix("http://").or_else(|| o.strip_prefix("HTTP://")) else {
+        return false;
+    };
+    if rest.contains('/') || rest.contains('@') || rest.contains('?') || rest.contains('#') {
+        return false;
+    }
+    let host_part = if let Some(after_lb) = rest.strip_prefix('[') {
+        let Some((ip, tail)) = after_lb.split_once(']') else {
+            return false;
+        };
+        if !tail.is_empty() && tail.strip_prefix(':').and_then(|p| p.parse::<u16>().ok()).is_none() {
+            return false;
+        }
+        ip
+    } else if let Some((ip, p)) = rest.rsplit_once(':') {
+        if p.parse::<u16>().is_err() {
+            return false;
+        }
+        ip
+    } else {
+        rest
+    };
+    host_part.eq_ignore_ascii_case("127.0.0.1")
+        || host_part.eq_ignore_ascii_case("localhost")
+        || host_part == "::1"
+}
+
+fn read_http_headers(stream: &mut TcpStream) -> Result<Vec<u8>, &'static str> {
+    let deadline = Instant::now() + Duration::from_millis(250);
+    let mut raw = Vec::with_capacity(512);
+    let mut chunk = [0u8; 1024];
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return if raw.is_empty() { Err("timeout") } else { Ok(raw) };
+        }
+        let rem = deadline.saturating_duration_since(now).max(Duration::from_millis(1));
+        let _ = stream.set_read_timeout(Some(rem));
+        match stream.read(&mut chunk) {
+            Ok(0) => return if raw.is_empty() { Err("eof") } else { Ok(raw) },
+            Ok(n) => {
+                let take = n.min(MAX_HEADER_BYTES.saturating_sub(raw.len()));
+                raw.extend_from_slice(&chunk[..take]);
+                if raw.windows(4).any(|w| w == b"\r\n\r\n") || raw.windows(2).any(|w| w == b"\n\n") {
+                    return Ok(raw);
+                }
+                if raw.len() >= MAX_HEADER_BYTES {
+                    return Err("too_large");
+                }
+            }
+            Err(ref e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                return if raw.is_empty() { Err("timeout") } else { Ok(raw) };
+            }
+            Err(_) => return Err("io"),
+        }
+    }
+}
+
 fn handle_connection(
     mut stream: TcpStream,
+    bound_port: u16,
     status: &Arc<Mutex<ApiStatusSnapshot>>,
     cmds: &Arc<Mutex<VecDeque<ApiCmd>>>,
     ctx: Option<&eframe::egui::Context>,
 ) {
     let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
 
-    let mut buf = [0u8; 2048];
-    let n = match stream.read(&mut buf) {
-        Ok(n) if n > 0 => n,
-        _ => return,
+    let raw = match read_http_headers(&mut stream) {
+        Ok(b) => b,
+        Err("too_large") => {
+            let _ = write_http(
+                &mut stream,
+                "431 Request Header Fields Too Large",
+                r#"{"ok":false,"error":"headers too large"}"#,
+                None,
+            );
+            let _ = stream.shutdown(Shutdown::Write);
+            return;
+        }
+        Err(_) => return,
     };
-    let req = String::from_utf8_lossy(&buf[..n]);
-    let Some(req_line) = req.lines().next() else {
-        let _ = write_http(&mut stream, "400 Bad Request", r#"{"ok":false,"error":"empty request"}"#);
+    let req = String::from_utf8_lossy(&raw);
+    let mut lines = req.lines();
+    let Some(req_line) = lines.next() else {
+        let _ = write_http(&mut stream, "400 Bad Request", r#"{"ok":false,"error":"empty request"}"#, None);
+        let _ = stream.shutdown(Shutdown::Write);
         return;
     };
     let mut parts = req_line.split_whitespace();
     let Some(method) = parts.next() else {
-        let _ = write_http(&mut stream, "400 Bad Request", r#"{"ok":false,"error":"malformed request"}"#);
+        let _ = write_http(
+            &mut stream,
+            "400 Bad Request",
+            r#"{"ok":false,"error":"malformed request"}"#,
+            None,
+        );
+        let _ = stream.shutdown(Shutdown::Write);
         return;
     };
     let Some(raw_target) = parts.next() else {
-        let _ = write_http(&mut stream, "400 Bad Request", r#"{"ok":false,"error":"missing path"}"#);
+        let _ = write_http(&mut stream, "400 Bad Request", r#"{"ok":false,"error":"missing path"}"#, None);
+        let _ = stream.shutdown(Shutdown::Write);
         return;
     };
+    let version = parts.next().unwrap_or("HTTP/1.0");
     let path = raw_target.split('?').next().unwrap_or(raw_target);
 
+    let mut host_hdr: Option<&str> = None;
+    let mut origin_hdr: Option<&str> = None;
+    let mut fetch_site_hdr: Option<&str> = None;
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let kt = k.trim();
+            let vt = v.trim();
+            if kt.eq_ignore_ascii_case("Host") {
+                host_hdr = Some(vt);
+            } else if kt.eq_ignore_ascii_case("Origin") {
+                origin_hdr = Some(vt);
+            } else if kt.eq_ignore_ascii_case("Sec-Fetch-Site") {
+                fetch_site_hdr = Some(vt);
+            }
+        }
+    }
+
+    // DNS rebinding guard: validate Host header (required in HTTP/1.1, validated whenever present)
+    if let Some(h) = host_hdr {
+        if !is_loopback_host(h, bound_port) {
+            let _ = write_http(&mut stream, "403 Forbidden", r#"{"ok":false,"error":"invalid host"}"#, None);
+            let _ = stream.shutdown(Shutdown::Write);
+            return;
+        }
+    } else if version.eq_ignore_ascii_case("HTTP/1.1") {
+        let _ = write_http(&mut stream, "400 Bad Request", r#"{"ok":false,"error":"missing Host header"}"#, None);
+        let _ = stream.shutdown(Shutdown::Write);
+        return;
+    }
+
+    // Browser CSRF guard: block cross-site Sec-Fetch-Site and non-loopback Origin headers
+    if let Some(site) = fetch_site_hdr {
+        if !site.eq_ignore_ascii_case("none") && !site.eq_ignore_ascii_case("same-origin") {
+            let _ = write_http(&mut stream, "403 Forbidden", r#"{"ok":false,"error":"cross-site request blocked"}"#, None);
+            let _ = stream.shutdown(Shutdown::Write);
+            return;
+        }
+    }
+    let validated_origin = match origin_hdr {
+        Some(o) if is_loopback_origin(o) => Some(o),
+        Some(_) => {
+            let _ = write_http(&mut stream, "403 Forbidden", r#"{"ok":false,"error":"origin blocked"}"#, None);
+            let _ = stream.shutdown(Shutdown::Write);
+            return;
+        }
+        None => None,
+    };
+
     if method.eq_ignore_ascii_case("OPTIONS") {
-        let resp = "HTTP/1.1 204 No Content\r\n\
-            Access-Control-Allow-Origin: http://127.0.0.1\r\n\
-            Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
-            Access-Control-Allow-Headers: Content-Type\r\n\
-            Connection: close\r\n\r\n";
+        let cors = validated_origin
+            .map(|o| format!("Access-Control-Allow-Origin: {o}\r\nVary: Origin\r\n"))
+            .unwrap_or_default();
+        let resp = format!(
+            "HTTP/1.1 204 No Content\r\n\
+             {cors}\
+             Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+             Access-Control-Allow-Headers: Content-Type\r\n\
+             Connection: close\r\n\r\n"
+        );
         let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.shutdown(Shutdown::Write);
         return;
     }
 
     if path == "/status" {
         if !method.eq_ignore_ascii_case("GET") {
-            let _ = write_http(&mut stream, "405 Method Not Allowed", r#"{"ok":false,"error":"use GET"}"#);
+            let _ = write_http(
+                &mut stream,
+                "405 Method Not Allowed",
+                r#"{"ok":false,"error":"use GET"}"#,
+                validated_origin,
+            );
+            let _ = stream.shutdown(Shutdown::Write);
             return;
         }
         let snap = status.lock().map(|g| g.clone()).unwrap_or_default();
         let body = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_string());
-        let _ = write_http(&mut stream, "200 OK", &body);
+        let _ = write_http(&mut stream, "200 OK", &body, validated_origin);
+        let _ = stream.shutdown(Shutdown::Write);
         return;
     }
 
@@ -204,6 +397,10 @@ fn handle_connection(
             let decoded = percent_decode(enc).trim().to_string();
             if decoded.is_empty() {
                 Err("empty preset name")
+            } else if decoded.len() > MAX_PRESET_NAME_BYTES
+                || decoded.bytes().any(|b| b < 0x20 || b == 0x7F)
+            {
+                Err("invalid preset name")
             } else {
                 Ok(ApiCmd::LoadPreset(decoded))
             }
@@ -212,34 +409,62 @@ fn handle_connection(
 
     match parsed_cmd {
         Some(_) if !is_post => {
-            let _ = write_http(&mut stream, "405 Method Not Allowed", r#"{"ok":false,"error":"use POST"}"#);
+            let _ = write_http(
+                &mut stream,
+                "405 Method Not Allowed",
+                r#"{"ok":false,"error":"use POST"}"#,
+                validated_origin,
+            );
         }
         Some(Ok(cmd)) => {
-            if let Ok(mut q) = cmds.lock() {
-                if q.len() < 64 {
+            let queued = if let Ok(mut q) = cmds.lock() {
+                if q.len() < MAX_CMD_QUEUE {
                     q.push_back(cmd);
+                    true
+                } else {
+                    false
                 }
+            } else {
+                false
+            };
+            if queued {
+                if let Some(c) = ctx {
+                    c.request_repaint();
+                }
+                let _ = write_http(&mut stream, "200 OK", r#"{"ok":true}"#, validated_origin);
+            } else {
+                let _ = write_http(
+                    &mut stream,
+                    "503 Service Unavailable",
+                    r#"{"ok":false,"error":"command queue full"}"#,
+                    validated_origin,
+                );
             }
-            if let Some(c) = ctx {
-                c.request_repaint();
-            }
-            let _ = write_http(&mut stream, "200 OK", r#"{"ok":true}"#);
         }
         Some(Err(err)) => {
             let body = format!(r#"{{"ok":false,"error":"{err}"}}"#);
-            let _ = write_http(&mut stream, "400 Bad Request", &body);
+            let _ = write_http(&mut stream, "400 Bad Request", &body, validated_origin);
         }
         None => {
-            let _ = write_http(&mut stream, "404 Not Found", r#"{"ok":false,"error":"not found"}"#);
+            let _ = write_http(&mut stream, "404 Not Found", r#"{"ok":false,"error":"not found"}"#, validated_origin);
         }
     }
+    let _ = stream.shutdown(Shutdown::Write);
 }
 
-fn write_http(stream: &mut TcpStream, status_line: &str, json_body: &str) -> std::io::Result<()> {
+fn write_http(
+    stream: &mut TcpStream,
+    status_line: &str,
+    json_body: &str,
+    cors_origin: Option<&str>,
+) -> std::io::Result<()> {
+    let cors = cors_origin
+        .map(|o| format!("Access-Control-Allow-Origin: {o}\r\nVary: Origin\r\n"))
+        .unwrap_or_default();
     let resp = format!(
         "HTTP/1.1 {status_line}\r\n\
          Content-Type: application/json\r\n\
-         Access-Control-Allow-Origin: http://127.0.0.1\r\n\
+         {cors}\
          Cache-Control: no-store\r\n\
          Content-Length: {}\r\n\
          Connection: close\r\n\r\n\
@@ -314,7 +539,10 @@ mod tests {
             isolation: "SharedCommunications".into(),
             muted_vad: 0.72,
         });
-        let resp = http_request(srv.port(), "GET /status HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        let resp = http_request(
+            srv.port(),
+            "GET /status HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1\r\n\r\n",
+        );
         assert!(resp.starts_with("HTTP/1.1 200 OK"), "unexpected response: {resp}");
         assert!(resp.contains("Access-Control-Allow-Origin: http://127.0.0.1"));
         let body = resp.split("\r\n\r\n").nth(1).unwrap_or("");
@@ -323,6 +551,63 @@ mod tests {
         assert_eq!(parsed["muted"], true);
         assert_eq!(parsed["preset"], "Broadcast Warm");
         assert_eq!(parsed["isolation"], "SharedCommunications");
+    }
+
+    #[test]
+    fn blocks_csrf_dns_rebinding_and_sanitizes_inputs() {
+        let srv = ApiServer::start(0, None).expect("start ephemeral api");
+        let port = srv.port();
+
+        // Cross-site browser Origin must be rejected with 403
+        let r_origin = http_request(
+            port,
+            &format!("POST /unmute HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://evil.example\r\n\r\n"),
+        );
+        assert!(r_origin.starts_with("HTTP/1.1 403 Forbidden"), "got: {r_origin}");
+
+        // Cross-site Sec-Fetch-Site must be rejected with 403
+        let r_sfs = http_request(
+            port,
+            &format!("POST /unmute HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Site: cross-site\r\n\r\n"),
+        );
+        assert!(r_sfs.starts_with("HTTP/1.1 403 Forbidden"), "got: {r_sfs}");
+
+        // DNS rebinding Host must be rejected with 403
+        let r_host = http_request(
+            port,
+            &format!("GET /status HTTP/1.1\r\nHost: evil.example:{port}\r\n\r\n"),
+        );
+        assert!(r_host.starts_with("HTTP/1.1 403 Forbidden"), "got: {r_host}");
+
+        // Control chars / overlong preset name must be rejected with 400
+        let r_bad_preset = http_request(
+            port,
+            &format!("POST /preset/foo%0Abar HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        );
+        assert!(r_bad_preset.starts_with("HTTP/1.1 400 Bad Request"), "got: {r_bad_preset}");
+
+        assert!(srv.poll().is_empty(), "blocked requests must never enqueue commands");
+
+        // Fragmented TCP write + NaN sanitization
+        srv.update_status(ApiStatusSnapshot {
+            lufs_momentary: f32::NAN,
+            dsp_load_pct: f32::INFINITY,
+            muted_vad: f32::NEG_INFINITY,
+            ..Default::default()
+        });
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        s.write_all(b"GET /sta").unwrap();
+        thread::sleep(Duration::from_millis(10));
+        s.write_all(format!("tus HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n").as_bytes()).unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        assert!(out.starts_with("HTTP/1.1 200 OK"), "fragmented got: {out}");
+        let body = out.split("\r\n\r\n").nth(1).unwrap_or("");
+        let parsed: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert!(parsed["lufs_momentary"].is_number());
+        assert!(parsed["dsp_load_pct"].is_number());
+        assert!(parsed["muted_vad"].is_number());
     }
 
     #[test]

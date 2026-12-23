@@ -429,9 +429,36 @@ pub fn cleanup_stale_downloads_on_startup() {
     let _ = cleanup_binary_artifacts_for(&cur, Some(&fb), false);
 }
 
-/// Delete the `MicFilter.exe.old` rollback backup (and any stale `.new`/`.part` artifacts)
-/// once GUI + audio startup has succeeded. Safe to call repeatedly; performs cleanup at most once
-/// per process lifetime and returns `true` if a `.old` backup was removed.
+fn cleanup_old_backup_only(current_exe: &Path, spawn_retry_on_lock: bool) -> bool {
+    let old = backup_exe_path(current_exe);
+    if !old.exists() {
+        return false;
+    }
+    match fs::remove_file(&old) {
+        Ok(()) => true,
+        Err(e) if e.kind() == ErrorKind::NotFound => false,
+        Err(_) => {
+            if spawn_retry_on_lock {
+                let _ = std::thread::Builder::new().name("mic-filter-old-rm".into()).spawn(move || {
+                    for _ in 0..8 {
+                        std::thread::sleep(Duration::from_millis(150));
+                        match fs::remove_file(&old) {
+                            Ok(()) => break,
+                            Err(e) if e.kind() == ErrorKind::NotFound => break,
+                            Err(_) => {}
+                        }
+                    }
+                });
+            }
+            false
+        }
+    }
+}
+
+/// Delete the `MicFilter.exe.old` rollback backup once GUI + audio startup has succeeded.
+/// Never touches `.new`/`.part` files so an already-started background download is never disturbed,
+/// and offloads transient AV/sharing-lock retries to a background thread so the UI never stalls.
+/// Safe to call repeatedly; performs cleanup at most once per process lifetime.
 #[allow(dead_code)]
 pub fn cleanup_old_binary_after_healthy_start() -> bool {
     if HEALTHY_CLEANUP_DONE.swap(true, Ordering::AcqRel) {
@@ -440,8 +467,7 @@ pub fn cleanup_old_binary_after_healthy_start() -> bool {
     let Ok(cur) = std::env::current_exe() else {
         return false;
     };
-    let fb = fallback_updates_dir();
-    cleanup_binary_artifacts_for(&cur, Some(&fb), true)
+    cleanup_old_backup_only(&cur, true)
 }
 
 /// Returns `true` if a `MicFilter.exe.old` rollback backup currently exists beside the running executable.
@@ -539,7 +565,11 @@ fn swap_in_place_same_dir(cur: &Path, staged_path: &Path, user_staged_ref: &Path
     Ok(cur.to_path_buf())
 }
 
-fn swap_executable_in_place_for(cur: &Path, staged_path: &Path) -> Result<PathBuf, String> {
+fn swap_executable_in_place_impl(
+    cur: &Path,
+    staged_path: &Path,
+    remove_fallback_on_success: bool,
+) -> Result<PathBuf, String> {
     verify_pe_header(staged_path)?;
     if same_parent_dir(staged_path, cur) {
         return swap_in_place_same_dir(cur, staged_path, staged_path);
@@ -569,7 +599,9 @@ fn swap_executable_in_place_for(cur: &Path, staged_path: &Path) -> Result<PathBu
     }
     match swap_in_place_same_dir(cur, &local_staged, staged_path) {
         Ok(path) => {
-            let _ = fs::remove_file(staged_path);
+            if remove_fallback_on_success {
+                let _ = fs::remove_file(staged_path);
+            }
             Ok(path)
         }
         Err(e) => {
@@ -579,10 +611,15 @@ fn swap_executable_in_place_for(cur: &Path, staged_path: &Path) -> Result<PathBu
     }
 }
 
+fn swap_executable_in_place_for(cur: &Path, staged_path: &Path) -> Result<PathBuf, String> {
+    swap_executable_in_place_impl(cur, staged_path, true)
+}
+
 /// Atomically replace the running executable with `staged_path` (same folder rename-swap).
 /// Retries briefly to ride out transient Windows Defender sharing locks and rolls back cleanly on failure.
 /// If `staged_path` was staged in the fallback folder because the install directory is read-only,
 /// returns an actionable error pointing to the verified staged file instead of raw `Access Denied`.
+#[allow(dead_code)]
 pub fn swap_executable_in_place(staged_path: &Path) -> Result<PathBuf, String> {
     let cur = std::env::current_exe().map_err(|e| format!("Could not locate current executable: {e}"))?;
     swap_executable_in_place_for(&cur, staged_path)
@@ -591,30 +628,49 @@ pub fn swap_executable_in_place(staged_path: &Path) -> Result<PathBuf, String> {
 /// Swap the running executable with `staged_path` and launch the updated binary immediately.
 /// Caller MUST release the single-instance mutex and shut down tray/audio before calling this.
 pub fn swap_and_relaunch(staged_path: &Path) -> Result<(), String> {
-    let cur = swap_executable_in_place(staged_path)?;
+    let cur_exe = std::env::current_exe().map_err(|e| format!("Could not locate current executable: {e}"))?;
+    let is_fallback = !same_parent_dir(staged_path, &cur_exe);
+    let cur = swap_executable_in_place_impl(&cur_exe, staged_path, false)?;
     let old = backup_exe_path(&cur);
     let my_pid = std::process::id().to_string();
-    match Command::new(&cur)
-        .arg("--wait-pid")
-        .arg(&my_pid)
-        .arg("--updated-from")
-        .arg(CURRENT_VERSION)
-        .arg("--show")
-        .spawn()
-    {
-        Ok(_) => Ok(()),
-        Err(e) => {
-            // Roll back so the user is never left without a working binary
-            let rollback_dst = if same_parent_dir(staged_path, &cur) {
-                staged_path.to_path_buf()
-            } else {
-                staged_exe_path(&cur)
-            };
-            let _ = fs::rename(&cur, &rollback_dst);
-            let _ = fs::rename(&old, &cur);
-            Err(format!("Could not start updated Mic Filter: {e}"))
+
+    let mut last_err = None;
+    for attempt in 0..4 {
+        match Command::new(&cur)
+            .arg("--wait-pid")
+            .arg(&my_pid)
+            .arg("--updated-from")
+            .arg(CURRENT_VERSION)
+            .arg("--show")
+            .spawn()
+        {
+            Ok(_) => {
+                if is_fallback {
+                    let _ = fs::remove_file(staged_path);
+                }
+                return Ok(());
+            }
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 3 {
+                    std::thread::sleep(Duration::from_millis(120));
+                }
+            }
         }
     }
+
+    // Roll back with retries so the user is never left without a working binary.
+    let rollback_dst = if !is_fallback {
+        staged_path.to_path_buf()
+    } else {
+        staged_exe_path(&cur)
+    };
+    let moved_new_aside = !cur.exists() || retry_fs_op(|| fs::rename(&cur, &rollback_dst)).is_ok();
+    if moved_new_aside && old.exists() {
+        let _ = retry_fs_op(|| fs::rename(&old, &cur));
+    }
+    let e = last_err.unwrap_or_else(|| std::io::Error::other("spawn failed"));
+    Err(format!("Could not start updated Mic Filter: {e}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -651,25 +707,42 @@ fn parse_https_url(url: &str) -> Result<(&str, &str), String> {
     if url.bytes().any(|b| b < 0x20 || b == 0x7F) {
         return Err("Refusing update URL containing control characters.".into());
     }
-    let rest = url
-        .strip_prefix("https://")
-        .ok_or_else(|| "Refusing non-HTTPS update URL.".to_string())?;
-    let (host, path) = match rest.find('/') {
+    let rest = if url.len() >= 8 && url.is_char_boundary(8) && url[..8].eq_ignore_ascii_case("https://") {
+        &url[8..]
+    } else {
+        return Err("Refusing non-HTTPS update URL.".into());
+    };
+    let (authority, path) = match rest.find('/') {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
     };
-    let host_ok = matches!(
-        host,
-        "api.github.com"
-            | "github.com"
-            | "objects.githubusercontent.com"
-            | "release-assets.githubusercontent.com"
-            | "github-releases.githubusercontent.com"
-    );
+    let host = authority.strip_suffix(":443").unwrap_or(authority);
+    let host_ok = [
+        "api.github.com",
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "github-releases.githubusercontent.com",
+    ]
+    .iter()
+    .any(|allowed| host.eq_ignore_ascii_case(allowed));
     if !host_ok {
-        return Err(format!("Unexpected update host: {host}"));
+        return Err(format!("Unexpected update host: {authority}"));
     }
     Ok((host, path))
+}
+
+fn resolve_redirect_url(current_host: &str, location: &str) -> Result<String, String> {
+    let loc = location.trim();
+    let resolved = if let Some(rest) = loc.strip_prefix("//") {
+        format!("https://{rest}")
+    } else if loc.starts_with('/') {
+        format!("https://{current_host}{loc}")
+    } else {
+        loc.to_string()
+    };
+    let _ = parse_https_url(&resolved)?;
+    Ok(resolved)
 }
 
 fn asset_ready(a: &GhAsset) -> bool {
@@ -820,10 +893,11 @@ enum StreamOutcome {
 
 #[cfg(windows)]
 mod http {
-    use super::{parse_https_url, StreamOutcome, CURRENT_VERSION};
+    use super::{parse_https_url, resolve_redirect_url, StreamOutcome, CURRENT_VERSION};
     use std::ffi::c_void;
     use std::ptr::null;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
     use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::Networking::WinHttp::{
@@ -835,6 +909,53 @@ mod http {
         WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_ETAG, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_FLAG_NUMBER64,
         WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE,
     };
+
+    /// Shared handle slot that lets `UpdateManager::cancel()` abort an in-flight synchronous
+    /// WinHTTP call immediately while guaranteeing `WinHttpCloseHandle` is invoked at most once.
+    pub(super) struct CancelSlot {
+        handle: Mutex<isize>,
+    }
+
+    impl CancelSlot {
+        pub(super) fn new() -> Self {
+            Self { handle: Mutex::new(0) }
+        }
+
+        pub(super) fn abort(&self) {
+            if let Ok(mut g) = self.handle.lock() {
+                let raw = std::mem::replace(&mut *g, 0);
+                if raw != 0 {
+                    unsafe {
+                        WinHttpCloseHandle(raw as *mut c_void);
+                    }
+                }
+            }
+        }
+    }
+
+    struct SessionGuard<'a> {
+        slot: &'a CancelSlot,
+    }
+
+    impl<'a> SessionGuard<'a> {
+        fn new(slot: &'a CancelSlot, h: *mut c_void) -> Self {
+            if let Ok(mut g) = slot.handle.lock() {
+                let prev = std::mem::replace(&mut *g, h as isize);
+                if prev != 0 {
+                    unsafe {
+                        WinHttpCloseHandle(prev as *mut c_void);
+                    }
+                }
+            }
+            Self { slot }
+        }
+    }
+
+    impl Drop for SessionGuard<'_> {
+        fn drop(&mut self) {
+            self.slot.abort();
+        }
+    }
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -887,6 +1008,7 @@ mod http {
         extra_headers: Option<&str>,
         max_bytes: u64,
         cancel: &AtomicBool,
+        cancel_slot: &CancelSlot,
         mut on_chunk: impl FnMut(&[u8], u64, u64) -> Result<(), String>,
     ) -> Result<StreamOutcome, String> {
         if cancel.load(Ordering::Acquire) {
@@ -903,16 +1025,20 @@ mod http {
 
         unsafe {
             let ua = wide(&format!("MicFilter/{CURRENT_VERSION}"));
-            let session = Handle(WinHttpOpen(ua.as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, null(), null(), 0));
-            if session.0.is_null() {
+            let session_raw = WinHttpOpen(ua.as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, null(), null(), 0);
+            if session_raw.is_null() {
                 return Err(format!("Could not open Windows HTTP session (err {}).", GetLastError()));
             }
-            let _ = WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, 15_000);
+            let _session_guard = SessionGuard::new(cancel_slot, session_raw);
+            if cancel.load(Ordering::Acquire) {
+                return Err("Update canceled.".into());
+            }
+            let _ = WinHttpSetTimeouts(session_raw, 10_000, 10_000, 15_000, 15_000);
 
             // Best-effort restrict to TLS 1.2+ (fall back to TLS 1.2 if older Windows rejects TLS 1.3 flag).
             let tls_12_13 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
             if WinHttpSetOption(
-                session.0,
+                session_raw,
                 WINHTTP_OPTION_SECURE_PROTOCOLS,
                 &tls_12_13 as *const _ as *const _,
                 std::mem::size_of::<u32>() as u32,
@@ -920,7 +1046,7 @@ mod http {
             {
                 let tls_12 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
                 let _ = WinHttpSetOption(
-                    session.0,
+                    session_raw,
                     WINHTTP_OPTION_SECURE_PROTOCOLS,
                     &tls_12 as *const _ as *const _,
                     std::mem::size_of::<u32>() as u32,
@@ -930,7 +1056,7 @@ mod http {
             // Disable automatic redirects so every redirect hop is explicitly checked against `parse_https_url`.
             let policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
             if WinHttpSetOption(
-                session.0,
+                session_raw,
                 WINHTTP_OPTION_REDIRECT_POLICY,
                 &policy as *const _ as *const _,
                 std::mem::size_of::<u32>() as u32,
@@ -948,11 +1074,18 @@ mod http {
                     return Err("Update request timed out.".into());
                 }
                 let (host, path) = parse_https_url(&current_url)?;
-                let send_headers = if host == initial_host { extra_headers } else { None };
+                let send_headers = if host.eq_ignore_ascii_case(&initial_host) {
+                    extra_headers
+                } else {
+                    None
+                };
 
                 let whost = wide(host);
-                let conn = Handle(WinHttpConnect(session.0, whost.as_ptr(), 443, 0));
+                let conn = Handle(WinHttpConnect(session_raw, whost.as_ptr(), 443, 0));
                 if conn.0.is_null() {
+                    if cancel.load(Ordering::Acquire) {
+                        return Err("Update canceled.".into());
+                    }
                     return Err(format!("Could not connect to {host} (err {}).", GetLastError()));
                 }
 
@@ -968,6 +1101,9 @@ mod http {
                     WINHTTP_FLAG_SECURE,
                 ));
                 if req.0.is_null() {
+                    if cancel.load(Ordering::Acquire) {
+                        return Err("Update canceled.".into());
+                    }
                     return Err(format!("Could not prepare HTTPS request (err {}).", GetLastError()));
                 }
 
@@ -988,6 +1124,9 @@ mod http {
                     0,
                 );
                 if ok == 0 {
+                    if cancel.load(Ordering::Acquire) {
+                        return Err("Update canceled.".into());
+                    }
                     return Err(format!(
                         "Could not reach update server (check your internet connection; err {}).",
                         GetLastError()
@@ -997,6 +1136,9 @@ mod http {
                     return Err("Update canceled.".into());
                 }
                 if WinHttpReceiveResponse(req.0, std::ptr::null_mut()) == 0 {
+                    if cancel.load(Ordering::Acquire) {
+                        return Err("Update canceled.".into());
+                    }
                     return Err(format!(
                         "No response from update server (connection timed out or interrupted; err {}).",
                         GetLastError()
@@ -1017,13 +1159,7 @@ mod http {
                 if matches!(status, 301 | 302 | 303 | 307 | 308) {
                     let loc = query_header_string(req.0, WINHTTP_QUERY_LOCATION)
                         .ok_or_else(|| format!("Update server returned HTTP {status} without a Location header."))?;
-                    current_url = if loc.starts_with('/') {
-                        format!("https://{host}{loc}")
-                    } else {
-                        loc
-                    };
-                    // Validate redirect target immediately before next hop.
-                    let _ = parse_https_url(&current_url)?;
+                    current_url = resolve_redirect_url(host, &loc)?;
                     continue;
                 }
 
@@ -1068,6 +1204,9 @@ mod http {
                     }
                     let mut avail: u32 = 0;
                     if WinHttpQueryDataAvailable(req.0, &mut avail) == 0 {
+                        if cancel.load(Ordering::Acquire) {
+                            return Err("Update canceled.".into());
+                        }
                         return Err(format!("Download interrupted while reading response (err {}).", GetLastError()));
                     }
                     if avail == 0 {
@@ -1076,6 +1215,9 @@ mod http {
                     let to_read = (avail as usize).min(buf.len()) as u32;
                     let mut read: u32 = 0;
                     if WinHttpReadData(req.0, buf.as_mut_ptr().cast(), to_read, &mut read) == 0 {
+                        if cancel.load(Ordering::Acquire) {
+                            return Err("Update canceled.".into());
+                        }
                         return Err(format!("Download interrupted while receiving data (err {}).", GetLastError()));
                     }
                     if read == 0 {
@@ -1111,11 +1253,19 @@ fn validate_download_length(downloaded: u64, expected_len: u64) -> Result<(), St
 mod http {
     use super::StreamOutcome;
     use std::sync::atomic::AtomicBool;
+    pub(super) struct CancelSlot;
+    impl CancelSlot {
+        pub(super) fn new() -> Self {
+            Self
+        }
+        pub(super) fn abort(&self) {}
+    }
     pub(super) fn get_stream(
         _url: &str,
         _extra_headers: Option<&str>,
         _max_bytes: u64,
         _cancel: &AtomicBool,
+        _cancel_slot: &CancelSlot,
         _on_chunk: impl FnMut(&[u8], u64, u64) -> Result<(), String>,
     ) -> Result<StreamOutcome, String> {
         Err("Auto-update is only supported on Windows.".into())
@@ -1133,9 +1283,10 @@ fn fetch_bytes_with_etag(
     headers: Option<&str>,
     max_bytes: u64,
     cancel: &AtomicBool,
+    cancel_slot: &http::CancelSlot,
 ) -> Result<FetchOutcome, String> {
     let mut out = Vec::new();
-    match http::get_stream(url, headers, max_bytes, cancel, |chunk, _, _| {
+    match http::get_stream(url, headers, max_bytes, cancel, cancel_slot, |chunk, _, _| {
         out.extend_from_slice(chunk);
         Ok(())
     })? {
@@ -1144,8 +1295,14 @@ fn fetch_bytes_with_etag(
     }
 }
 
-fn fetch_bytes(url: &str, headers: Option<&str>, max_bytes: u64, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
-    match fetch_bytes_with_etag(url, headers, max_bytes, cancel)? {
+fn fetch_bytes(
+    url: &str,
+    headers: Option<&str>,
+    max_bytes: u64,
+    cancel: &AtomicBool,
+    cancel_slot: &http::CancelSlot,
+) -> Result<Vec<u8>, String> {
+    match fetch_bytes_with_etag(url, headers, max_bytes, cancel, cancel_slot)? {
         FetchOutcome::Ok { body, .. } => Ok(body),
         FetchOutcome::NotModified => Err("Update server returned HTTP 304 unexpectedly.".into()),
     }
@@ -1171,29 +1328,42 @@ fn resolve_conditional_fetch(
     }
 }
 
-fn fetch_latest_release_with_cache(cache_path: &Path, cancel: &AtomicBool) -> Result<ReleaseInfo, String> {
+fn apply_etag_cache_update(cache_path: &Path, was_not_modified: bool, updated_cache: Option<&EtagCache>) {
+    if let Some(new_cache) = updated_cache {
+        let _ = save_etag_cache_to(cache_path, new_cache);
+    } else if !was_not_modified {
+        // Server returned 200 OK without a valid ETag — remove any stale cached ETag.
+        let _ = fs::remove_file(cache_path);
+    }
+}
+
+fn fetch_latest_release_with_cache(
+    cache_path: &Path,
+    cancel: &AtomicBool,
+    cancel_slot: &http::CancelSlot,
+) -> Result<ReleaseInfo, String> {
     let cached = load_etag_cache_from(cache_path);
     let headers = build_latest_release_headers(cached.as_ref().map(|c| c.etag.as_str()));
-    let outcome = fetch_bytes_with_etag(LATEST_API_URL, Some(&headers), MAX_JSON_BYTES, cancel)?;
+    let outcome = fetch_bytes_with_etag(LATEST_API_URL, Some(&headers), MAX_JSON_BYTES, cancel, cancel_slot)?;
+    let was_not_modified = matches!(outcome, FetchOutcome::NotModified);
     let (release, updated_cache) = resolve_conditional_fetch(outcome, cached)?;
-    if let Some(new_cache) = updated_cache {
-        let _ = save_etag_cache_to(cache_path, &new_cache);
-    }
+    apply_etag_cache_update(cache_path, was_not_modified, updated_cache.as_ref());
     Ok(release)
 }
 
-fn fetch_latest_release(cancel: &AtomicBool) -> Result<ReleaseInfo, String> {
-    fetch_latest_release_with_cache(&etag_cache_path(), cancel)
+fn fetch_latest_release(cancel: &AtomicBool, cancel_slot: &http::CancelSlot) -> Result<ReleaseInfo, String> {
+    fetch_latest_release_with_cache(&etag_cache_path(), cancel, cancel_slot)
 }
 
 fn download_and_verify(
     info: &ReleaseInfo,
     cancel: &AtomicBool,
+    cancel_slot: &http::CancelSlot,
     shared: &Arc<Mutex<UpdateState>>,
     ctx: &egui::Context,
 ) -> Result<PathBuf, String> {
     // 1. Always fetch and require expected SHA-256 checksum
-    let sha_bytes = fetch_bytes(&info.sha256_url, None, 4096, cancel)?;
+    let sha_bytes = fetch_bytes(&info.sha256_url, None, 4096, cancel, cancel_slot)?;
     let sha_txt = String::from_utf8_lossy(&sha_bytes);
     let expected_sha = parse_sha256_file(&sha_txt)
         .ok_or_else(|| "Published MicFilter.exe.sha256 file has an invalid format.".to_string())?;
@@ -1218,7 +1388,7 @@ fn download_and_verify(
     let mut last_ui_push: Option<Instant> = None;
     let mut actual_bytes: u64 = 0;
 
-    let dl_res = http::get_stream(&info.exe_url, None, MAX_EXE_BYTES, cancel, |chunk, downloaded, total| {
+    let dl_res = http::get_stream(&info.exe_url, None, MAX_EXE_BYTES, cancel, cancel_slot, |chunk, downloaded, total| {
         file.write_all(chunk).map_err(|e| format!("Disk write error: {e}"))?;
         hasher.update(chunk);
         actual_bytes = downloaded;
@@ -1321,6 +1491,7 @@ pub struct UpdateManager {
     ctx: egui::Context,
     state: Arc<Mutex<UpdateState>>,
     cancel: Arc<AtomicBool>,
+    cancel_slot: Arc<http::CancelSlot>,
     busy: Arc<AtomicBool>,
     created_at: Instant,
     last_check: Option<Instant>,
@@ -1329,6 +1500,7 @@ pub struct UpdateManager {
 impl Drop for UpdateManager {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Release);
+        self.cancel_slot.abort();
     }
 }
 
@@ -1338,6 +1510,7 @@ impl UpdateManager {
             ctx,
             state: Arc::new(Mutex::new(UpdateState::Idle)),
             cancel: Arc::new(AtomicBool::new(false)),
+            cancel_slot: Arc::new(http::CancelSlot::new()),
             busy: Arc::new(AtomicBool::new(false)),
             created_at: Instant::now(),
             last_check: None,
@@ -1371,6 +1544,7 @@ impl UpdateManager {
 
     pub fn cancel(&mut self) {
         self.cancel.store(true, Ordering::Release);
+        self.cancel_slot.abort();
     }
 
     /// Trigger a silent background check if `enabled` is true, `interval` has elapsed since
@@ -1433,13 +1607,14 @@ impl UpdateManager {
         }
         let state = self.state.clone();
         let cancel = self.cancel.clone();
+        let cancel_slot = self.cancel_slot.clone();
         let busy = self.busy.clone();
         let ctx = self.ctx.clone();
         let skip = skip_version.to_string();
 
         let spawn_res = std::thread::Builder::new().name("mic-filter-upd".into()).spawn(move || {
             let _busy_guard = BusyGuard { busy, ctx: ctx.clone() };
-            let final_state = match fetch_latest_release(&cancel) {
+            let final_state = match fetch_latest_release(&cancel, &cancel_slot) {
                 Ok(info) => {
                     let already_staged = existing_ready.as_ref().and_then(|(ri, rp)| {
                         (ri.version == info.version
@@ -1463,7 +1638,7 @@ impl UpdateManager {
                             };
                         }
                         ctx.request_repaint();
-                        match download_and_verify(&info, &cancel, &state, &ctx) {
+                        match download_and_verify(&info, &cancel, &cancel_slot, &state, &ctx) {
                             Ok(staged_path) => UpdateState::Ready { info, staged_path },
                             Err(e) => {
                                 if cancel.load(Ordering::Acquire) || silent {
@@ -1520,12 +1695,13 @@ impl UpdateManager {
         }
         let state = self.state.clone();
         let cancel = self.cancel.clone();
+        let cancel_slot = self.cancel_slot.clone();
         let busy = self.busy.clone();
         let ctx = self.ctx.clone();
 
         let spawn_res = std::thread::Builder::new().name("mic-filter-upd-dl".into()).spawn(move || {
             let _busy_guard = BusyGuard { busy, ctx: ctx.clone() };
-            let next = match download_and_verify(&info, &cancel, &state, &ctx) {
+            let next = match download_and_verify(&info, &cancel, &cancel_slot, &state, &ctx) {
                 Ok(staged_path) => UpdateState::Ready { info, staged_path },
                 Err(e) => {
                     if cancel.load(Ordering::Acquire) {
@@ -1955,16 +2131,51 @@ mod tests {
 
         // Subsequent cleanup returns false cleanly
         assert!(!cleanup_binary_artifacts_for(&cur, Some(&fb_dir), true));
+
+        // Healthy-start `.old` cleanup must NEVER disturb in-progress `.part` or `.new` files
+        fs::write(&old, b"old").unwrap();
+        fs::write(&new_file, b"new").unwrap();
+        fs::write(&part_file, b"part").unwrap();
+        assert!(cleanup_old_backup_only(&cur, false));
+        assert!(!old.exists(), ".old should be removed");
+        assert!(new_file.exists(), "in-progress .new must survive healthy-start cleanup");
+        assert!(part_file.exists(), "in-progress .part must survive healthy-start cleanup");
+    }
+
+    #[test]
+    fn https_url_parsing_redirects_and_stale_etag_cleanup() {
+        // Case-insensitive scheme/host and optional :443 port
+        let (h1, p1) = parse_https_url("HTTPS://API.GITHUB.COM:443/repos/PicarUn/mic-filter/releases/latest").unwrap();
+        assert!(h1.eq_ignore_ascii_case("api.github.com"));
+        assert_eq!(p1, "/repos/PicarUn/mic-filter/releases/latest");
+        assert!(parse_https_url("https://api.github.com:8443/foo").is_err());
+
+        // Protocol-relative // redirect must resolve cleanly against allowlist
+        let r1 = resolve_redirect_url("github.com", "//objects.githubusercontent.com/asset/123").unwrap();
+        assert_eq!(r1, "https://objects.githubusercontent.com/asset/123");
+        assert!(resolve_redirect_url("github.com", "//evil.example.com/payload.exe").is_err());
+        let r2 = resolve_redirect_url("github.com", "/PicarUn/mic-filter/releases").unwrap();
+        assert_eq!(r2, "https://github.com/PicarUn/mic-filter/releases");
+
+        // 200 OK without ETag removes stale cached ETag file; 304 preserves it
+        let tmp = TempDirGuard::new("etag_stale");
+        let cache_file = tmp.path().join("update_etag.json");
+        fs::write(&cache_file, b"stale").unwrap();
+        apply_etag_cache_update(&cache_file, true, None);
+        assert!(cache_file.exists(), "304 Not Modified must preserve ETag cache");
+        apply_etag_cache_update(&cache_file, false, None);
+        assert!(!cache_file.exists(), "200 OK without ETag must remove stale ETag cache");
     }
 
     #[test]
     #[ignore = "hits live GitHub Releases API over WinHTTP"]
     fn live_github_release_and_sha256_fetch() {
         let cancel = AtomicBool::new(false);
-        let rel = fetch_latest_release(&cancel).expect("fetch latest GitHub release");
+        let slot = http::CancelSlot::new();
+        let rel = fetch_latest_release(&cancel, &slot).expect("fetch latest GitHub release");
         println!("Fetched release: {} ({}) size={}", rel.tag, rel.version, rel.exe_size);
         assert!(parse_semver(&rel.version).is_some());
-        let bytes = fetch_bytes(&rel.sha256_url, None, 4096, &cancel).expect("fetch sha256 asset across redirect");
+        let bytes = fetch_bytes(&rel.sha256_url, None, 4096, &cancel, &slot).expect("fetch sha256 asset across redirect");
         let txt = String::from_utf8_lossy(&bytes);
         let parsed = parse_sha256_file(&txt).expect("valid 64-hex sha256");
         println!("Fetched SHA-256 via redirect: {parsed}");

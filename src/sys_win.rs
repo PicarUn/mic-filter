@@ -103,10 +103,69 @@ pub(crate) fn normalize_exe_path(raw: &str) -> String {
     let exe_part = if let Some(rest) = trimmed.strip_prefix('"') {
         rest.split('"').next().unwrap_or(rest)
     } else {
-        trimmed
+        // Unquoted command line (e.g. `C:\Program Files\Mic Filter\MicFilter.exe --minimized`):
+        // trim trailing arguments after `.exe` when followed by whitespace.
+        let lower = trimmed.to_ascii_lowercase();
+        let mut cut = trimmed.len();
+        let mut search_from = 0usize;
+        while let Some(rel) = lower[search_from..].find(".exe") {
+            let end = search_from + rel + 4;
+            if end == trimmed.len() || trimmed.as_bytes()[end].is_ascii_whitespace() {
+                cut = end;
+                break;
+            }
+            search_from = end;
+        }
+        &trimmed[..cut]
     };
     let clean = exe_part.trim().strip_prefix(r"\\?\").unwrap_or(exe_part.trim());
     clean.to_ascii_lowercase()
+}
+
+fn path_is_inside_dir(path: &std::path::Path, dir: &std::path::Path) -> bool {
+    let p = normalize_exe_path(&path.to_string_lossy());
+    let mut d = normalize_exe_path(&dir.to_string_lossy());
+    while d.ends_with(['\\', '/']) {
+        d.pop();
+    }
+    if p.is_empty() || d.is_empty() {
+        return false;
+    }
+    p == d || p.starts_with(&format!("{d}\\")) || p.starts_with(&format!("{d}/"))
+}
+
+/// Decide whether `HKCU\...\Run\MicFilter` should be rewritten to `cur_exe`.
+/// Never hijacks an intact existing install, never clobbers `REG_EXPAND_SZ` entries containing `%`,
+/// and never registers temporary/fallback/staging/backup executables.
+#[allow(dead_code)]
+pub(crate) fn should_heal_run_entry(
+    reg_val: &str,
+    is_expand_sz: bool,
+    reg_exe_exists: bool,
+    cur_exe: &std::path::Path,
+    fallback_dir: &std::path::Path,
+    temp_dir: &std::path::Path,
+) -> bool {
+    if is_expand_sz && reg_val.contains('%') {
+        return false;
+    }
+    let reg_norm = normalize_exe_path(reg_val);
+    let cur_norm = normalize_exe_path(&cur_exe.to_string_lossy());
+    if reg_norm.is_empty() || cur_norm.is_empty() || reg_norm == cur_norm {
+        return false;
+    }
+    if reg_exe_exists {
+        return false;
+    }
+    if let Some(ext) = cur_exe.extension().and_then(|e| e.to_str()) {
+        if ext.eq_ignore_ascii_case("old")
+            || ext.eq_ignore_ascii_case("new")
+            || ext.eq_ignore_ascii_case("part")
+        {
+            return false;
+        }
+    }
+    !(path_is_inside_dir(cur_exe, fallback_dir) || path_is_inside_dir(cur_exe, temp_dir))
 }
 
 /// Build the dynamic tray tooltip string combining base status, active preset, and extra metadata.
@@ -121,6 +180,28 @@ pub(crate) fn format_tray_tooltip(base: &str, active_preset: &str, tooltip_extra
     } else {
         base.to_string()
     }
+}
+
+/// Encode a string into a NUL-terminated fixed-size UTF-16 buffer without splitting surrogate pairs.
+#[allow(dead_code)]
+pub(crate) fn encode_utf16_bounded<const N: usize>(text: &str) -> [u16; N] {
+    let mut buf = [0u16; N];
+    if N <= 1 {
+        return buf;
+    }
+    let max_units = N - 1;
+    let mut pos = 0usize;
+    for ch in text.chars() {
+        let mut tmp = [0u16; 2];
+        let enc = ch.encode_utf16(&mut tmp);
+        if pos + enc.len() > max_units {
+            break;
+        }
+        buf[pos..pos + enc.len()].copy_from_slice(enc);
+        pos += enc.len();
+    }
+    buf[pos] = 0;
+    buf
 }
 
 /// Encode a tray tooltip cleanly into a NUL-terminated `[u16; 128]` buffer (`NOTIFYICONDATAW::szTip`),
@@ -324,15 +405,63 @@ mod imp {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AllowSetForegroundWindow, AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
         DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows, FindWindowW, GetCursorPos,
-        GetMessageW, GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId, IsWindow, IsWindowVisible, KillTimer,
-        PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SendMessageTimeoutW,
-        SetForegroundWindow, SetTimer, SetWindowLongW, SetWindowPos, TrackPopupMenu, TranslateMessage, GWL_EXSTYLE,
-        HICON, ICONINFO, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SMTO_ABORTIFHUNG,
-        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNORMAL, TPM_BOTTOMALIGN,
-        TPM_LEFTALIGN, TPM_RETURNCMD, WM_APP, WM_COPYDATA, WM_DESTROY, WM_HOTKEY, WM_INPUT, WM_LBUTTONDBLCLK,
-        WM_LBUTTONUP, WM_MBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-        WS_EX_TRANSPARENT,
+        GetMessageW, GetSystemMetrics, GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
+        IsWindowVisible, KillTimer, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW,
+        RegisterWindowMessageW, SendMessageTimeoutW, SetForegroundWindow, SetTimer, SetWindowLongW, SetWindowPos,
+        TrackPopupMenu, TranslateMessage, GWL_EXSTYLE, HICON, ICONINFO, MB_ICONERROR, MB_OK, MF_CHECKED, MF_POPUP,
+        MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SMTO_ABORTIFHUNG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_NOZORDER, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, WM_APP, WM_COPYDATA, WM_DESTROY,
+        WM_HOTKEY, WM_INPUT, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER,
+        WNDCLASSW, WS_EX_LAYERED, WS_EX_TRANSPARENT,
     };
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn AttachConsole(dwProcessId: u32) -> i32;
+    }
+
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+
+    /// Attach to the parent console (if any) so CLI diagnostics print cleanly in `windows_subsystem = "windows"` builds.
+    pub fn attach_parent_console() {
+        unsafe {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+
+    /// Show a native Windows error dialog (useful in `windows_subsystem = "windows"` release builds).
+    pub fn show_error_dialog(title: &str, body: &str) {
+        let t = wide(title);
+        let b = wide(body);
+        unsafe {
+            let _ = MessageBoxW(null_mut(), b.as_ptr(), t.as_ptr(), MB_OK | MB_ICONERROR);
+        }
+    }
+
+    /// Check whether a saved window top-left position `(x, y)` with size `(w, h)` overlaps the
+    /// current Windows virtual desktop (guards against disconnected monitors).
+    pub fn is_window_pos_visible(x: f32, y: f32, w: f32, h: f32) -> bool {
+        if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() {
+            return false;
+        }
+        unsafe {
+            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN) as f32;
+            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN) as f32;
+            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN) as f32;
+            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN) as f32;
+            if vw <= 0.0 || vh <= 0.0 {
+                return x > -4000.0 && x < 7000.0 && y > -4000.0 && y < 4000.0;
+            }
+            let min_visible = 60.0f32;
+            let right = vx + vw;
+            let bottom = vy + vh;
+            (x + w.max(200.0)) >= (vx + min_visible)
+                && x <= (right - min_visible)
+                && y >= (vy - 24.0)
+                && y <= (bottom - min_visible)
+        }
+    }
 
     const TRAY_CLASS_NAME: &str = "MicFilterTrayWndClass";
     const INSTANCE_MUTEX_NAME: &str = "Local\\MicFilter_SingleInstance_Mutex";
@@ -404,6 +533,10 @@ mod imp {
             .as_ref()
     }
 
+    thread_local! {
+        static MMCSS_REGISTERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
     /// RAII guard keeping an audio thread registered with Windows MMCSS `"Pro Audio"`.
     pub struct AudioThreadGuard {
         avrt_handle: HANDLE,
@@ -422,6 +555,7 @@ mod imp {
                         if let Some(api) = avrt_api() {
                             (api.revert)(self.avrt_handle);
                         }
+                        MMCSS_REGISTERED.with(|f| f.set(false));
                     }
                 }
             }
@@ -430,9 +564,13 @@ mod imp {
 
     /// Promote the calling thread to real-time audio scheduling via Windows MMCSS `"Pro Audio"`
     /// (`AVRT_PRIORITY_CRITICAL`), falling back to `THREAD_PRIORITY_TIME_CRITICAL`.
+    /// Idempotent per thread so nested audio callbacks never double-register with MMCSS.
     pub fn boost_audio_thread_priority() -> AudioThreadGuard {
         unsafe {
             let tid = GetCurrentThreadId();
+            if MMCSS_REGISTERED.with(|f| f.get()) {
+                return AudioThreadGuard { avrt_handle: null_mut(), owner_tid: tid };
+            }
             if let Some(api) = avrt_api() {
                 let task = wide("Pro Audio");
                 let mut task_idx = 0u32;
@@ -442,6 +580,7 @@ mod imp {
                         // AVRT_PRIORITY_CRITICAL = 2
                         let _ = set_prio(h, 2);
                     }
+                    MMCSS_REGISTERED.with(|f| f.set(true));
                     return AudioThreadGuard { avrt_handle: h, owner_tid: tid };
                 }
             }
@@ -659,7 +798,7 @@ mod imp {
     const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
     const RUN_VALUE: &str = "MicFilter";
 
-    unsafe fn read_run_registry_value() -> Option<String> {
+    unsafe fn read_run_registry_value() -> Option<(String, u32)> {
         let subkey = wide(RUN_SUBKEY);
         let mut key: HKEY = null_mut();
         if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut key) != 0 {
@@ -682,7 +821,7 @@ mod imp {
         }
         let units = (read_len as usize / 2).min(buf.len());
         let nul_pos = buf[..units].iter().position(|&c| c == 0).unwrap_or(units);
-        Some(String::from_utf16_lossy(&buf[..nul_pos]))
+        Some((String::from_utf16_lossy(&buf[..nul_pos]), ty))
     }
 
     fn current_exe_normalized() -> Option<String> {
@@ -695,7 +834,7 @@ mod imp {
     /// Check whether Mic Filter is registered to launch automatically at Windows login (HKCU Run)
     /// AND points to the currently running executable path.
     pub fn get_start_with_windows() -> bool {
-        let Some(reg_val) = (unsafe { read_run_registry_value() }) else {
+        let Some((reg_val, _ty)) = (unsafe { read_run_registry_value() }) else {
             return false;
         };
         let reg_norm = normalize_exe_path(&reg_val);
@@ -708,19 +847,23 @@ mod imp {
         }
     }
 
-    /// If `HKCU\...\Run\MicFilter` exists and points to a stale/moved executable path,
-    /// rewrite it to the current executable path and return `true`. Returns `false` if no entry
-    /// exists, it already matches, or updating fails.
+    /// If `HKCU\...\Run\MicFilter` exists and points to a missing/moved executable path,
+    /// rewrite it to the current executable path and return `true`. Never hijacks an intact
+    /// existing installation, never clobbers `REG_EXPAND_SZ` with `%`, and never registers
+    /// temporary/fallback/staging/backup binaries.
     #[allow(dead_code)]
     pub fn heal_start_with_windows_path() -> bool {
-        let Some(reg_val) = (unsafe { read_run_registry_value() }) else {
+        let Some((reg_val, ty)) = (unsafe { read_run_registry_value() }) else {
+            return false;
+        };
+        let Ok(cur_exe) = std::env::current_exe() else {
             return false;
         };
         let reg_norm = normalize_exe_path(&reg_val);
-        let Some(cur) = current_exe_normalized() else {
-            return false;
-        };
-        if reg_norm.is_empty() || reg_norm == cur {
+        let reg_exe_exists = !reg_norm.is_empty() && std::path::Path::new(&reg_norm).is_file();
+        let fallback_dir = crate::updater::fallback_updates_dir();
+        let temp_dir = std::env::temp_dir();
+        if !should_heal_run_entry(&reg_val, ty == REG_EXPAND_SZ, reg_exe_exists, &cur_exe, &fallback_dir, &temp_dir) {
             return false;
         }
         set_start_with_windows(true).is_ok()
@@ -1085,12 +1228,25 @@ mod imp {
         dev_notify_ping(this)
     }
 
+    const PKEY_DEVICE_FRIENDLY_NAME_FMTID: GUID = GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0);
+    const PKEY_DEVICE_IFACE_FRIENDLY_NAME_FMTID: GUID = GUID::from_u128(0x026e516e_b814_414b_83cd_856d6fef4822);
+    const PKEY_AUDIO_ENGINE_DEVICE_FORMAT_FMTID: GUID = GUID::from_u128(0xf19f064d_082c_4e27_bc73_6882a1bb8e4c);
+
     unsafe extern "system" fn dev_notify_prop_changed(
         this: *mut DeviceNotifyClient,
         _dev_id: *const u16,
-        _key: PropertyKey,
+        key: PropertyKey,
     ) -> i32 {
-        dev_notify_ping(this)
+        // Ignore noisy unrelated endpoint property mutations (volume/metering/session tags);
+        // only wake device refresh when a friendly name or audio mix format actually changes.
+        let relevant = (key.pid == 14 && guid_eq(&key.fmtid, &PKEY_DEVICE_FRIENDLY_NAME_FMTID))
+            || (key.pid == 2 && guid_eq(&key.fmtid, &PKEY_DEVICE_IFACE_FRIENDLY_NAME_FMTID))
+            || (key.pid == 0 && guid_eq(&key.fmtid, &PKEY_AUDIO_ENGINE_DEVICE_FORMAT_FMTID));
+        if relevant {
+            dev_notify_ping(this)
+        } else {
+            0
+        }
     }
 
     struct DeviceNotifyGuard {
@@ -1184,11 +1340,15 @@ mod imp {
         cur_next_hk: HotkeyChoice,
         cur_prev_hk: HotkeyChoice,
         cur_paused: bool,
+        cur_muted: bool,
+        cur_ptt_release_ms: u32,
         ptt_last_held: Option<Instant>,
         ptt_last_sent_muted: Option<bool>,
         raw_mouse_registered: bool,
         raw_kbd_registered: bool,
         raw_key_down: [bool; 256],
+        pending_standalone_vk: u16,
+        pending_standalone_combo: bool,
         dev_debounce_armed: bool,
         last_power_resume: Option<Instant>,
     }
@@ -1407,6 +1567,13 @@ mod imp {
 
     static PENDING_STANDALONE_MOD: AtomicU16 = AtomicU16::new(0);
     static PENDING_MOD_CANCELLED: AtomicBool = AtomicBool::new(false);
+
+    /// Clear any pending standalone right-modifier hotkey capture state (call when starting/canceling capture).
+    #[allow(dead_code)]
+    pub fn reset_hotkey_capture() {
+        PENDING_STANDALONE_MOD.store(0, Ordering::Relaxed);
+        PENDING_MOD_CANCELLED.store(false, Ordering::Relaxed);
+    }
 
     /// Poll for a newly pressed key/mouse combo while the UI is recording a custom hotkey.
     /// Supports keyboard keys, `Mouse3`/`Mouse4`/`Mouse5` (`0x04..=0x06`), and standalone
@@ -1633,20 +1800,19 @@ mod imp {
         }
     }
 
-    unsafe fn evaluate_ptt_state(
+    unsafe fn evaluate_ptt_state_cached(
         hwnd: HWND,
         tctx: &mut ThreadCtx,
-        st: &TrayState,
         ov: Option<(u16, bool)>,
     ) -> Option<(Arc<SharedTray>, bool)> {
-        if st.hotkeys_paused || st.mute_mode == MuteMode::Toggle || st.mute_hotkey == HotkeyChoice::None {
+        if tctx.cur_paused || tctx.cur_mute_mode == MuteMode::Toggle || tctx.cur_mute_hk == HotkeyChoice::None {
             KillTimer(hwnd, TIMER_PTT);
             return None;
         }
-        let held = is_hotkey_held_with_override(st.mute_hotkey, ov);
+        let held = is_hotkey_held_with_override(tctx.cur_mute_hk, ov);
         let now = Instant::now();
-        let raw_active = raw_input_covers_choice(tctx, st.mute_hotkey);
-        let desired_muted = match st.mute_mode {
+        let raw_active = raw_input_covers_choice(tctx, tctx.cur_mute_hk);
+        let desired_muted = match tctx.cur_mute_mode {
             MuteMode::PushToMute => {
                 if raw_active {
                     if held {
@@ -1665,7 +1831,7 @@ mod imp {
                     }
                     false
                 } else if let Some(t) = tctx.ptt_last_held {
-                    let release_dur = Duration::from_millis(st.ptt_release_ms as u64);
+                    let release_dur = Duration::from_millis(tctx.cur_ptt_release_ms as u64);
                     let elapsed = now.duration_since(t);
                     if elapsed >= release_dur {
                         if raw_active {
@@ -1693,11 +1859,55 @@ mod imp {
         };
         if tctx.ptt_last_sent_muted != Some(desired_muted) {
             tctx.ptt_last_sent_muted = Some(desired_muted);
-            if desired_muted != st.muted {
+            if desired_muted != tctx.cur_muted {
                 return Some((tctx.shared.clone(), desired_muted));
             }
         }
         None
+    }
+
+    fn raw_toggle_candidates(tctx: &ThreadCtx) -> [(Option<(u8, u16)>, SysEvent); 4] {
+        [
+            (
+                if tctx.cur_mute_mode == MuteMode::Toggle && tctx.cur_mute_hk.uses_raw_input() {
+                    tctx.cur_mute_hk.spec()
+                } else {
+                    None
+                },
+                SysEvent::ToggleMute,
+            ),
+            (
+                if tctx.cur_bypass_hk.uses_raw_input() && !tctx.cur_bypass_hk.conflicts_with(tctx.cur_mute_hk) {
+                    tctx.cur_bypass_hk.spec()
+                } else {
+                    None
+                },
+                SysEvent::ToggleBypass,
+            ),
+            (
+                if tctx.cur_next_hk.uses_raw_input()
+                    && !tctx.cur_next_hk.conflicts_with(tctx.cur_mute_hk)
+                    && !tctx.cur_next_hk.conflicts_with(tctx.cur_bypass_hk)
+                {
+                    tctx.cur_next_hk.spec()
+                } else {
+                    None
+                },
+                SysEvent::NextPreset,
+            ),
+            (
+                if tctx.cur_prev_hk.uses_raw_input()
+                    && !tctx.cur_prev_hk.conflicts_with(tctx.cur_mute_hk)
+                    && !tctx.cur_prev_hk.conflicts_with(tctx.cur_bypass_hk)
+                    && !tctx.cur_prev_hk.conflicts_with(tctx.cur_next_hk)
+                {
+                    tctx.cur_prev_hk.spec()
+                } else {
+                    None
+                },
+                SysEvent::PrevPreset,
+            ),
+        ]
     }
 
     unsafe fn handle_raw_input_event(
@@ -1713,77 +1923,73 @@ mod imp {
         let was_down = tctx.raw_key_down[idx];
         tctx.raw_key_down[idx] = is_down;
 
-        let st = tctx.shared.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if st.hotkeys_paused {
+        // Fast zero-allocation path: read cached Copy fields on ThreadCtx (no Mutex lock or TrayState clone!)
+        if tctx.cur_paused {
+            tctx.pending_standalone_vk = 0;
+            tctx.pending_standalone_combo = false;
             return None;
         }
 
         // Zero-jitter Push-to-Talk / Push-to-Mute transitions
-        if st.mute_mode != MuteMode::Toggle {
-            if let Some((req_mods, mute_vk)) = st.mute_hotkey.spec() {
+        if tctx.cur_mute_mode != MuteMode::Toggle {
+            if let Some((req_mods, mute_vk)) = tctx.cur_mute_hk.spec() {
                 if vk == mute_vk || (req_mods != 0 && is_modifier_vk(vk)) {
-                    if let Some((sh, desired_muted)) = evaluate_ptt_state(hwnd, tctx, &st, Some((vk, is_down))) {
+                    if let Some((sh, desired_muted)) = evaluate_ptt_state_cached(hwnd, tctx, Some((vk, is_down))) {
                         return Some((sh, SysEvent::SetMuted(desired_muted)));
                     }
                 }
             }
         }
 
-        // Toggle bindings handled via Raw Input (Mouse3/4/5 & standalone right-side modifiers)
+        // Standalone right-side modifiers used as Toggle hotkeys fire on UNCOMBINED key-up so
+        // combos like `Right Shift + A` or `Right Ctrl + C` never misfire a toggle.
+        if is_standalone_mod_vk(vk) {
+            if is_down {
+                if !was_down {
+                    tctx.pending_standalone_vk = vk;
+                    tctx.pending_standalone_combo = false;
+                }
+                return None;
+            } else {
+                let fire_solo = tctx.pending_standalone_vk == vk && !tctx.pending_standalone_combo;
+                if tctx.pending_standalone_vk == vk {
+                    tctx.pending_standalone_vk = 0;
+                    tctx.pending_standalone_combo = false;
+                }
+                if fire_solo {
+                    let candidates = raw_toggle_candidates(tctx);
+                    for (spec_opt, ev) in candidates {
+                        if let Some((req_mods, req_vk)) = spec_opt {
+                            if req_vk == vk && req_mods == 0 {
+                                return Some((tctx.shared.clone(), ev));
+                            }
+                        }
+                    }
+                }
+                return None;
+            }
+        }
+
+        // Any other key press cancels a pending standalone right-modifier tap
+        if is_down && tctx.pending_standalone_vk != 0 {
+            tctx.pending_standalone_combo = true;
+        }
+
+        // Toggle bindings handled via Raw Input (Mouse3/4/5)
         if !is_down || was_down {
             return None;
         }
 
-        let mut candidates: [(Option<(u8, u16)>, SysEvent); 4] = [
-            (
-                if st.mute_mode == MuteMode::Toggle && st.mute_hotkey.uses_raw_input() {
-                    st.mute_hotkey.spec()
-                } else {
-                    None
-                },
-                SysEvent::ToggleMute,
-            ),
-            (
-                if st.bypass_hotkey.uses_raw_input() && !st.bypass_hotkey.conflicts_with(st.mute_hotkey) {
-                    st.bypass_hotkey.spec()
-                } else {
-                    None
-                },
-                SysEvent::ToggleBypass,
-            ),
-            (
-                if st.preset_next_hotkey.uses_raw_input()
-                    && !st.preset_next_hotkey.conflicts_with(st.mute_hotkey)
-                    && !st.preset_next_hotkey.conflicts_with(st.bypass_hotkey)
-                {
-                    st.preset_next_hotkey.spec()
-                } else {
-                    None
-                },
-                SysEvent::NextPreset,
-            ),
-            (
-                if st.preset_prev_hotkey.uses_raw_input()
-                    && !st.preset_prev_hotkey.conflicts_with(st.mute_hotkey)
-                    && !st.preset_prev_hotkey.conflicts_with(st.bypass_hotkey)
-                    && !st.preset_prev_hotkey.conflicts_with(st.preset_next_hotkey)
-                {
-                    st.preset_prev_hotkey.spec()
-                } else {
-                    None
-                },
-                SysEvent::PrevPreset,
-            ),
-        ];
+        let candidates = raw_toggle_candidates(tctx);
 
         // Check bindings that require modifiers before unmodified bindings on the same VK.
         let ov = Some((vk, true));
         for require_mods in [true, false] {
-            for (spec_opt, ev) in &mut candidates {
+            for (spec_opt, ev) in &candidates {
                 let Some((req_mods, req_vk)) = *spec_opt else {
                     continue;
                 };
-                if (req_mods != 0) != require_mods {
+                if is_standalone_mod_vk(req_vk) || (req_mods != 0) != require_mods {
                     continue;
                 }
                 if req_vk == vk && mods_held_with_override(req_mods, ov) {
@@ -1795,7 +2001,10 @@ mod imp {
     }
 
     unsafe fn sync_hotkeys(hwnd: HWND, tctx: &mut ThreadCtx, st: &TrayState) {
+        tctx.cur_muted = st.muted;
+        tctx.cur_ptt_release_ms = st.ptt_release_ms;
         let mute_changed = tctx.cur_mute_hk != st.mute_hotkey || tctx.cur_mute_mode != st.mute_mode;
+        let unpaused = tctx.cur_paused && !st.hotkeys_paused;
         if mute_changed
             || tctx.cur_bypass_hk != st.bypass_hotkey
             || tctx.cur_next_hk != st.preset_next_hotkey
@@ -1807,7 +2016,9 @@ mod imp {
             UnregisterHotKey(hwnd, HK_PRESET_NEXT);
             UnregisterHotKey(hwnd, HK_PRESET_PREV);
             KillTimer(hwnd, TIMER_PTT);
-            if mute_changed {
+            tctx.pending_standalone_vk = 0;
+            tctx.pending_standalone_combo = false;
+            if mute_changed || unpaused {
                 tctx.ptt_last_held = None;
                 // In Push-to-Mute, seed `Some(false)` when not actively held so a manually muted
                 // mic is never unexpectedly live-unmuted by an unrelated hotkey change or unpause.
@@ -1892,12 +2103,19 @@ mod imp {
 
             sync_raw_input(hwnd, tctx, need_raw_mouse, need_raw_kbd);
 
+            tctx.cur_mute_hk = st.mute_hotkey;
+            tctx.cur_mute_mode = st.mute_mode;
+            tctx.cur_bypass_hk = st.bypass_hotkey;
+            tctx.cur_next_hk = st.preset_next_hotkey;
+            tctx.cur_prev_hk = st.preset_prev_hotkey;
+            tctx.cur_paused = st.hotkeys_paused;
+
             if !st.hotkeys_paused
                 && st.mute_mode != MuteMode::Toggle
                 && st.mute_hotkey != HotkeyChoice::None
             {
                 if raw_input_covers_choice(tctx, st.mute_hotkey) {
-                    if let Some((sh, desired_muted)) = evaluate_ptt_state(hwnd, tctx, st, None) {
+                    if let Some((sh, desired_muted)) = evaluate_ptt_state_cached(hwnd, tctx, None) {
                         emit(&sh, SysEvent::SetMuted(desired_muted));
                     }
                 } else {
@@ -1905,13 +2123,6 @@ mod imp {
                     SetTimer(hwnd, TIMER_PTT, 20, None);
                 }
             }
-
-            tctx.cur_mute_hk = st.mute_hotkey;
-            tctx.cur_mute_mode = st.mute_mode;
-            tctx.cur_bypass_hk = st.bypass_hotkey;
-            tctx.cur_next_hk = st.preset_next_hotkey;
-            tctx.cur_prev_hk = st.preset_prev_hotkey;
-            tctx.cur_paused = st.hotkeys_paused;
         }
     }
 
@@ -1922,12 +2133,8 @@ mod imp {
         nid.uID = 1;
         nid.uFlags = NIF_INFO;
         nid.dwInfoFlags = if warning { NIIF_WARNING } else { NIIF_INFO };
-        let wt = wide(title);
-        let nt = wt.len().min(nid.szInfoTitle.len() - 1);
-        nid.szInfoTitle[..nt].copy_from_slice(&wt[..nt]);
-        let wb = wide(body);
-        let nb = wb.len().min(nid.szInfo.len() - 1);
-        nid.szInfo[..nb].copy_from_slice(&wb[..nb]);
+        nid.szInfoTitle = encode_utf16_bounded::<64>(title);
+        nid.szInfo = encode_utf16_bounded::<256>(body);
         Shell_NotifyIconW(NIM_MODIFY, &nid);
     }
 
@@ -2236,8 +2443,7 @@ mod imp {
                             return None;
                         };
                         let tctx = guard.as_mut()?;
-                        let st = tctx.shared.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                        evaluate_ptt_state(hwnd, tctx, &st, None)
+                        evaluate_ptt_state_cached(hwnd, tctx, None)
                     });
                     if let Some((shared, desired_muted)) = pending_emit {
                         emit(&shared, SysEvent::SetMuted(desired_muted));
@@ -2364,11 +2570,15 @@ mod imp {
             cur_next_hk: HotkeyChoice::None,
             cur_prev_hk: HotkeyChoice::None,
             cur_paused: false,
+            cur_muted: false,
+            cur_ptt_release_ms: 150,
             ptt_last_held: None,
             ptt_last_sent_muted: None,
             raw_mouse_registered: false,
             raw_kbd_registered: false,
             raw_key_down: [false; 256],
+            pending_standalone_vk: 0,
+            pending_standalone_combo: false,
             dev_debounce_armed: false,
             last_power_resume: None,
         };
@@ -2378,12 +2588,14 @@ mod imp {
         sync_hotkeys(hwnd, &mut tctx, &latest);
         CTX.with(|c| *c.borrow_mut() = Some(tctx));
 
-        // Publish hwnd only after CTX + tray icon are ready, then check for racing shutdown.
+        // Publish hwnd only after CTX + tray icon are ready, then post a sync so any
+        // early `update()`/`set_tray_meta()` that raced before hwnd publication is applied.
         hwnd_cell.store(hwnd as isize, Ordering::SeqCst);
         if shared.stop_requested.load(Ordering::SeqCst) {
             hwnd_cell.store(0, Ordering::SeqCst);
             DestroyWindow(hwnd);
         } else {
+            PostMessageW(hwnd, WM_SYNC, 0, 0);
             // Drain any notification queued before the tray thread finished initializing.
             let early_balloon = shared.pending_balloon.lock().ok().and_then(|mut b| b.take());
             if let Some((title, body, warn)) = early_balloon {
@@ -2688,8 +2900,8 @@ mod imp {
     }
 
     impl WaveFormatExtensible {
-        fn pcm(sample_rate: u32, channels: u16, bits: u16) -> Self {
-            let block_align = channels * (bits / 8);
+        fn pcm_with_valid(sample_rate: u32, channels: u16, container_bits: u16, valid_bits: u16) -> Self {
+            let block_align = channels * (container_bits / 8);
             Self {
                 format: WaveFormatEx {
                     w_format_tag: 0xFFFE,
@@ -2697,10 +2909,10 @@ mod imp {
                     n_samples_per_sec: sample_rate,
                     n_avg_bytes_per_sec: sample_rate * block_align as u32,
                     n_block_align: block_align,
-                    w_bits_per_sample: bits,
+                    w_bits_per_sample: container_bits,
                     cb_size: 22,
                 },
-                w_valid_bits_per_sample: bits,
+                w_valid_bits_per_sample: valid_bits,
                 dw_channel_mask: if channels == 1 { 0x4 } else { 0x3 },
                 sub_format: KSDATAFORMAT_SUBTYPE_PCM,
             }
@@ -2740,17 +2952,21 @@ mod imp {
         }
 
         pub(super) fn pack(self, src: &[f32], dst: &mut [u8]) {
+            #[inline]
+            fn clean(s: f32) -> f32 {
+                if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 }
+            }
             match self {
                 Self::F32 => {
                     for (i, &s) in src.iter().enumerate() {
-                        let b = s.clamp(-1.0, 1.0).to_le_bytes();
+                        let b = clean(s).to_le_bytes();
                         let off = i * 4;
                         dst[off..off + 4].copy_from_slice(&b);
                     }
                 }
                 Self::I16 => {
                     for (i, &s) in src.iter().enumerate() {
-                        let q = (s.clamp(-1.0, 1.0) * 32_767.0).round() as i16;
+                        let q = (clean(s) * 32_767.0).round() as i16;
                         let b = q.to_le_bytes();
                         let off = i * 2;
                         dst[off..off + 2].copy_from_slice(&b);
@@ -2758,7 +2974,7 @@ mod imp {
                 }
                 Self::I24 => {
                     for (i, &s) in src.iter().enumerate() {
-                        let q = (s.clamp(-1.0, 1.0) * 8_388_607.0).round() as i32;
+                        let q = (clean(s) * 8_388_607.0).round() as i32;
                         let b = q.to_le_bytes();
                         let off = i * 3;
                         dst[off] = b[0];
@@ -2768,7 +2984,7 @@ mod imp {
                 }
                 Self::I32 => {
                     for (i, &s) in src.iter().enumerate() {
-                        let q = (s.clamp(-1.0, 1.0) as f64 * 2_147_483_647.0).round() as i32;
+                        let q = (clean(s) as f64 * 2_147_483_647.0).round() as i32;
                         let b = q.to_le_bytes();
                         let off = i * 4;
                         dst[off..off + 4].copy_from_slice(&b);
@@ -3103,13 +3319,16 @@ mod imp {
             let mut max_p = 0u32;
             if get_shared_period(ac.0, mix_raw, &mut default_p, &mut fund_p, &mut min_p, &mut max_p) >= 0 {
                 if let Some(chosen_period) = choose_shared_period(default_p, fund_p, min_p, max_p) {
-                    if init_shared_stream(
-                        ac.0,
-                        AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                        chosen_period,
-                        mix_raw,
-                        null(),
-                    ) >= 0
+                    // Only engage IAudioClient3::InitializeSharedAudioStream when it genuinely achieves
+                    // a lower period than the default engine period (avoids false `· LL` badges).
+                    if (default_p == 0 || chosen_period < default_p)
+                        && init_shared_stream(
+                            ac.0,
+                            AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                            chosen_period,
+                            mix_raw,
+                            null(),
+                        ) >= 0
                     {
                         return Ok((true, chosen_period));
                     }
@@ -3210,6 +3429,14 @@ mod imp {
         } else {
             return Err(format!("Unsupported WASAPI mix format tag 0x{tag:04X}"));
         };
+        let block_align = wf.n_block_align;
+        if block_align as usize != ch.saturating_mul(packing.bytes_per_sample()) {
+            return Err(format!(
+                "Unexpected WASAPI block alignment ({block_align} bytes for {} ch × {} B)",
+                ch,
+                packing.bytes_per_sample()
+            ));
+        }
         Ok((
             WasapiFormatInfo {
                 sample_rate: sr,
@@ -3450,21 +3677,24 @@ mod imp {
                         let _ = get_period(ac.0, &mut def_hns, &mut min_hns);
                         let period_hns = def_hns.max(min_hns).max(20_000);
 
-                        let mut candidates = Vec::with_capacity(18);
+                        let mut candidates = Vec::with_capacity(24);
                         for sr in [preferred_rate, 48_000, 44_100] {
-                            if sr == 0 || candidates.iter().any(|&(r, _, _)| r == sr) {
+                            if sr == 0 || candidates.iter().any(|&(r, _, _, _)| r == sr) {
                                 continue;
                             }
-                            candidates.push((sr, 2u16, 24u16));
-                            candidates.push((sr, 2u16, 16u16));
-                            candidates.push((sr, 2u16, 32u16));
-                            candidates.push((sr, 1u16, 24u16));
-                            candidates.push((sr, 1u16, 16u16));
-                            candidates.push((sr, 1u16, 32u16));
+                            // Prefer 24-in-24, then 24-in-32 (widely required by USB DACs/VB-Cable), then 16/32
+                            candidates.push((sr, 2u16, 24u16, 24u16));
+                            candidates.push((sr, 2u16, 32u16, 24u16));
+                            candidates.push((sr, 2u16, 16u16, 16u16));
+                            candidates.push((sr, 2u16, 32u16, 32u16));
+                            candidates.push((sr, 1u16, 24u16, 24u16));
+                            candidates.push((sr, 1u16, 32u16, 24u16));
+                            candidates.push((sr, 1u16, 16u16, 16u16));
+                            candidates.push((sr, 1u16, 32u16, 32u16));
                         }
                         let mut chosen: Option<(WaveFormatExtensible, WasapiFormatInfo, SamplePacking)> = None;
-                        for (sr, ch, bits) in candidates {
-                            let wf = WaveFormatExtensible::pcm(sr, ch, bits);
+                        for (sr, ch, container_bits, valid_bits) in candidates {
+                            let wf = WaveFormatExtensible::pcm_with_valid(sr, ch, container_bits, valid_bits);
                             let r = is_supported(
                                 ac.0,
                                 AUDCLNT_SHAREMODE_EXCLUSIVE,
@@ -3472,7 +3702,7 @@ mod imp {
                                 null_mut(),
                             );
                             if r == 0 {
-                                let pack = match bits {
+                                let pack = match container_bits {
                                     32 => SamplePacking::I32,
                                     24 => SamplePacking::I24,
                                     _ => SamplePacking::I16,
@@ -4290,14 +4520,7 @@ mod imp {
 
                     let bytes_per_sample = packing.bytes_per_sample();
                     let mut f32_buf = vec![0.0f32; (buf_frames as usize).max(1024) * info.channels];
-                    let mut silence_buf =
-                        vec![0.0f32; (info.sample_rate as usize / 20).max(512) * info.channels];
                     const WAIT_TIMEOUT_U32: u32 = 0x0000_0102;
-                    let idle_grace = Duration::from_millis(25);
-                    let mut last_packet_at = Instant::now();
-                    let mut idle_mode = false;
-                    let mut last_silence_tick = Instant::now();
-                    let mut frac_frames = 0.0f64;
 
                     while !stop_t.load(Ordering::Acquire) {
                         let wait = WaitForSingleObject(stop_ev_t.0, 5);
@@ -4311,7 +4534,6 @@ mod imp {
                             break;
                         }
 
-                        let mut received_frames: u64 = 0;
                         let mut failed = false;
                         loop {
                             if stop_t.load(Ordering::Acquire) {
@@ -4356,7 +4578,6 @@ mod imp {
                                 break;
                             }
                             if num_frames > 0 {
-                                received_frames = received_frames.saturating_add(num_frames as u64);
                                 let sample_count = num_frames as usize * info.channels;
                                 if f32_buf.len() < sample_count {
                                     f32_buf.resize(sample_count, 0.0);
@@ -4385,39 +4606,6 @@ mod imp {
                         }
                         if failed {
                             break;
-                        }
-
-                        let now = Instant::now();
-                        if received_frames > 0 {
-                            last_packet_at = now;
-                            idle_mode = false;
-                            frac_frames = 0.0;
-                        } else {
-                            let dt_secs = if !idle_mode {
-                                if now.saturating_duration_since(last_packet_at) >= idle_grace {
-                                    idle_mode = true;
-                                    last_silence_tick = now;
-                                    now.saturating_duration_since(last_packet_at).as_secs_f64().min(0.05)
-                                } else {
-                                    0.0
-                                }
-                            } else {
-                                let dt = now.saturating_duration_since(last_silence_tick).as_secs_f64().min(0.1);
-                                last_silence_tick = now;
-                                dt
-                            };
-                            if dt_secs > 0.0 {
-                                frac_frames += dt_secs * info.sample_rate as f64;
-                                let emit_frames = frac_frames.floor() as usize;
-                                if emit_frames > 0 {
-                                    frac_frames -= emit_frames as f64;
-                                    let sample_count = emit_frames * info.channels;
-                                    if silence_buf.len() < sample_count {
-                                        silence_buf.resize(sample_count, 0.0);
-                                    }
-                                    on_data(&silence_buf[..sample_count]);
-                                }
-                            }
                         }
                     }
 
@@ -5476,6 +5664,11 @@ mod imp {
         }
     }
 
+    pub fn attach_parent_console() {}
+    pub fn show_error_dialog(_title: &str, _body: &str) {}
+    pub fn is_window_pos_visible(x: f32, y: f32, _w: f32, _h: f32) -> bool {
+        x.is_finite() && y.is_finite() && x > -4000.0 && x < 7000.0 && y > -4000.0 && y < 4000.0
+    }
     pub struct SingleInstanceGuard;
     pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
         Some(SingleInstanceGuard)
@@ -5553,6 +5746,8 @@ mod imp {
     pub fn poll_hotkey_capture() -> Option<Result<HotkeyChoice, ()>> {
         None
     }
+    #[allow(dead_code)]
+    pub fn reset_hotkey_capture() {}
     pub fn is_main_window_visible() -> Option<bool> {
         None
     }
@@ -5588,14 +5783,15 @@ mod imp {
 
 #[allow(unused_imports)]
 pub use imp::{
-    acquire_single_instance, apply_aero_glass, boost_audio_thread_priority, clipboard_get_text, clipboard_set_text,
-    detect_running_audio_apps, detect_running_exe_names, enable_denormals_ftz_daz, fix_endpoint_volume,
-    get_endpoint_volume_info, get_start_with_windows, get_windows_ducking_disabled, get_windows_theme_and_accent,
-    heal_start_with_windows_path, is_main_window_visible, open_classic_sound_panel, open_folder, open_url,
-    open_windows_sound_settings, poll_hotkey_capture, release_single_instance, send_cli_to_running_instance,
-    set_start_with_windows, set_window_click_through, set_windows_ducking_disabled, wait_for_pid_exit,
-    AudioThreadGuard, MicVolumeWorker, SystemBridge, WasapiCaptureInfo, WasapiFormatInfo, WasapiInputStream,
-    WasapiLoopbackInfo, WasapiLoopbackStream, WasapiOutputStream, WasapiRenderMode, WinEvent,
+    acquire_single_instance, apply_aero_glass, attach_parent_console, boost_audio_thread_priority, clipboard_get_text,
+    clipboard_set_text, detect_running_audio_apps, detect_running_exe_names, enable_denormals_ftz_daz,
+    fix_endpoint_volume, get_endpoint_volume_info, get_start_with_windows, get_windows_ducking_disabled,
+    get_windows_theme_and_accent, heal_start_with_windows_path, is_main_window_visible, is_window_pos_visible,
+    open_classic_sound_panel, open_folder, open_url, open_windows_sound_settings, poll_hotkey_capture,
+    release_single_instance, reset_hotkey_capture, send_cli_to_running_instance, set_start_with_windows,
+    set_window_click_through, set_windows_ducking_disabled, show_error_dialog, wait_for_pid_exit, AudioThreadGuard, MicVolumeWorker,
+    SystemBridge, WasapiCaptureInfo, WasapiFormatInfo, WasapiInputStream, WasapiLoopbackInfo, WasapiLoopbackStream,
+    WasapiOutputStream, WasapiRenderMode, WinEvent,
 };
 
 #[cfg(test)]
@@ -5689,6 +5885,45 @@ mod tests {
             normalize_exe_path(r#""C:\Tools\MicFilter.exe" --minimized"#),
             r"c:\tools\micfilter.exe"
         );
+        assert_eq!(
+            normalize_exe_path(r"C:\Program Files\Mic Filter\MicFilter.exe --minimized"),
+            r"c:\program files\mic filter\micfilter.exe"
+        );
+
+        let fb = std::path::Path::new(r"C:\Users\Me\AppData\Local\Mic Filter\updates");
+        let tmp = std::path::Path::new(r"C:\Users\Me\AppData\Local\Temp");
+        let moved_exe = std::path::Path::new(r"C:\Apps\MicFilter.exe");
+        // Heal only when registered exe is missing and current exe is a normal install
+        assert!(should_heal_run_entry(r#""C:\Old\MicFilter.exe""#, false, false, moved_exe, fb, tmp));
+        // Never hijack intact existing registration
+        assert!(!should_heal_run_entry(r#""C:\Old\MicFilter.exe""#, false, true, moved_exe, fb, tmp));
+        // Never clobber REG_EXPAND_SZ with %ENV%
+        assert!(!should_heal_run_entry(r#""%LOCALAPPDATA%\MicFilter.exe""#, true, false, moved_exe, fb, tmp));
+        // Never register .old / .new / .part / fallback / temp binaries
+        assert!(!should_heal_run_entry(
+            r#""C:\Old\MicFilter.exe""#,
+            false,
+            false,
+            std::path::Path::new(r"C:\Apps\MicFilter.exe.old"),
+            fb,
+            tmp
+        ));
+        assert!(!should_heal_run_entry(
+            r#""C:\Old\MicFilter.exe""#,
+            false,
+            false,
+            &fb.join("MicFilter-v1.7.1.exe"),
+            fb,
+            tmp
+        ));
+        assert!(!should_heal_run_entry(
+            r#""C:\Old\MicFilter.exe""#,
+            false,
+            false,
+            &tmp.join("MicFilter.exe"),
+            fb,
+            tmp
+        ));
 
         assert_eq!(format_tray_tooltip("Mic Filter — Active", "Studio", ""), "Mic Filter — Active · Studio");
         assert_eq!(
@@ -5703,6 +5938,12 @@ mod tests {
         assert!(nul_pos <= 127);
         assert_eq!(enc[nul_pos - 1], '\u{2026}' as u16);
         assert!(String::from_utf16(&enc[..nul_pos]).is_ok(), "must not split UTF-16 surrogate pairs");
+
+        // Surrogate-safe balloon UTF-16 truncation
+        let b64 = encode_utf16_bounded::<64>(&long_tip);
+        assert_eq!(b64[63], 0);
+        let b_nul = b64.iter().position(|&u| u == 0).unwrap();
+        assert!(String::from_utf16(&b64[..b_nul]).is_ok(), "balloon title must not split surrogate pairs");
     }
 
     #[cfg(windows)]

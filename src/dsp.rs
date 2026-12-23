@@ -35,16 +35,17 @@ fn crossfade(dst: &mut [f32; BLOCK], from: &[f32; BLOCK], to: &[f32; BLOCK]) {
     }
 }
 
-/// Transparent C2 soft-clipper: bit-exact linear below `-1.5 dB` of `ceiling`, then
-/// smoothly rounds peaks via `tanh` so output stays strictly within `[-ceiling, ceiling]`
-/// without harsh digital flat-top clipping.
+/// Transparent C2 soft-clipper with configurable knee start ratio (`knee_ratio` in `0.5..=0.999`):
+/// bit-exact linear below `ceiling * knee_ratio`, then smoothly rounds peaks via `tanh` so output
+/// stays strictly within `[-ceiling, ceiling]` without harsh digital flat-top clipping.
 #[inline]
-fn soft_clip_ceiling(x: f32, ceiling: f32) -> f32 {
+fn soft_clip_ceiling_with_knee(x: f32, ceiling: f32, knee_ratio: f32) -> f32 {
     if !x.is_finite() {
         return 0.0;
     }
-    let c = ceiling.clamp(1e-4, 1.0);
-    let knee_start = c * 0.841_395_14; // c * 10^(-1.5 / 20)
+    let c = if ceiling.is_finite() { ceiling.clamp(1e-4, 1.0) } else { 1.0 };
+    let kr = if knee_ratio.is_finite() { knee_ratio.clamp(0.5, 0.999) } else { 0.841_395_14 };
+    let knee_start = c * kr;
     let ax = x.abs();
     if ax <= knee_start {
         x
@@ -53,6 +54,14 @@ fn soft_clip_ceiling(x: f32, ceiling: f32) -> f32 {
         let shaped = (knee_start + h * ((ax - knee_start) / h).tanh()).min(c);
         x.signum() * shaped
     }
+}
+
+/// Transparent C2 soft-clipper: bit-exact linear below `-1.5 dB` of `ceiling`, then
+/// smoothly rounds peaks via `tanh` so output stays strictly within `[-ceiling, ceiling]`
+/// without harsh digital flat-top clipping.
+#[inline]
+fn soft_clip_ceiling(x: f32, ceiling: f32) -> f32 {
+    soft_clip_ceiling_with_knee(x, ceiling, 0.841_395_14) // c * 10^(-1.5 / 20)
 }
 
 /// Exact ITU-R BS.1770 K-weighting biquad pair at 48 kHz (head-shelf + high-pass).
@@ -280,6 +289,9 @@ pub struct NoiseSuppressor {
     rn_delayed_pair: (f32, f32),
     /// 3-frame VAD history aligned to DeepFilterNet3's 30 ms output delay.
     dfn_vad_hist: [f32; 3],
+    dfn_primed: u8,
+    /// Undelayed current-frame VAD (used by upstream stages like De-Clicker & Adaptive Noise-Print).
+    live_vad: f32,
     gate_gain: f32,
     vad_hold_blocks: usize,
     pub vad: f32,
@@ -312,10 +324,12 @@ impl NoiseSuppressor {
             prev_norm_gain: 1.0,
             rn_delayed_pair: (1.0, 1.0),
             dfn_vad_hist: [0.0; 3],
+            dfn_primed: 0,
+            live_vad: 0.0,
             gate_gain: 1.0,
             vad_hold_blocks: 0,
             vad: 0.0,
-            vad_valid: true,
+            vad_valid: false,
         }
     }
 
@@ -331,10 +345,18 @@ impl NoiseSuppressor {
         self.prev_norm_gain = 1.0;
         self.rn_delayed_pair = (1.0, 1.0);
         self.dfn_vad_hist = [0.0; 3];
+        self.dfn_primed = 0;
+        self.live_vad = 0.0;
         self.gate_gain = 1.0;
         self.vad_hold_blocks = 0;
         self.vad = 0.0;
-        self.vad_valid = true;
+        self.vad_valid = false;
+    }
+
+    /// Undelayed VAD from the most recent processed block (avoids 30 ms extra delay for upstream stages).
+    #[inline]
+    pub fn upstream_vad(&self) -> Option<f32> {
+        self.vad_valid.then_some(self.live_vad)
     }
 
     pub fn process(&mut self, block: &mut [f32; BLOCK], s: &NoiseSettings) {
@@ -384,6 +406,7 @@ impl NoiseSuppressor {
                 }
                 self.rn_dirty = true;
                 self.vad = self.state.process_frame(&mut self.scratch_out, &self.scratch_in);
+                self.live_vad = self.vad;
                 self.vad_valid = true;
                 let out_pair = self.rn_delayed_pair;
                 self.rn_delayed_pair = (g_in_start, g_curr);
@@ -391,18 +414,19 @@ impl NoiseSuppressor {
             }
             DenoiserEngine::DeepFilterNet3 => {
                 // dfn3_rs already applies scale-invariant 1-second ERB mean normalization and
-                // complex unit normalization internally; pass unity-gain PCM so its running
-                // noise mean and 5-frame complex FIR filter never see artificial gain pumping.
+                // complex unit normalization internally; pass unity-gain float32 PCM with +24 dB
+                // headroom preserved so downstream Compressor/Limiter handle hot peaks cleanly.
                 for (d, x) in self.scratch_in.iter_mut().zip(block.iter()) {
-                    *d = x.clamp(-1.0, 1.0);
+                    *d = if x.is_finite() { x.clamp(-16.0, 16.0) } else { 0.0 };
                 }
-                let eff_atten_db = if wet_amt >= 0.999 {
-                    100.0
-                } else if wet_amt <= 0.001 {
+                let raw_atten = if !wet_amt.is_finite() || wet_amt <= 0.001 {
                     0.0
+                } else if wet_amt >= 0.999 {
+                    100.0
                 } else {
                     (-20.0 * (1.0 - wet_amt).log10()).clamp(0.0, 100.0)
                 };
+                let eff_atten_db = if raw_atten.is_finite() { raw_atten } else { 0.0 };
                 if self.last_dfn_atten_db < 0.0 {
                     self.dfn.set_attenuation_limit(eff_atten_db);
                     self.last_dfn_atten_db = eff_atten_db;
@@ -415,12 +439,18 @@ impl NoiseSuppressor {
                 // When eff_atten_db == 0, dfn3_rs sleeps and returns hardcoded -15 dB lsnr;
                 // mark vad_valid = false so VAD gate stays open and Auto-Leveler falls back to RMS.
                 self.vad_valid = eff_atten_db > 0.001;
-                let live_vad = if self.vad_valid {
+                let live_vad = if self.vad_valid && lsnr.is_finite() {
                     ((lsnr + 6.0) / 16.0).clamp(0.0, 1.0)
                 } else {
                     0.0
                 };
-                let aligned_vad = self.dfn_vad_hist[0];
+                self.live_vad = live_vad;
+                let aligned_vad = if self.dfn_primed >= 3 {
+                    self.dfn_vad_hist[0]
+                } else {
+                    self.dfn_primed += 1;
+                    live_vad
+                };
                 self.dfn_vad_hist.copy_within(1.., 0);
                 self.dfn_vad_hist[2] = live_vad;
                 self.vad = if self.vad_valid { aligned_vad } else { 0.0 };
@@ -553,6 +583,7 @@ impl DeClicker {
                 || self.mid_fast_env > 0.0
                 || self.mid_slow_env > 0.0
                 || self.mid_gain_db != 0.0
+                || self.reduction_db != 0.0
             {
                 self.reset_state();
             }
@@ -700,10 +731,18 @@ pub fn learn_noise_profile(samples: &[f32]) -> Vec<f32> {
 
     let mut pos = 0usize;
     while pos + STFT_N <= samples.len() {
-        // Remove per-frame DC before windowing so a USB ADC DC offset never leaks into bins 0..2.
-        let frame_mean = samples[pos..pos + STFT_N].iter().copied().sum::<f32>() / STFT_N as f32;
+        // Remove per-frame DC before windowing (scrubbing any non-finite driver samples).
+        let mut frame_sum = 0.0f32;
+        for &x in &samples[pos..pos + STFT_N] {
+            if x.is_finite() {
+                frame_sum += x;
+            }
+        }
+        let frame_mean = frame_sum / STFT_N as f32;
         for i in 0..STFT_N {
-            re[i] = (samples[pos + i] - frame_mean) * win[i];
+            let s = samples[pos + i];
+            let clean = if s.is_finite() { s } else { 0.0 };
+            re[i] = (clean - frame_mean) * win[i];
             im[i] = 0.0;
         }
         fft_in_place(&mut re, &mut im);
@@ -737,11 +776,15 @@ pub fn spectral_is_active(s: &NoiseSettings, profile: Option<&[f32]>) -> bool {
         || (s.dereverb_enabled && s.dereverb_amount > 0.005)
 }
 
+const STFT_Q_CAP: usize = STFT_N * 3; // 1536 samples — strictly stack-allocated (zero heap allocations)
+
 pub struct SpectralProcessor {
     win: [f32; STFT_N],
     prev_in: [f32; STFT_HOP],
-    in_q: Vec<f32>,
-    out_q: Vec<f32>,
+    in_q: [f32; STFT_Q_CAP],
+    in_len: usize,
+    out_q: [f32; STFT_Q_CAP],
+    out_len: usize,
     ola_tail: [f32; STFT_HOP],
     re: [f32; STFT_N],
     im: [f32; STFT_N],
@@ -750,6 +793,7 @@ pub struct SpectralProcessor {
     profile_gain_db: Option<f32>,
     has_profile: bool,
     adapt_quiet_blocks: u16,
+    prev_hop_pow: f32,
     was_adaptive: bool,
     gain_smooth: [f32; NOISE_PRINT_BINS],
     derev_weights: [f32; NOISE_PRINT_BINS],
@@ -763,8 +807,6 @@ pub struct SpectralProcessor {
 impl Default for SpectralProcessor {
     fn default() -> Self {
         let win = std::array::from_fn(|n| (std::f32::consts::PI * n as f32 / STFT_N as f32).sin());
-        let mut out_q = Vec::with_capacity(STFT_N * 3);
-        out_q.resize(STFT_HOP, 0.0);
         // Frequency-weighted Room De-Reverb table:
         // Full strength on hollow/boxy room reflections (150 Hz - 3.5 kHz), gently tapered above
         // 3.5 kHz so crisp consonant diction ('t', 'k', 'f', 's') stays clear at 10+ inches.
@@ -781,8 +823,10 @@ impl Default for SpectralProcessor {
         Self {
             win,
             prev_in: [0.0; STFT_HOP],
-            in_q: Vec::with_capacity(STFT_N * 3),
-            out_q,
+            in_q: [0.0; STFT_Q_CAP],
+            in_len: 0,
+            out_q: [0.0; STFT_Q_CAP],
+            out_len: STFT_HOP,
             ola_tail: [0.0; STFT_HOP],
             re: [0.0; STFT_N],
             im: [0.0; STFT_N],
@@ -791,6 +835,7 @@ impl Default for SpectralProcessor {
             profile_gain_db: None,
             has_profile: false,
             adapt_quiet_blocks: 0,
+            prev_hop_pow: 0.0,
             was_adaptive: false,
             gain_smooth: [1.0; NOISE_PRINT_BINS],
             derev_weights,
@@ -808,7 +853,9 @@ impl SpectralProcessor {
         self.adapt_quiet_blocks = 0;
         if let Some(p) = prof {
             if p.len() == NOISE_PRINT_BINS {
-                self.profile.copy_from_slice(p);
+                for (dst, &src) in self.profile.iter_mut().zip(p.iter()) {
+                    *dst = if src.is_finite() && src > 0.0 { src } else { 0.0 };
+                }
                 // Never subtract DC (bin 0). If a legacy profile was learned with a large USB ADC
                 // DC offset (bin 0 > 3.0), also clamp sine-window DC leakage in bins 1..=2 so
                 // chest voice (90-190 Hz) isn't hollowed out.
@@ -819,7 +866,7 @@ impl SpectralProcessor {
                 }
                 self.profile[0] = 0.0;
                 self.baseline_profile = self.profile;
-                self.profile_gain_db = profile_gain_db;
+                self.profile_gain_db = profile_gain_db.filter(|g| g.is_finite());
                 self.has_profile = self.profile.iter().any(|&v| v > 1e-7);
                 return;
             }
@@ -837,12 +884,13 @@ impl SpectralProcessor {
 
     pub fn reset_state(&mut self) {
         self.prev_in.fill(0.0);
-        self.in_q.clear();
-        self.out_q.clear();
-        self.out_q.resize(STFT_HOP, 0.0);
+        self.in_len = 0;
+        self.out_q[..STFT_HOP].fill(0.0);
+        self.out_len = STFT_HOP;
         self.ola_tail.fill(0.0);
         self.gain_smooth.fill(1.0);
         self.adapt_quiet_blocks = 0;
+        self.prev_hop_pow = 0.0;
         for d in &mut self.rev_delay {
             d.fill(0.0);
         }
@@ -888,7 +936,12 @@ impl SpectralProcessor {
         let dry = if fade_in || fade_out { Some(*block) } else { None };
         self.was_active = active;
 
-        self.in_q.extend_from_slice(block);
+        if self.in_len + BLOCK > STFT_Q_CAP {
+            self.reset_state();
+            self.was_active = active;
+        }
+        self.in_q[self.in_len..self.in_len + BLOCK].copy_from_slice(block);
+        self.in_len += BLOCK;
         let use_np = active && s.noise_print_enabled && self.has_profile && s.noise_print_amount > 0.005;
         let np_amt = s.noise_print_amount.clamp(0.0, 1.0);
         let np_alpha = 0.55 + np_amt * 1.15;
@@ -897,7 +950,8 @@ impl SpectralProcessor {
         let np_gain_lin = self
             .profile_gain_db
             .map_or(1.0, |ref_db| db_to_lin(input_gain_db - ref_db));
-        let np_power_scale = np_gain_lin * np_gain_lin * np_alpha;
+        let np_gain_sq = np_gain_lin * np_gain_lin;
+        let np_power_scale = np_gain_sq * np_alpha;
 
         // Adaptive VAD-gated noise-print tracking: only adapt bins during confirmed non-speech
         // (vad < 0.10 for >= 50 ms), strictly bounded within 0.5x..=2.5x of the baseline profile.
@@ -931,17 +985,28 @@ impl SpectralProcessor {
         let rev_scale = 0.25 + rev_amt * 1.25;
         let rev_floor = db_to_lin(-(rev_amt * 15.0));
 
-        while self.in_q.len() >= STFT_HOP {
+        while self.in_len >= STFT_HOP {
             for i in 0..STFT_HOP {
                 self.re[i] = self.prev_in[i] * self.win[i];
                 let cur = self.in_q[i];
                 self.re[STFT_HOP + i] = cur * self.win[STFT_HOP + i];
                 self.prev_in[i] = cur;
             }
-            self.in_q.drain(..STFT_HOP);
+            self.in_q.copy_within(STFT_HOP..self.in_len, 0);
+            self.in_len -= STFT_HOP;
             self.im.fill(0.0);
 
             fft_in_place(&mut self.re, &mut self.im);
+
+            // Stationarity / onset-jump guard: skip adaptive profile updates on any hop that
+            // suddenly jumps >3x above the previous hop's power (blocks sudden speech onsets /
+            // coughs during 10 ms VAD lag, while steady fan/AC speed ramps adapt cleanly).
+            let mut p_sig_total = 0.0f32;
+            for k in 1..NOISE_PRINT_BINS {
+                p_sig_total += self.re[k] * self.re[k] + self.im[k] * self.im[k];
+            }
+            let adapt_this_hop = can_adapt && (self.prev_hop_pow <= 1e-12 || p_sig_total <= 3.0 * self.prev_hop_pow);
+            self.prev_hop_pow = p_sig_total;
 
             let mut raw_g = [1.0f32; NOISE_PRINT_BINS];
             for (k, rg) in raw_g.iter_mut().enumerate() {
@@ -959,10 +1024,12 @@ impl SpectralProcessor {
                     let g_np = ((snr - 1.0).max(0.0) / (snr + 0.30)).sqrt().clamp(np_floor, 1.0);
                     g *= g_np;
 
-                    if can_adapt {
+                    if adapt_this_hop {
                         let base = self.baseline_profile[k];
                         if base > 1e-7 {
-                            let obs_mag = p_sig.sqrt() / np_gain_lin.max(1e-6);
+                            // Scale single-hop magnitude by 1.38 to match `learn_noise_profile`'s
+                            // `mean + 0.85 * std` Rayleigh equilibrium without downward drift.
+                            let obs_mag = (p_sig.sqrt() / np_gain_lin.max(1e-6)) * 1.38;
                             let lo = base * 0.5;
                             let hi = base * 2.5;
                             let target = obs_mag.clamp(lo, hi);
@@ -1012,13 +1079,19 @@ impl SpectralProcessor {
             let inv_n = 1.0 / STFT_N as f32;
             for i in 0..STFT_HOP {
                 let y = self.ola_tail[i] + self.re[i] * inv_n * self.win[i];
-                self.out_q.push(y);
+                if self.out_len < STFT_Q_CAP {
+                    self.out_q[self.out_len] = y;
+                    self.out_len += 1;
+                }
                 self.ola_tail[i] = self.re[STFT_HOP + i] * inv_n * self.win[STFT_HOP + i];
             }
         }
 
-        block.copy_from_slice(&self.out_q[..BLOCK]);
-        self.out_q.drain(..BLOCK);
+        if self.out_len >= BLOCK {
+            block.copy_from_slice(&self.out_q[..BLOCK]);
+            self.out_q.copy_within(BLOCK..self.out_len, 0);
+            self.out_len -= BLOCK;
+        }
         if let Some(d) = dry {
             let wet = *block;
             if fade_in {
@@ -1040,7 +1113,7 @@ pub struct HighPass {
     whine: [Biquad; 3],
     steep: bool,
     hum_count: usize,
-    whine_count: usize,
+    whine_active: [bool; 3],
     plosive_lp: Biquad,
     plosive_split: Biquad,
     plosive_mid: Biquad,
@@ -1063,7 +1136,7 @@ impl Default for HighPass {
             whine: [Biquad::default(); 3],
             steep: false,
             hum_count: 0,
-            whine_count: 0,
+            whine_active: [false; 3],
             plosive_lp,
             plosive_split,
             plosive_mid,
@@ -1099,18 +1172,17 @@ impl HighPass {
             self.hum_count = 0;
             self.hum = [Biquad::default(); 3];
         }
-        // Up to 3 zero-latency surgical high-Q (Q = 18.0) tonal whine notches (200..=12000 Hz)
-        let mut wc = 0usize;
-        for &hz in &s.whine_notches_hz {
+        // Up to 3 zero-latency surgical high-Q (Q = 18.0) tonal whine notches (200..=12000 Hz),
+        // mapped 1-to-1 to their own fixed biquad slot so disabling one never shifts Q=18 state.
+        for (slot, &hz) in s.whine_notches_hz.iter().enumerate() {
             if hz.is_finite() && (200.0..=12000.0).contains(&hz) {
-                self.whine[wc].notch(hz, 18.0);
-                wc += 1;
+                self.whine[slot].notch(hz, 18.0);
+                self.whine_active[slot] = true;
+            } else {
+                self.whine[slot] = Biquad::default();
+                self.whine_active[slot] = false;
             }
         }
-        for bq in &mut self.whine[wc..] {
-            *bq = Biquad::default();
-        }
-        self.whine_count = wc;
     }
     pub fn reset_state(&mut self) {
         self.stages[0].reset_state();
@@ -1152,8 +1224,10 @@ impl HighPass {
             for i in 0..self.hum_count {
                 y = self.hum[i].process(y);
             }
-            for i in 0..self.whine_count {
-                y = self.whine[i].process(y);
+            for i in 0..3 {
+                if self.whine_active[i] {
+                    y = self.whine[i].process(y);
+                }
             }
 
             if do_deplosive {
@@ -1381,6 +1455,15 @@ impl Expander {
             };
             max_red = max_red.min(self.gain_db);
         }
+        if self.env < DENORM_FLOOR {
+            self.env = 0.0;
+        }
+        if self.vad_bias_db.abs() < DENORM_FLOOR {
+            self.vad_bias_db = 0.0;
+        }
+        if self.gain_db.abs() < DENORM_FLOOR {
+            self.gain_db = 0.0;
+        }
         self.reduction_db = max_red;
         self.input_db = lin_to_db(max_env);
     }
@@ -1402,6 +1485,7 @@ pub struct DeEsser {
     voiced_env: f32,
     breath_confirm: usize,
     breath_gain_db: f32,
+    was_audition: bool,
     pub reduction_db: f32,
     pub debreath_db: f32,
 }
@@ -1424,6 +1508,7 @@ impl Default for DeEsser {
             voiced_env: 0.0,
             breath_confirm: 0,
             breath_gain_db: 0.0,
+            was_audition: false,
             reduction_db: 0.0,
             debreath_db: 0.0,
         }
@@ -1452,6 +1537,7 @@ impl DeEsser {
         self.voiced_env = 0.0;
         self.breath_confirm = 0;
         self.breath_gain_db = 0.0;
+        self.was_audition = false;
         self.reduction_db = 0.0;
         self.debreath_db = 0.0;
     }
@@ -1467,6 +1553,7 @@ impl DeEsser {
 
         // Smart De-Breath parameters (requires >= 45 ms of unvoiced airflow so word-initial
         // consonants like 'f', 'th', 'h', 'sh' are never clipped, while 150-600 ms inhales soften cleanly).
+        let audition_xchg = s.audition != self.was_audition;
         let do_breath = !s.audition && s.debreath_enabled && s.debreath_amount > 0.005;
         let b_amt = s.debreath_amount.clamp(0.0, 1.0);
         let b_env_att = coef(4.0);
@@ -1480,9 +1567,10 @@ impl DeEsser {
         const BREATH_CONFIRM_SAMPLES: usize = 2160; // 45 ms @ 48 kHz
         let b_max_cut = -(4.0 + b_amt * 10.0); // -4 to -14 dB natural reduction
 
+        let mut alt_buf = [0.0f32; BLOCK];
         let mut max_red = 0f32;
         let mut max_breath_red = 0f32;
-        for x in block.iter_mut() {
+        for (i, x) in block.iter_mut().enumerate() {
             let side_sig = self.detector.process(*x);
             let side = side_sig.abs();
             let c = if side > self.env { det_att } else { det_rel };
@@ -1517,20 +1605,21 @@ impl DeEsser {
             let c = if target < self.gain_db { att } else { rel };
             self.gain_db = target + (self.gain_db - target) * c;
             let high = self.split.process(*x);
-            if s.audition {
-                *x = side_sig;
-            } else if self.gain_db < -0.001 {
+            let mut processed = *x;
+            if self.gain_db < -0.001 {
                 let g = db_to_lin(self.gain_db);
                 // perfect reconstruction when g == 1
-                *x -= high * (1.0 - g);
+                processed -= high * (1.0 - g);
             }
             max_red = max_red.min(self.gain_db);
 
             if do_breath {
-                let b_sig = self.breath_bp.process(*x).abs();
-                let v_sig = self.voiced_lp.process(*x).abs();
-                self.breath_env = b_sig + (self.breath_env - b_sig) * if b_sig > self.breath_env { b_env_att } else { b_env_rel };
-                self.voiced_env = v_sig + (self.voiced_env - v_sig) * if v_sig > self.voiced_env { v_env_att } else { v_env_rel };
+                let b_sig = self.breath_bp.process(processed).abs();
+                let v_sig = self.voiced_lp.process(processed).abs();
+                self.breath_env =
+                    b_sig + (self.breath_env - b_sig) * if b_sig > self.breath_env { b_env_att } else { b_env_rel };
+                self.voiced_env =
+                    v_sig + (self.voiced_env - v_sig) * if v_sig > self.voiced_env { v_env_att } else { v_env_rel };
 
                 let in_level = self.breath_env > b_min_lin && self.breath_env < b_max_lin;
                 let unvoiced = self.breath_env > self.voiced_env * 1.18;
@@ -1549,11 +1638,24 @@ impl DeEsser {
                 self.breath_gain_db = b_target
                     + (self.breath_gain_db - b_target) * if b_target < self.breath_gain_db { b_g_att } else { b_g_rel };
                 if self.breath_gain_db < -0.01 {
-                    *x *= db_to_lin(self.breath_gain_db);
+                    processed *= db_to_lin(self.breath_gain_db);
                     max_breath_red = max_breath_red.min(self.breath_gain_db);
                 }
             }
+
+            if s.audition {
+                alt_buf[i] = processed;
+                *x = side_sig;
+            } else {
+                alt_buf[i] = side_sig;
+                *x = processed;
+            }
         }
+        if audition_xchg {
+            let cur = *block;
+            crossfade(block, &alt_buf, &cur);
+        }
+        self.was_audition = s.audition;
         if !do_breath && (self.breath_env > 0.0 || self.voiced_env > 0.0 || self.breath_gain_db != 0.0 || self.breath_confirm > 0) {
             self.breath_bp.reset_state();
             self.voiced_lp.reset_state();
@@ -1561,6 +1663,24 @@ impl DeEsser {
             self.voiced_env = 0.0;
             self.breath_gain_db = 0.0;
             self.breath_confirm = 0;
+        }
+        if self.env < DENORM_FLOOR {
+            self.env = 0.0;
+        }
+        if self.body_env < DENORM_FLOOR {
+            self.body_env = 0.0;
+        }
+        if self.gain_db.abs() < DENORM_FLOOR {
+            self.gain_db = 0.0;
+        }
+        if self.breath_env < DENORM_FLOOR {
+            self.breath_env = 0.0;
+        }
+        if self.voiced_env < DENORM_FLOOR {
+            self.voiced_env = 0.0;
+        }
+        if self.breath_gain_db.abs() < DENORM_FLOOR {
+            self.breath_gain_db = 0.0;
         }
         self.reduction_db = max_red;
         self.debreath_db = max_breath_red;
@@ -1824,10 +1944,15 @@ impl SvfBand {
                 let v2 = sc2 + sc_a2 * sc1 + sc_a3 * v3;
                 sc1 = 2.0 * v1 - sc1;
                 sc2 = 2.0 * v2 - sc2;
-                // Constant-0 dB-peak bandpass output is `k * v1`
-                let bp = (sc_k * v1).abs();
-                let ec = if bp > sc_env { sc_att } else { sc_rel };
-                sc_env = bp + (sc_env - bp) * ec;
+                // Shape-matched SVF sidechain detector: LP for LowShelf, HP for HighShelf,
+                // constant-0 dB-peak BP (`k * v1`) for Peak bands.
+                let det = match band.kind {
+                    BandKind::LowShelf => v2.abs(),
+                    BandKind::HighShelf => (s - sc_k * v1 - v2).abs(),
+                    _ => (sc_k * v1).abs(),
+                };
+                let ec = if det > sc_env { sc_att } else { sc_rel };
+                sc_env = det + (sc_env - det) * ec;
 
                 let over = (lin_to_db(sc_env) - thresh_db).max(0.0);
                 let target_dyn = if over > 0.0 {
@@ -1873,25 +1998,57 @@ pub fn band_response_db(band: &EqBand, dyn_offset_db: f32, freq: f32) -> f32 {
     SvfCoeffs::from_band(band.kind, band.freq, band.q, eff_gain).response_db(freq)
 }
 
+/// Pre-computed EQ transfer evaluator: designs all SVF band + Vocal Clarity filter coefficients
+/// ONCE so plotting 140+ curve samples per frame avoids ~100k redundant `tan`/`powf` calls/sec.
+#[derive(Clone, Copy, Debug)]
+pub struct EqCurveEval {
+    bands: [Option<SvfCoeffs>; EQ_BANDS],
+    clarity: Option<[Biquad; 3]>,
+}
+
+impl EqCurveEval {
+    pub fn new(s: &EqSettings, dyn_offsets: Option<&[f32; EQ_BANDS]>) -> Self {
+        let bands = std::array::from_fn(|i| {
+            let b = &s.bands[i];
+            if !b.enabled {
+                return None;
+            }
+            let off = dyn_offsets.map_or(0.0, |d| d[i]);
+            let eff_gain = (b.gain_db + off).clamp(-24.0, 24.0);
+            Some(SvfCoeffs::from_band(b.kind, b.freq, b.q, eff_gain))
+        });
+        let clarity = if s.clarity_enabled && s.clarity > 0.005 {
+            let c = s.clarity.clamp(0.0, 1.0);
+            let mut b0 = Biquad::default();
+            b0.peak(320.0, 1.1, -2.5 * c);
+            let mut b1 = Biquad::default();
+            b1.peak(3200.0, 0.9, 3.8 * c);
+            let mut b2 = Biquad::default();
+            b2.high_shelf(10500.0, std::f32::consts::FRAC_1_SQRT_2, 2.0 * c);
+            Some([b0, b1, b2])
+        } else {
+            None
+        };
+        Self { bands, clarity }
+    }
+
+    #[inline]
+    pub fn response_db(&self, freq: f32) -> f32 {
+        let mut db = 0.0f32;
+        for c in self.bands.iter().flatten() {
+            db += c.response_db(freq);
+        }
+        if let Some(ref cl) = self.clarity {
+            db += cl[0].response_db(freq) + cl[1].response_db(freq) + cl[2].response_db(freq);
+        }
+        db
+    }
+}
+
 /// Combined magnitude response in dB for the full EQ (all enabled bands + optional dynamic offsets + Vocal Clarity).
 #[allow(dead_code)]
 pub fn eq_response_db(s: &EqSettings, dyn_offsets: Option<&[f32; EQ_BANDS]>, freq: f32) -> f32 {
-    let mut db = 0.0f32;
-    for (i, b) in s.bands.iter().enumerate() {
-        let off = dyn_offsets.map_or(0.0, |d| d[i]);
-        db += band_response_db(b, off, freq);
-    }
-    if s.clarity_enabled && s.clarity > 0.005 {
-        let c = s.clarity.clamp(0.0, 1.0);
-        let mut b0 = Biquad::default();
-        b0.peak(320.0, 1.1, -2.5 * c);
-        let mut b1 = Biquad::default();
-        b1.peak(3200.0, 0.9, 3.8 * c);
-        let mut b2 = Biquad::default();
-        b2.high_shelf(10500.0, std::f32::consts::FRAC_1_SQRT_2, 2.0 * c);
-        db += b0.response_db(freq) + b1.response_db(freq) + b2.response_db(freq);
-    }
-    db
+    EqCurveEval::new(s, dyn_offsets).response_db(freq)
 }
 
 /// First antiderivative of `tanh(u)`: `F1(u) = ln(cosh(u)) = |u| + ln(1 + exp(-2*|u|)) - ln(2)`.
@@ -2003,17 +2160,23 @@ impl Equalizer {
         for (svf, b) in self.bands.iter_mut().zip(s.bands.iter()) {
             svf.process_block(block, b);
         }
-        // Broadcast Vocal Clarity (de-mud + consonant presence + gentle air)
-        if !solo_now && self.clarity_active {
+        // Run Clarity & Warmth when not in steady solo (including the `(false, true)` engage
+        // transition block so the crossfade out of full EQ preserves Clarity/Warmth seamlessly).
+        let run_post_eq = !solo_now || !self.was_solo;
+        if run_post_eq && self.clarity_active {
             for x in block.iter_mut() {
                 let mut y = self.clarity_bq[0].process(*x);
                 y = self.clarity_bq[1].process(y);
                 *x = self.clarity_bq[2].process(y);
             }
+        } else if solo_now && self.was_solo {
+            for bq in &mut self.clarity_bq {
+                bq.reset_state();
+            }
         }
         // Subtle broadcast Vocal Warmth with 1st-order ADAA anti-aliased `tanh` saturation
         // (0 ms added latency, eliminates metallic aliasing on sibilants while preserving even harmonics)
-        if !solo_now && s.warmth_enabled && s.warmth > 0.005 {
+        if run_post_eq && s.warmth_enabled && s.warmth > 0.005 {
             let w = s.warmth.clamp(0.0, 1.0) as f64;
             let drive = 1.0 + w * 2.8;
             let bias = 0.14 * w;
@@ -2100,6 +2263,18 @@ impl Default for LoudnessMeter {
     }
 }
 impl LoudnessMeter {
+    #[allow(dead_code)]
+    pub fn reset(&mut self) {
+        self.k1.reset_state();
+        self.k2.reset_state();
+        self.acc = 0.0;
+        self.acc_n = 0;
+        self.hist.fill(0.0);
+        self.idx = 0;
+        self.filled = 0;
+        self.momentary = -70.0;
+        self.short_term = -70.0;
+    }
     fn to_lufs(ms: f64) -> f32 {
         if ms <= 1e-12 { -70.0 } else { ((-0.691 + 10.0 * ms.log10()) as f32).max(-70.0) }
     }
@@ -2187,6 +2362,9 @@ pub struct Compressor {
     lev_hold_frames: u8,
     lev_silence_blocks: u32,
     lev_floor_db: f32,
+    last_makeup_lin: f32,
+    last_wet_mix: f32,
+    smooth_primed: bool,
     pub leveler_db: f32,
     pub reduction_db: f32,
     pub input_db: f32,
@@ -2208,6 +2386,9 @@ impl Default for Compressor {
             lev_hold_frames: 0,
             lev_silence_blocks: 0,
             lev_floor_db: -60.0,
+            last_makeup_lin: 1.0,
+            last_wet_mix: 1.0,
+            smooth_primed: false,
             leveler_db: 0.0,
             reduction_db: 0.0,
             input_db: -90.0,
@@ -2237,6 +2418,7 @@ impl Compressor {
         self.lev_hold_frames = 0;
         self.lev_silence_blocks = 0;
         self.lev_floor_db = -60.0;
+        self.smooth_primed = false;
         self.leveler_db = 0.0;
         self.reduction_db = 0.0;
     }
@@ -2284,18 +2466,21 @@ impl Compressor {
                 }
             };
 
-            if direct_speech {
+            let in_hold = if direct_speech {
                 self.lev_speech_frames = self.lev_speech_frames.saturating_add(1);
                 self.lev_hold_frames = 15; // 150 ms hold across brief syllable dips
+                true
             } else if self.lev_hold_frames > 0 && hold_ok {
                 self.lev_hold_frames -= 1;
+                true
             } else {
                 self.lev_hold_frames = 0;
                 self.lev_speech_frames = 0;
                 self.lev_k_ms = 0.0;
-            }
+                false
+            };
 
-            if direct_speech || (self.lev_hold_frames > 0 && hold_ok) {
+            if in_hold {
                 self.lev_silence_blocks = 0;
                 if self.lev_k_ms <= 1e-10 {
                     self.lev_k_ms = k_ms;
@@ -2389,13 +2574,25 @@ impl Compressor {
         let env_rel = coef(40.0);
         let rms_c = coef(25.0);
         let rms_mix = s.rms_mix.clamp(0.0, 1.0);
-        let wet_mix = s.wet_mix.clamp(0.0, 1.0);
+        let wet_mix_target = s.wet_mix.clamp(0.0, 1.0);
         let makeup = compressor_effective_makeup_db(s);
-        let makeup_lin = db_to_lin(makeup);
+        let makeup_lin_target = db_to_lin(makeup);
+        if !self.smooth_primed {
+            self.last_makeup_lin = makeup_lin_target;
+            self.last_wet_mix = wet_mix_target;
+            self.smooth_primed = true;
+        }
+        let mk0 = self.last_makeup_lin;
+        let mk1 = makeup_lin_target;
+        let wm0 = self.last_wet_mix;
+        let wm1 = wet_mix_target;
+        self.last_makeup_lin = mk1;
+        self.last_wet_mix = wm1;
+        let inv_blk = 1.0 / BLOCK as f32;
         let knee_low_lin = db_to_lin(s.threshold_db - s.knee_db.max(0.0) * 0.5);
         let mut max_red = 0f32;
         let mut max_env = 0.0f32;
-        for x in block.iter_mut() {
+        for (i, x) in block.iter_mut().enumerate() {
             let dry = *x;
             let det = if self.sc_hpf_active { self.sc_hp.process(dry) } else { dry };
             let a = det.abs();
@@ -2425,6 +2622,9 @@ impl Compressor {
             };
             let c = if target < self.gain_db { att } else { rel };
             self.gain_db = target + (self.gain_db - target) * c;
+            let t = i as f32 * inv_blk;
+            let makeup_lin = mk0 + (mk1 - mk0) * t;
+            let wet_mix = wm0 + (wm1 - wm0) * t;
             let gain_lin = if self.gain_db > -0.001 {
                 makeup_lin
             } else {
@@ -2580,6 +2780,7 @@ struct AecFilterBank {
     w_im: [[f32; AEC_K]; AEC_M_MAX],
     ref_hop_pow: [f32; AEC_M_MAX],
     power: [f32; AEC_K],
+    px_inst: [f32; AEC_K],
     res_gain: [f32; AEC_K],
     win: [f32; AEC_N],
     re: [f32; AEC_N],
@@ -2599,6 +2800,7 @@ impl Default for AecFilterBank {
             w_im: [[0.0; AEC_K]; AEC_M_MAX],
             ref_hop_pow: [0.0; AEC_M_MAX],
             power: [0.0; AEC_K],
+            px_inst: [0.0; AEC_K],
             res_gain: [1.0; AEC_K],
             win,
             re: [0.0; AEC_N],
@@ -2620,6 +2822,7 @@ impl AecFilterBank {
         }
         self.ref_hop_pow.fill(0.0);
         self.power.fill(0.0);
+        self.px_inst.fill(0.0);
         self.res_gain.fill(1.0);
         self.re.fill(0.0);
         self.im.fill(0.0);
@@ -2635,6 +2838,7 @@ pub struct AcousticEchoCanceller {
     bank: Box<AecFilterBank>,
     ref_prev: [f32; AEC_B],
     e_prev: [f32; AEC_B],
+    y_prev: [f32; AEC_B],
     ola_tail: [f32; AEC_B],
     mic_q: [f32; AEC_Q_CAP],
     mic_len: usize,
@@ -2648,6 +2852,7 @@ pub struct AcousticEchoCanceller {
     dtd_hold: u8,
     dtd_consec: u16,
     prev_mic_pow: f32,
+    prev_err_pow: f32,
     mic_pow_smooth: f32,
     err_pow_smooth: f32,
     was_active: bool,
@@ -2660,6 +2865,7 @@ impl Default for AcousticEchoCanceller {
             bank: Box::default(),
             ref_prev: [0.0; AEC_B],
             e_prev: [0.0; AEC_B],
+            y_prev: [0.0; AEC_B],
             ola_tail: [0.0; AEC_B],
             mic_q: [0.0; AEC_Q_CAP],
             mic_len: 0,
@@ -2673,6 +2879,7 @@ impl Default for AcousticEchoCanceller {
             dtd_hold: 0,
             dtd_consec: 0,
             prev_mic_pow: 0.0,
+            prev_err_pow: 0.0,
             mic_pow_smooth: 0.0,
             err_pow_smooth: 0.0,
             was_active: false,
@@ -2688,6 +2895,7 @@ impl AcousticEchoCanceller {
         self.bank.reset();
         self.ref_prev.fill(0.0);
         self.e_prev.fill(0.0);
+        self.y_prev.fill(0.0);
         self.ola_tail.fill(0.0);
         self.mic_len = 0;
         self.ref_len = 0;
@@ -2698,6 +2906,7 @@ impl AcousticEchoCanceller {
         self.dtd_hold = 0;
         self.dtd_consec = 0;
         self.prev_mic_pow = 0.0;
+        self.prev_err_pow = 0.0;
         self.mic_pow_smooth = 0.0;
         self.err_pow_smooth = 0.0;
         self.was_active = false;
@@ -2769,10 +2978,10 @@ impl AcousticEchoCanceller {
                 px_inst += xr * xr + xi_im * xi_im;
             }
             b.power[k] = b.power[k] * 0.85 + px_inst * 0.15;
+            b.px_inst[k] = px_inst;
             total_power_sum += b.power[k].max(px_inst);
             b.re[k] = yr;
             b.im[k] = yi;
-            b.y_mag2[k] = yr * yr + yi * yi;
         }
         for k in 1..AEC_B {
             b.re[AEC_N - k] = b.re[k];
@@ -2814,23 +3023,29 @@ impl AcousticEchoCanceller {
             0.0
         };
         let model_dtd = far_active
-            && self.erle_db > 3.5
+            && self.erle_db > 7.0
             && e_y > 1e-7
             && e_err > 1e-6
-            && (e_err > 0.38 * e_y || corr < 0.72);
+            && (e_err > 0.55 * e_y || corr < 0.65);
         let raw_dtd = geigel_dtd || model_dtd;
         if raw_dtd {
             self.dtd_hold = 4; // ~21 ms hold
             self.dtd_consec = self.dtd_consec.saturating_add(1);
         } else {
             self.dtd_hold = self.dtd_hold.saturating_sub(1);
-            self.dtd_consec = 0;
+            // Leaky decay prevents a single quiet hop from resetting path-change recovery
+            self.dtd_consec = self.dtd_consec.saturating_sub(2);
+        }
+        // Gently unlock stale ERLE if a genuine acoustic path change persists without Geigel overload
+        if model_dtd && !geigel_dtd && self.dtd_consec > 60 && e_mic <= 1.6 * ref_tail_max {
+            self.erle_db *= 0.985;
         }
         // Allow slow re-convergence if a genuine acoustic path change persists > 1.2 s without Geigel overload
         let dtd = (self.dtd_hold > 0) && !(self.dtd_consec > 225 && !geigel_dtd && e_mic <= 1.6 * ref_tail_max);
 
         // 4. Frequency-domain NLMS weight update + exact overlap-save gradient constraint
         let strength = s.strength.clamp(0.0, 1.0);
+        let mut diverged = false;
         if far_active && !dtd && strength > 0.005 {
             // Zero-pad first half of error block for alias-free overlap-save gradient
             b.re[..AEC_B].fill(0.0);
@@ -2840,12 +3055,12 @@ impl AcousticEchoCanceller {
             b.err_re.copy_from_slice(&b.re[..AEC_K]);
             b.err_im.copy_from_slice(&b.im[..AEC_K]);
 
-            let mu = 0.25 + 0.30 * strength; // 0.25..=0.55
+            let mu = 0.35 + 0.45 * strength; // 0.35..=0.80 (strictly < 1.0 with instantaneous power guard)
             let mean_p = total_power_sum / AEC_K as f32;
             let reg = (mean_p * 0.008).max(1e-4);
 
-            // Compute per-bin normalized step `mu / (P[k] + reg)` and update active partitions
-            let mut diverged = false;
+            // Compute per-bin normalized step `mu / (max(P[k], P_inst[k]) + reg)` so loud far-end
+            // onsets can never push effective step size above the NLMS stability bound (2.0).
             for p in 0..m_active {
                 let xi = (head + p) % AEC_M_MAX;
                 for k in 0..AEC_K {
@@ -2853,7 +3068,7 @@ impl AcousticEchoCanceller {
                     let xi_im = b.x_im[xi][k];
                     let er = b.err_re[k];
                     let ei = b.err_im[k];
-                    let step = mu / (b.power[k] + reg);
+                    let step = mu / (b.power[k].max(b.px_inst[k]) + reg);
                     // conj(X) * E = (xr*er + xi*ei) + j*(xr*ei - xi*er)
                     let dw_r = step * (xr * er + xi_im * ei);
                     let dw_i = step * (xr * ei - xi_im * er);
@@ -2896,17 +3111,36 @@ impl AcousticEchoCanceller {
                 }
             }
             if diverged {
-                self.bank.reset();
+                // Reset adaptive weights cleanly and fall through into OLA synthesis with raw mic
+                // so the output stream stays sample-continuous without a 256-sample click.
+                b.reset();
                 self.erle_db = 0.0;
                 self.dtd_hold = 0;
                 self.dtd_consec = 0;
-                return *mic_hop;
+                e_lin = *mic_hop;
+                y_hat.fill(0.0);
+                e_err = e_mic;
             }
         }
         self.hop_count = self.hop_count.wrapping_add(1);
 
-        // 5. Residual Echo Suppressor (RES): gentle sine-windowed 50% OLA Wiener post-filter
-        let res_eff = s.residual_suppression.clamp(0.0, 1.0) * strength;
+        // 5. Residual Echo Suppressor (RES): gentle sine-windowed 50% OLA Wiener post-filter.
+        // Compute time-aligned sine-windowed echo spectrum from [y_prev, y_hat] so RES compares
+        // identically windowed, alias-free spectra against [e_prev, e_lin].
+        let res_eff = if diverged { 0.0 } else { s.residual_suppression.clamp(0.0, 1.0) * strength };
+        if far_active && res_eff > 0.005 {
+            for i in 0..AEC_B {
+                b.re[i] = self.y_prev[i] * b.win[i];
+                b.re[AEC_B + i] = y_hat[i] * b.win[AEC_B + i];
+            }
+            b.im.fill(0.0);
+            fft_in_place(&mut b.re, &mut b.im);
+            for k in 0..AEC_K {
+                b.y_mag2[k] = b.re[k] * b.re[k] + b.im[k] * b.im[k];
+            }
+        }
+        self.y_prev = y_hat;
+
         for i in 0..AEC_B {
             b.re[i] = self.e_prev[i] * b.win[i];
             b.re[AEC_B + i] = e_lin[i] * b.win[AEC_B + i];
@@ -2931,8 +3165,7 @@ impl AcousticEchoCanceller {
                     continue;
                 }
                 let p_err = b.re[k] * b.re[k] + b.im[k] * b.im[k];
-                // Sine window halves power relative to rectangular overlap-save Y[k]
-                let p_echo = b.y_mag2[k] * 0.5 * alpha;
+                let p_echo = b.y_mag2[k] * alpha;
                 let g = ((p_err - p_echo).max(0.0) / (p_err + 1e-12)).sqrt().clamp(res_floor, 1.0);
                 *rg = g;
             }
@@ -2967,11 +3200,14 @@ impl AcousticEchoCanceller {
         e_out /= AEC_B as f32;
 
         // 6. Live smoothed ERLE meter (0.0..=30.0 dB during active far-end, decays smoothly to 0 in silence)
+        // Both `aligned_mic` and `aligned_err` correspond to the 1-hop delayed OLA output `out_hop`.
         let aligned_mic = self.prev_mic_pow;
+        let aligned_err = self.prev_err_pow;
         self.prev_mic_pow = e_mic;
+        self.prev_err_pow = e_err;
         if far_active && !dtd && aligned_mic > 1e-8 {
             self.mic_pow_smooth = self.mic_pow_smooth * 0.85 + aligned_mic * 0.15;
-            let eff_err = e_out.min(e_err);
+            let eff_err = e_out.min(aligned_err);
             self.err_pow_smooth = self.err_pow_smooth * 0.85 + eff_err * 0.15;
             let erle_inst = (10.0 * ((self.mic_pow_smooth + 1e-12) / (self.err_pow_smooth + 1e-12)).log10())
                 .clamp(0.0, 30.0);
@@ -2998,24 +3234,16 @@ impl AcousticEchoCanceller {
         self.was_active = active;
 
         // Scrub non-finite samples so NaN/Inf can never poison the adaptive filter
+        // (no need to discard converged adaptive filter weights when a single bad sample arrives).
         let mut clean_mic = [0.0f32; BLOCK];
         let mut clean_ref = [0.0f32; BLOCK];
-        let mut had_non_finite = false;
         for i in 0..BLOCK {
             if block[i].is_finite() {
                 clean_mic[i] = block[i];
-            } else {
-                had_non_finite = true;
             }
             if ref_block[i].is_finite() {
                 clean_ref[i] = ref_block[i];
-            } else {
-                had_non_finite = true;
             }
-        }
-        if had_non_finite {
-            self.reset_state();
-            self.was_active = active;
         }
 
         // Append BLOCK (480) samples to fixed-capacity queues (zero heap allocation!)
@@ -3491,7 +3719,14 @@ impl VoiceprintGate {
         self.reduction_db = 0.0;
     }
 
-    pub fn process(&mut self, block: &mut [f32; BLOCK], s: &VoiceprintSettings, vad_opt: Option<f32>) {
+    pub fn process(
+        &mut self,
+        block: &mut [f32; BLOCK],
+        s: &VoiceprintSettings,
+        vad_opt: Option<f32>,
+        input_gain_db: f32,
+        hpf_hz: f32,
+    ) {
         let active = s.enabled && self.profile.as_ref().is_some_and(VoiceprintProfile::is_valid);
         if !active {
             if self.was_active {
@@ -3514,10 +3749,11 @@ impl VoiceprintGate {
             Some(p) => p,
             None => return,
         };
-        if !self.was_active {
-            // Start cleanly at floor on fresh enable so an ongoing background voice isn't burst-passed
+        let fresh_enable = !self.was_active;
+        if fresh_enable {
+            // Start at current unity gain and let the smooth gain ramp settle click-free
             self.was_active = true;
-            self.gain_lin = db_to_lin(s.floor_db.clamp(-48.0, -6.0));
+            self.gain_lin = 1.0;
         }
 
         // Shift causal 25 ms rolling history buffer (0 ms audio latency)
@@ -3525,7 +3761,8 @@ impl VoiceprintGate {
         self.hist[VP_HIST_N - BLOCK..].copy_from_slice(block);
 
         let feat = vp_extract_features(&self.fb, &self.hist, &mut self.re, &mut self.im);
-        let speech_present = vad_opt.is_some_and(|v| v >= 0.25) || feat.rms_db > -52.0;
+        let gain_db = if input_gain_db.is_finite() { input_gain_db } else { 0.0 };
+        let speech_present = vad_opt.is_some_and(|v| v >= 0.25) || (feat.rms_db - gain_db) > -52.0;
 
         if speech_present {
             // 1. 16-band variance-weighted timbre similarity
@@ -3539,16 +3776,25 @@ impl VoiceprintGate {
             let d_timbre = (sum_z2 / VP_BANDS as f32).sqrt();
             let s_timbre = (-0.35 * d_timbre * d_timbre).exp();
 
-            // 2. Near-field proximity & relative level penalty (asymmetric: closer/louder is never penalized)
-            let s_prox = if feat.prox_valid {
-                let prox_drop = (prof.prox_mean_db - feat.prox_db - 1.5).max(0.0);
-                let prox_sig = prof.prox_std_db.max(3.5);
-                let z_prox = prox_drop / prox_sig;
-                (-0.25 * z_prox * z_prox).exp()
+            // 2. Near-field proximity & relative level penalty (asymmetric: closer/louder is never penalized).
+            // Compensate `speech_rms_db` for runtime `input_gain_db`, and relax proximity penalty when
+            // HighPass cuts into the 100-250 Hz band so HPF never falsely rejects the enrolled speaker.
+            let prox_weight = if hpf_hz >= 110.0 {
+                ((180.0 - hpf_hz) / 70.0).clamp(0.0, 1.0)
             } else {
                 1.0
             };
-            let lvl_drop = (prof.speech_rms_db - feat.rms_db - 8.0).max(0.0);
+            let s_prox = if feat.prox_valid && prox_weight > 0.01 {
+                let prox_drop = (prof.prox_mean_db - feat.prox_db - 1.5).max(0.0);
+                let prox_sig = prof.prox_std_db.max(3.5);
+                let z_prox = prox_drop / prox_sig;
+                let raw_prox = (-0.25 * z_prox * z_prox).exp();
+                1.0 - prox_weight * (1.0 - raw_prox)
+            } else {
+                1.0
+            };
+            let expected_rms_db = prof.speech_rms_db + gain_db;
+            let lvl_drop = (expected_rms_db - feat.rms_db - 8.0).max(0.0);
             let s_lvl = (-0.015 * lvl_drop * lvl_drop).exp();
             let s_space = (s_prox * s_lvl).clamp(1e-4, 1.0);
 
@@ -3592,8 +3838,9 @@ impl VoiceprintGate {
         };
 
         let target_gain = if gate_open { 1.0 } else { floor_lin };
-        let att = coef(15.0);
-        let rel = coef(180.0);
+        // Brisk 5 ms attack preserves word-initial plosives; 10 ms initial engage fade avoids click
+        let att = coef(5.0);
+        let rel = if fresh_enable { coef(10.0) } else { coef(180.0) };
         let mut g = self.gain_lin;
         for x in block.iter_mut() {
             let c = if target_gain > g { att } else { rel };
@@ -3737,7 +3984,7 @@ impl Chain {
                 // Soften ultra-short mouth/key clicks (and VAD-gated mid-band thocks) first, then
                 // run Spectral Noise-Print (with optional VAD-gated adaptation) & De-Reverb before
                 // RNNoise / DeepFilterNet3 so neural suppression gets a cleaner input.
-                let prev_vad_opt = self.ns.vad_valid.then_some(self.ns.vad);
+                let prev_vad_opt = self.ns.upstream_vad();
                 self.declick.process_with_vad(block, &s.noise, prev_vad_opt);
                 m.declick_db = self.declick.reduction_db;
                 self.spectral
@@ -3878,7 +4125,9 @@ impl Chain {
                     // Run target-speaker VoiceprintGate right after NoiseSuppression + HighPass
                     // and before Expander / De-Esser / EQ / Compressor / Limiter (0 CPU when off).
                     let vad_opt = (s.noise.enabled && self.ns.vad_valid).then_some(self.ns.vad);
-                    self.voiceprint.process(block, &s.voiceprint, vad_opt);
+                    let hpf_hz = if s.highpass.enabled { s.highpass.freq } else { 0.0 };
+                    self.voiceprint
+                        .process(block, &s.voiceprint, vad_opt, s.input_gain_db, hpf_hz);
                     m.voiceprint_match = self.voiceprint.match_prob;
                     m.voiceprint_red_db = self.voiceprint.reduction_db;
                     ran_voiceprint = true;
@@ -3927,7 +4176,9 @@ impl Chain {
             }
             if !ran_voiceprint {
                 let vad_opt = (s.noise.enabled && self.ns.vad_valid).then_some(self.ns.vad);
-                self.voiceprint.process(block, &s.voiceprint, vad_opt);
+                let hpf_hz = if s.highpass.enabled { s.highpass.freq } else { 0.0 };
+                self.voiceprint
+                    .process(block, &s.voiceprint, vad_opt, s.input_gain_db, hpf_hz);
                 m.voiceprint_match = self.voiceprint.match_prob;
                 m.voiceprint_red_db = self.voiceprint.reduction_db;
             }
@@ -3993,14 +4244,20 @@ impl Chain {
         self.last_out_gain = db_to_lin(s.output_gain_db);
         self.was_muted = s.muted;
 
-        let out_ceiling = if !s.bypass && s.limiter.enabled {
+        let lim_protecting = !s.bypass && s.limiter.enabled;
+        let out_ceiling = if lim_protecting {
             db_to_lin(s.limiter.ceiling_db.min(0.0)).min(1.0)
         } else {
             db_to_lin(-0.1)
         };
         for (i, x) in block.iter_mut().enumerate() {
             let g = out_g0 + (out_g1 - out_g0) * (i as f32 * inv);
-            *x = soft_clip_ceiling(*x * g, out_ceiling);
+            // When the look-ahead True-Peak Limiter is active and Output Gain <= 0 dB, keep
+            // audio bit-exact linear right up to -0.1 dB below ceiling so clean peaks are never
+            // unnecessarily waveshaped; engage the full -1.5 dB soft knee only on post-gain boosts
+            // or when the limiter is off.
+            let knee = if lim_protecting && g <= 1.001 { 0.988_553_1 } else { 0.841_395_14 };
+            *x = soft_clip_ceiling_with_knee(*x * g, out_ceiling, knee);
         }
 
         if let Some(tap) = light_tap_out.as_mut() {
@@ -4116,6 +4373,7 @@ fn fft_in_place(re: &mut [f32], im: &mut [f32]) {
 // ---------------------------------------------------------------------------
 const RS_TAPS_STD: usize = 32;
 const RS_TAPS_WIDE: usize = 48;
+const RS_TAPS_ULTRA: usize = 96;
 const RS_PHASES: usize = 256;
 const RS_KAISER_BETA: f64 = 7.5;
 
@@ -4157,7 +4415,13 @@ impl Resampler {
     fn build(from_rate: u32, to_rate: u32, adaptive: bool) -> Self {
         let nominal = from_rate.max(1) as f64 / to_rate.max(1) as f64;
         let passthrough = !adaptive && from_rate == to_rate;
-        let taps = if nominal > 1.5 { RS_TAPS_WIDE } else { RS_TAPS_STD };
+        let taps = if nominal > 2.5 {
+            RS_TAPS_ULTRA
+        } else if nominal > 1.5 {
+            RS_TAPS_WIDE
+        } else {
+            RS_TAPS_STD
+        };
         let half = taps / 2;
         if passthrough {
             return Self {
@@ -4175,7 +4439,7 @@ impl Resampler {
         let cutoff = (1.0 / nominal).min(1.0) * 0.94;
         let inv_i0_beta = 1.0 / bessel_i0(RS_KAISER_BETA);
         let mut table = vec![0f32; (RS_PHASES + 1) * taps];
-        let mut vals = [0f64; RS_TAPS_WIDE];
+        let mut vals = [0f64; RS_TAPS_ULTRA];
         let half_w = half as f64 - 0.5;
         for p in 0..=RS_PHASES {
             let frac = p as f64 / RS_PHASES as f64;
@@ -4321,6 +4585,7 @@ impl CalibAnalysis {
             target.input_gain_db = self.proposed.input_gain_db;
             target.expander = self.proposed.expander;
             target.compressor = self.proposed.compressor;
+            target.limiter.true_peak = self.proposed.limiter.true_peak;
         }
         if sel.noise_cleanup {
             target.noise = self.proposed.noise;
@@ -4564,7 +4829,7 @@ pub fn analyze_calibration(
             };
             let (s50, h50) = score_hum(50.0);
             let (s60, h60) = score_hum(60.0);
-            if s60 > s50 && s60 >= 10.0 {
+            if s60 >= s50 && s60 >= 10.0 {
                 detected_hum = HumFilter::Hz60;
                 detected_hum_harmonics = h60;
             } else if s50 > s60 && s50 >= 10.0 {
@@ -4710,7 +4975,7 @@ pub fn analyze_calibration(
         let mut pk = 0.0f32;
         for &s in fr {
             let d = s - dc;
-            let a = s.abs();
+            let a = d.abs();
             sq += d * d;
             if a > pk {
                 pk = a;
@@ -7369,7 +7634,7 @@ mod tests {
         let r_wide = Resampler::new(96_000, 48_000);
         assert_eq!(r_wide.taps, 48);
         let r_192 = Resampler::new(192_000, 48_000);
-        assert_eq!(r_192.taps, 48);
+        assert_eq!(r_192.taps, 96);
 
         // 1. Passband accuracy at 96 -> 48 kHz (1 kHz and 18 kHz tones stay flat!)
         for &tone_hz in &[1000.0f32, 18_000.0f32] {
@@ -7637,5 +7902,88 @@ mod tests {
             "roommate voice should be strongly attenuated toward -24 dB floor, got {:.2} dB",
             m_roommate.voiceprint_red_db
         );
+    }
+
+    #[test]
+    fn dsp_fixes_headroom_softclip_voiceprint_gain_and_eq_curve_eval() {
+        // 1. Clean peak -2 dBFS with Limiter at -1 dBFS and Output Gain 0 dB must stay bit-exact linear
+        let mut cs = ChainSettings::default();
+        cs.noise.enabled = false;
+        cs.highpass.enabled = false;
+        cs.expander.enabled = false;
+        cs.deesser.enabled = false;
+        cs.eq.enabled = false;
+        cs.compressor.enabled = false;
+        cs.limiter.enabled = true;
+        cs.limiter.ceiling_db = -1.0;
+        cs.output_gain_db = 0.0;
+        let mut chain = Chain::new(cs);
+        let amp = db_to_lin(-2.0); // ~0.794, below -1 dBFS (0.891)
+        let mut blk = [0.0f32; BLOCK];
+        for f in 0..10 {
+            for (i, x) in blk.iter_mut().enumerate() {
+                let t = (f * BLOCK + i) as f32 / SAMPLE_RATE;
+                *x = (std::f32::consts::TAU * 1000.0 * t).sin() * amp;
+            }
+            chain.process(&mut blk);
+        }
+        let pk = blk.iter().fold(0.0f32, |a, &x| a.max(x.abs()));
+        assert!((pk - amp).abs() < 0.005, "limiter-protected -2 dBFS tone was distorted: {pk} vs {amp}");
+
+        // 2. SpectralProcessor::set_profile and learn_noise_profile must scrub NaN safely
+        let mut bad_samples = vec![0.01f32; STFT_N * 4];
+        bad_samples[10] = f32::NAN;
+        let prof = learn_noise_profile(&bad_samples);
+        assert!(prof.iter().all(|v| v.is_finite()), "noise profile must contain only finite values");
+        let mut sp = SpectralProcessor::default();
+        let mut bad_prof = vec![0.02f32; NOISE_PRINT_BINS];
+        bad_prof[5] = f32::NAN;
+        sp.set_profile(Some(&bad_prof), Some(0.0));
+        let s = NoiseSettings { noise_print_enabled: true, noise_print_amount: 0.8, ..Default::default() };
+        let mut b = [0.05f32; BLOCK];
+        sp.process(&mut b, &s, 0.0);
+        assert!(b.iter().all(|v| v.is_finite()));
+
+        // 3. EqCurveEval matches eq_response_db exactly
+        let eq = EqSettings::default();
+        let dyn_off = [0.0, -2.5, 1.5, 0.0, 0.0];
+        let eval = EqCurveEval::new(&eq, Some(&dyn_off));
+        for hz in [60.0f32, 250.0, 1000.0, 3200.0, 10000.0] {
+            assert!((eval.response_db(hz) - eq_response_db(&eq, Some(&dyn_off), hz)).abs() < 1e-5);
+        }
+
+        // 4. 192 kHz -> 48 kHz resampler uses 96-tap ultra tier and rejects 36 kHz alias > 80 dB
+        let mut rs192 = Resampler::new(192_000, 48_000);
+        let in_192: Vec<f32> = (0..24_000)
+            .map(|i| (std::f64::consts::TAU * 36_000.0 * i as f64 / 192_000.0).sin() as f32)
+            .collect();
+        let mut out_48 = Vec::new();
+        rs192.process(&in_192, &mut out_48);
+        let tail_peak = out_48[400..].iter().fold(0.0f32, |a, &x| a.max(x.abs()));
+        assert!(lin_to_db(tail_peak) < -80.0, "192->48 kHz 36 kHz stopband too weak: {:.1} dB", lin_to_db(tail_peak));
+
+        // 5. VoiceprintGate compensates for runtime input_gain_db (doesn't false-reject boosted/cut target)
+        let synth = |n: usize| -> f32 {
+            let t = n as f32 / SAMPLE_RATE;
+            (0.6 * (std::f32::consts::TAU * 130.0 * t).sin()
+                + 0.35 * (std::f32::consts::TAU * 260.0 * t).sin()
+                + 0.25 * (std::f32::consts::TAU * 390.0 * t).sin()
+                + 0.15 * (std::f32::consts::TAU * 780.0 * t).sin())
+                * 0.12
+        };
+        let clip: Vec<f32> = (0..(48_000 * 3)).map(synth).collect();
+        let vp = enroll_voiceprint(&clip).expect("enroll");
+        let mut vpg = VoiceprintGate::default();
+        vpg.set_profile(Some(vp));
+        let vps = VoiceprintSettings { enabled: true, strictness: 0.55, floor_db: -24.0 };
+        // Runtime at -12 dB input gain should still pass target cleanly because input_gain_db is compensated
+        let g_lin = db_to_lin(-12.0);
+        for f in 0..45 {
+            for (i, x) in blk.iter_mut().enumerate() {
+                *x = synth(f * BLOCK + i) * g_lin;
+            }
+            vpg.process(&mut blk, &vps, Some(0.9), -12.0, 90.0);
+        }
+        assert!(vpg.reduction_db < 1.5, "input_gain_db-compensated target was rejected: {:.2} dB", vpg.reduction_db);
     }
 }
