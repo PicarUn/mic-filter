@@ -115,6 +115,9 @@ pub struct NoiseSettings {
     pub dereverb_enabled: bool,
     pub dereverb_amount: f32,
     pub dereverb_decay_ms: f32,
+    /// Dynamic Room Resonance / De-Harshness suppressor ("Soothe-lite", 250 Hz–5 kHz)
+    pub deharsh_enabled: bool,
+    pub deharsh_amount: f32,
 }
 impl Default for NoiseSettings {
     fn default() -> Self {
@@ -135,6 +138,8 @@ impl Default for NoiseSettings {
             dereverb_enabled: false,
             dereverb_amount: 0.45,
             dereverb_decay_ms: 300.0,
+            deharsh_enabled: false,
+            deharsh_amount: 0.45,
         }
     }
 }
@@ -247,6 +252,9 @@ pub struct DeEsserSettings {
     pub max_reduction_db: f32,
     /// Compares sibilance energy against low-mid vocal body so normal voiced speech is never cut.
     pub smart_detect: bool,
+    /// When true, uses a wide high-shelf split above `freq` instead of a narrow bell band so
+    /// bright 8–12 kHz air harmonics on sharp 's' sounds are tamed together without lisping.
+    pub shelf_mode: bool,
     /// Smoothly attenuates loud unvoiced breath inhales between phrases without chopping words.
     pub debreath_enabled: bool,
     pub debreath_amount: f32,
@@ -262,6 +270,7 @@ impl Default for DeEsserSettings {
             threshold_db: -30.0,
             max_reduction_db: 8.0,
             smart_detect: true,
+            shelf_mode: false,
             debreath_enabled: false,
             debreath_amount: 0.55,
             audition: false,
@@ -339,6 +348,9 @@ pub struct EqSettings {
     /// so speech stays crisp and intelligible even 10 inches away from the microphone.
     pub clarity_enabled: bool,
     pub clarity: f32,
+    /// Voiced-only Sub-Harmonic Proximity Bass Exciter (80–160 Hz chest-voice warmth for thin headsets or distant mics)
+    pub sub_bass_enabled: bool,
+    pub sub_bass: f32,
     /// Temporary "listen to this band only" mode. Never saved to disk.
     #[serde(skip)]
     pub solo: Option<u8>,
@@ -352,6 +364,8 @@ impl Default for EqSettings {
             warmth: 0.30,
             clarity_enabled: false,
             clarity: 0.35,
+            sub_bass_enabled: false,
+            sub_bass: 0.30,
             solo: None,
             bands: [
                 b(BandKind::LowShelf, 120.0, 0.0, 0.707),
@@ -388,6 +402,18 @@ pub struct CompressorSettings {
     pub leveler_max_boost_db: f32,
     pub leveler_max_cut_db: f32,
     pub leveler_speed: f32,
+    /// 3-Band Linkwitz-Riley Broadcast Multiband Compressor (Low / Mid / High).
+    pub multiband_enabled: bool,
+    pub mb_low_hz: f32,
+    pub mb_high_hz: f32,
+    pub mb_amount: f32,
+    pub mb_low_trim_db: f32,
+    pub mb_mid_trim_db: f32,
+    pub mb_high_trim_db: f32,
+    /// VAD-gated Upward Compression ("Whisper / Quiet Syllable Lift").
+    pub upward_enabled: bool,
+    pub upward_amount: f32,
+    pub upward_max_boost_db: f32,
 }
 impl Default for CompressorSettings {
     fn default() -> Self {
@@ -408,6 +434,16 @@ impl Default for CompressorSettings {
             leveler_max_boost_db: 12.0,
             leveler_max_cut_db: 12.0,
             leveler_speed: 0.45,
+            multiband_enabled: false,
+            mb_low_hz: 250.0,
+            mb_high_hz: 3200.0,
+            mb_amount: 0.55,
+            mb_low_trim_db: 0.0,
+            mb_mid_trim_db: 0.0,
+            mb_high_trim_db: 0.0,
+            upward_enabled: false,
+            upward_amount: 0.45,
+            upward_max_boost_db: 8.0,
         }
     }
 }
@@ -420,10 +456,20 @@ pub struct LimiterSettings {
     pub release_ms: f32,
     /// 4x oversampled True-Peak (inter-sample peak) detection to prevent Opus/DAC clipping.
     pub true_peak: bool,
+    /// Pre-limiter analog soft-clipper stage to transparently shave fast transients before the brick-wall ceiling.
+    pub soft_clip_enabled: bool,
+    pub soft_clip_drive_db: f32,
 }
 impl Default for LimiterSettings {
     fn default() -> Self {
-        Self { enabled: true, ceiling_db: -1.0, release_ms: 80.0, true_peak: true }
+        Self {
+            enabled: true,
+            ceiling_db: -1.0,
+            release_ms: 80.0,
+            true_peak: true,
+            soft_clip_enabled: false,
+            soft_clip_drive_db: 3.0,
+        }
     }
 }
 
@@ -526,10 +572,65 @@ impl Default for VoiceprintSettings {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum VoiceFxMode {
+    #[default]
+    Off,
+    Radio,
+    Pitch,
+    RoomAir,
+}
+impl VoiceFxMode {
+    pub const ALL: [VoiceFxMode; 4] = [
+        VoiceFxMode::Off,
+        VoiceFxMode::Radio,
+        VoiceFxMode::Pitch,
+        VoiceFxMode::RoomAir,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            VoiceFxMode::Off => "Off",
+            VoiceFxMode::Radio => "Walkie-Talkie / Radio",
+            VoiceFxMode::Pitch => "Pitch Shift",
+            VoiceFxMode::RoomAir => "Subtle Room Air",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VoiceFxSettings {
+    /// Opt-in gate so clean broadcast users never see clutter or spend CPU when off.
+    pub enabled: bool,
+    pub mode: VoiceFxMode,
+    /// Wet/dry blend (`0.0..=1.0`).
+    pub mix: f32,
+    /// Pitch shift in semitones (`-12.0..=12.0`).
+    pub pitch_semitones: f32,
+    /// Radio saturation grit (`0.0..=1.0`).
+    pub radio_grit: f32,
+    /// Room Air reverb decay (`0.15..=0.85`).
+    pub reverb_decay: f32,
+}
+impl Default for VoiceFxSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: VoiceFxMode::Off,
+            mix: 0.75,
+            pitch_semitones: 0.0,
+            radio_grit: 0.45,
+            reverb_decay: 0.40,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ChainSettings {
     pub bypass: bool,
+    /// Match bypassed output level to active-speech processed loudness so A/B bypass comparisons are honest.
+    pub loudness_matched_bypass: bool,
     #[serde(skip)]
     pub muted: bool,
     pub input_gain_db: f32,
@@ -544,11 +645,13 @@ pub struct ChainSettings {
     pub limiter: LimiterSettings,
     pub aec: AecSettings,
     pub voiceprint: VoiceprintSettings,
+    pub voice_fx: VoiceFxSettings,
 }
 impl Default for ChainSettings {
     fn default() -> Self {
         Self {
             bypass: false,
+            loudness_matched_bypass: false,
             muted: false,
             input_gain_db: 0.0,
             output_gain_db: 0.0,
@@ -562,6 +665,7 @@ impl Default for ChainSettings {
             limiter: Default::default(),
             aec: Default::default(),
             voiceprint: Default::default(),
+            voice_fx: Default::default(),
         }
     }
 }
@@ -646,6 +750,7 @@ impl ChainSettings {
         self.noise.noise_print_amount = clean_f32(self.noise.noise_print_amount, d.noise.noise_print_amount, 0.0, 1.0);
         self.noise.dereverb_amount = clean_f32(self.noise.dereverb_amount, d.noise.dereverb_amount, 0.0, 1.0);
         self.noise.dereverb_decay_ms = clean_f32(self.noise.dereverb_decay_ms, d.noise.dereverb_decay_ms, 100.0, 800.0);
+        self.noise.deharsh_amount = clean_f32(self.noise.deharsh_amount, d.noise.deharsh_amount, 0.0, 1.0);
 
         self.highpass.freq = clean_f32(self.highpass.freq, d.highpass.freq, 20.0, 400.0);
         self.highpass.hum_harmonics = self.highpass.hum_harmonics.clamp(1, 3);
@@ -670,6 +775,7 @@ impl ChainSettings {
         self.expander.vad_assist_amount = clean_f32(self.expander.vad_assist_amount, d.expander.vad_assist_amount, 0.0, 1.0);
         self.eq.warmth = clean_f32(self.eq.warmth, d.eq.warmth, 0.0, 1.0);
         self.eq.clarity = clean_f32(self.eq.clarity, d.eq.clarity, 0.0, 1.0);
+        self.eq.sub_bass = clean_f32(self.eq.sub_bass, d.eq.sub_bass, 0.0, 1.0);
         if self.eq.solo.is_some_and(|s| s as usize >= EQ_BANDS) {
             self.eq.solo = None;
         }
@@ -700,9 +806,21 @@ impl ChainSettings {
         self.compressor.leveler_max_boost_db = clean_f32(self.compressor.leveler_max_boost_db, d.compressor.leveler_max_boost_db, 0.0, 24.0);
         self.compressor.leveler_max_cut_db = clean_f32(self.compressor.leveler_max_cut_db, d.compressor.leveler_max_cut_db, 0.0, 18.0);
         self.compressor.leveler_speed = clean_f32(self.compressor.leveler_speed, d.compressor.leveler_speed, 0.0, 1.0);
+        self.compressor.mb_low_hz = clean_f32(self.compressor.mb_low_hz, d.compressor.mb_low_hz, 100.0, 600.0);
+        self.compressor.mb_high_hz = clean_f32(self.compressor.mb_high_hz, d.compressor.mb_high_hz, 1200.0, 8000.0);
+        if self.compressor.mb_high_hz < self.compressor.mb_low_hz + 400.0 {
+            self.compressor.mb_high_hz = (self.compressor.mb_low_hz + 400.0).min(8000.0);
+        }
+        self.compressor.mb_amount = clean_f32(self.compressor.mb_amount, d.compressor.mb_amount, 0.0, 1.0);
+        self.compressor.mb_low_trim_db = clean_f32(self.compressor.mb_low_trim_db, d.compressor.mb_low_trim_db, -6.0, 6.0);
+        self.compressor.mb_mid_trim_db = clean_f32(self.compressor.mb_mid_trim_db, d.compressor.mb_mid_trim_db, -6.0, 6.0);
+        self.compressor.mb_high_trim_db = clean_f32(self.compressor.mb_high_trim_db, d.compressor.mb_high_trim_db, -6.0, 6.0);
+        self.compressor.upward_amount = clean_f32(self.compressor.upward_amount, d.compressor.upward_amount, 0.0, 1.0);
+        self.compressor.upward_max_boost_db = clean_f32(self.compressor.upward_max_boost_db, d.compressor.upward_max_boost_db, 0.0, 16.0);
 
         self.limiter.ceiling_db = clean_f32(self.limiter.ceiling_db, d.limiter.ceiling_db, -12.0, 0.0);
         self.limiter.release_ms = clean_f32(self.limiter.release_ms, d.limiter.release_ms, 10.0, 500.0);
+        self.limiter.soft_clip_drive_db = clean_f32(self.limiter.soft_clip_drive_db, d.limiter.soft_clip_drive_db, 0.0, 12.0);
 
         self.aec.strength = clean_f32(self.aec.strength, d.aec.strength, 0.0, 1.0);
         self.aec.tail_ms = clean_f32(self.aec.tail_ms, d.aec.tail_ms, 60.0, 200.0);
@@ -710,6 +828,11 @@ impl ChainSettings {
 
         self.voiceprint.strictness = clean_f32(self.voiceprint.strictness, d.voiceprint.strictness, 0.0, 1.0);
         self.voiceprint.floor_db = clean_f32(self.voiceprint.floor_db, d.voiceprint.floor_db, -48.0, -6.0);
+
+        self.voice_fx.mix = clean_f32(self.voice_fx.mix, d.voice_fx.mix, 0.0, 1.0);
+        self.voice_fx.pitch_semitones = clean_f32(self.voice_fx.pitch_semitones, d.voice_fx.pitch_semitones, -12.0, 12.0);
+        self.voice_fx.radio_grit = clean_f32(self.voice_fx.radio_grit, d.voice_fx.radio_grit, 0.0, 1.0);
+        self.voice_fx.reverb_decay = clean_f32(self.voice_fx.reverb_decay, d.voice_fx.reverb_decay, 0.15, 0.85);
     }
 }
 
@@ -1047,7 +1170,7 @@ pub fn built_in_presets() -> Vec<(&'static str, ChainSettings)> {
         noise: NoiseSettings { enabled: true, strength: 1.0, max_reduction_db: 36.0, vad_gate: false, vad_threshold: 0.45, ..Default::default() },
         highpass: HighPassSettings { enabled: true, freq: 85.0, steep: true, ..Default::default() },
         expander: ExpanderSettings { enabled: true, threshold_db: -52.0, ratio: 2.0, attack_ms: 2.0, release_ms: 150.0, range_db: 18.0, hold_ms: 80.0, ..Default::default() },
-        deesser: DeEsserSettings { enabled: true, freq: 6500.0, threshold_db: -28.0, max_reduction_db: 7.0, smart_detect: true, debreath_enabled: false, debreath_amount: 0.45, audition: false },
+        deesser: DeEsserSettings { enabled: true, freq: 6500.0, threshold_db: -28.0, max_reduction_db: 7.0, smart_detect: true, debreath_enabled: false, debreath_amount: 0.45, audition: false, ..Default::default() },
         eq: EqSettings {
             enabled: true,
             warmth_enabled: false,
@@ -1062,6 +1185,7 @@ pub fn built_in_presets() -> Vec<(&'static str, ChainSettings)> {
                 band(BandKind::Peak, 3800.0, 2.0, 1.0),
                 band(BandKind::HighShelf, 10000.0, 1.0, 0.707),
             ],
+            ..Default::default()
         },
         compressor: CompressorSettings { enabled: true, threshold_db: -24.0, ratio: 3.0, attack_ms: 5.0, release_ms: 120.0, knee_db: 6.0, makeup_db: 6.0, ..Default::default() },
         limiter: LimiterSettings { enabled: true, ceiling_db: -1.0, release_ms: 80.0, ..Default::default() },
@@ -1072,7 +1196,7 @@ pub fn built_in_presets() -> Vec<(&'static str, ChainSettings)> {
         noise: NoiseSettings { enabled: true, engine: DenoiserEngine::RnNoise, strength: 1.0, max_reduction_db: 24.0, vad_gate: false, vad_threshold: 0.4, ..Default::default() },
         highpass: HighPassSettings { enabled: true, freq: 70.0, steep: true, deplosive_enabled: true, deplosive_amount: 0.55, ..Default::default() },
         expander: ExpanderSettings { enabled: true, threshold_db: -54.0, ratio: 2.2, attack_ms: 2.0, release_ms: 180.0, range_db: 16.0, hold_ms: 100.0, ..Default::default() },
-        deesser: DeEsserSettings { enabled: true, freq: 6200.0, threshold_db: -26.0, max_reduction_db: 9.0, smart_detect: true, debreath_enabled: true, debreath_amount: 0.50, audition: false },
+        deesser: DeEsserSettings { enabled: true, freq: 6200.0, threshold_db: -26.0, max_reduction_db: 9.0, smart_detect: true, debreath_enabled: true, debreath_amount: 0.50, audition: false, ..Default::default() },
         eq: EqSettings {
             enabled: true,
             warmth_enabled: true,
@@ -1087,6 +1211,7 @@ pub fn built_in_presets() -> Vec<(&'static str, ChainSettings)> {
                 band(BandKind::Peak, 3500.0, 2.5, 1.1),
                 band(BandKind::HighShelf, 10000.0, 2.0, 0.707),
             ],
+            ..Default::default()
         },
         compressor: CompressorSettings { enabled: true, threshold_db: -26.0, ratio: 3.8, attack_ms: 4.0, release_ms: 110.0, knee_db: 8.0, makeup_db: 8.5, sc_hpf_hz: 110.0, leveler_enabled: true, ..Default::default() },
         limiter: LimiterSettings { enabled: true, ceiling_db: -1.0, release_ms: 70.0, ..Default::default() },
@@ -1109,7 +1234,7 @@ pub fn built_in_presets() -> Vec<(&'static str, ChainSettings)> {
         },
         highpass: HighPassSettings { enabled: true, freq: 105.0, steep: true, deplosive_enabled: true, deplosive_amount: 0.55, ..Default::default() },
         expander: ExpanderSettings { enabled: true, threshold_db: -46.0, ratio: 3.0, attack_ms: 1.5, release_ms: 140.0, range_db: 28.0, hold_ms: 80.0, ..Default::default() },
-        deesser: DeEsserSettings { enabled: true, freq: 6800.0, threshold_db: -28.0, max_reduction_db: 8.0, smart_detect: true, debreath_enabled: true, debreath_amount: 0.55, audition: false },
+        deesser: DeEsserSettings { enabled: true, freq: 6800.0, threshold_db: -28.0, max_reduction_db: 8.0, smart_detect: true, debreath_enabled: true, debreath_amount: 0.55, audition: false, ..Default::default() },
         eq: EqSettings {
             enabled: true,
             warmth_enabled: false,
@@ -1124,6 +1249,7 @@ pub fn built_in_presets() -> Vec<(&'static str, ChainSettings)> {
                 band(BandKind::Peak, 3500.0, 2.0, 1.0),
                 band(BandKind::HighShelf, 11000.0, -1.0, 0.707),
             ],
+            ..Default::default()
         },
         compressor: CompressorSettings { enabled: true, threshold_db: -22.0, ratio: 2.8, attack_ms: 6.0, release_ms: 130.0, knee_db: 6.0, makeup_db: 5.0, ..Default::default() },
         limiter: LimiterSettings { enabled: true, ceiling_db: -1.0, release_ms: 80.0, ..Default::default() },
@@ -1149,6 +1275,7 @@ pub fn built_in_presets() -> Vec<(&'static str, ChainSettings)> {
                 band(BandKind::Peak, 4000.0, 0.0, 1.0),
                 band(BandKind::HighShelf, 10000.0, 0.0, 0.707),
             ],
+            ..Default::default()
         },
         compressor: CompressorSettings { enabled: false, ..Default::default() },
         limiter: LimiterSettings { enabled: true, ceiling_db: -0.5, release_ms: 60.0, ..Default::default() },
@@ -1193,6 +1320,7 @@ pub fn built_in_presets() -> Vec<(&'static str, ChainSettings)> {
             debreath_enabled: true,
             debreath_amount: 0.55,
             audition: false,
+            ..Default::default()
         },
         eq: EqSettings {
             enabled: true,
@@ -1208,6 +1336,7 @@ pub fn built_in_presets() -> Vec<(&'static str, ChainSettings)> {
                 band(BandKind::Peak, 3200.0, 1.5, 1.0),
                 band(BandKind::HighShelf, 10500.0, 0.5, 0.707),
             ],
+            ..Default::default()
         },
         compressor: CompressorSettings {
             enabled: true,
@@ -1270,6 +1399,7 @@ pub fn built_in_presets() -> Vec<(&'static str, ChainSettings)> {
             debreath_enabled: true,
             debreath_amount: 0.45,
             audition: false,
+            ..Default::default()
         },
         eq: EqSettings {
             enabled: true,
@@ -1285,6 +1415,7 @@ pub fn built_in_presets() -> Vec<(&'static str, ChainSettings)> {
                 band(BandKind::Peak, 3600.0, 2.5, 1.0),
                 band(BandKind::HighShelf, 10000.0, 1.5, 0.707),
             ],
+            ..Default::default()
         },
         compressor: CompressorSettings {
             enabled: true,
@@ -1301,7 +1432,7 @@ pub fn built_in_presets() -> Vec<(&'static str, ChainSettings)> {
             leveler_enabled: false,
             ..Default::default()
         },
-        limiter: LimiterSettings { enabled: true, ceiling_db: -1.0, release_ms: 70.0, true_peak: true },
+        limiter: LimiterSettings { enabled: true, ceiling_db: -1.0, release_ms: 70.0, true_peak: true, ..Default::default() },
         ..ChainSettings::default()
     };
 
@@ -1349,6 +1480,7 @@ pub fn built_in_presets() -> Vec<(&'static str, ChainSettings)> {
             debreath_enabled: true,
             debreath_amount: 0.50,
             audition: false,
+            ..Default::default()
         },
         eq: EqSettings {
             enabled: true,
@@ -1364,6 +1496,7 @@ pub fn built_in_presets() -> Vec<(&'static str, ChainSettings)> {
                 band(BandKind::Peak, 3400.0, 1.5, 1.0),
                 band(BandKind::HighShelf, 9500.0, -1.5, 0.707),
             ],
+            ..Default::default()
         },
         compressor: CompressorSettings {
             enabled: true,
@@ -1382,8 +1515,9 @@ pub fn built_in_presets() -> Vec<(&'static str, ChainSettings)> {
             leveler_max_boost_db: 14.0,
             leveler_max_cut_db: 12.0,
             leveler_speed: 0.48,
+            ..Default::default()
         },
-        limiter: LimiterSettings { enabled: true, ceiling_db: -1.0, release_ms: 75.0, true_peak: true },
+        limiter: LimiterSettings { enabled: true, ceiling_db: -1.0, release_ms: 75.0, true_peak: true, ..Default::default() },
         ..ChainSettings::default()
     };
 
@@ -1433,6 +1567,7 @@ pub fn built_in_presets() -> Vec<(&'static str, ChainSettings)> {
             debreath_enabled: true,
             debreath_amount: 0.40,
             audition: false,
+            ..Default::default()
         },
         eq: EqSettings {
             enabled: true,
@@ -1448,6 +1583,7 @@ pub fn built_in_presets() -> Vec<(&'static str, ChainSettings)> {
                 band(BandKind::Peak, 3200.0, 2.0, 1.0),
                 band(BandKind::HighShelf, 10000.0, 0.5, 0.707),
             ],
+            ..Default::default()
         },
         compressor: CompressorSettings {
             enabled: true,
@@ -1466,8 +1602,9 @@ pub fn built_in_presets() -> Vec<(&'static str, ChainSettings)> {
             leveler_max_boost_db: 22.0,
             leveler_max_cut_db: 12.0,
             leveler_speed: 0.55,
+            ..Default::default()
         },
-        limiter: LimiterSettings { enabled: true, ceiling_db: -1.0, release_ms: 70.0, true_peak: true },
+        limiter: LimiterSettings { enabled: true, ceiling_db: -1.0, release_ms: 70.0, true_peak: true, ..Default::default() },
         ..ChainSettings::default()
     };
 
@@ -1517,6 +1654,7 @@ pub fn built_in_presets() -> Vec<(&'static str, ChainSettings)> {
             debreath_enabled: false,
             debreath_amount: 0.40,
             audition: false,
+            ..Default::default()
         },
         eq: EqSettings {
             enabled: true,
@@ -1532,6 +1670,7 @@ pub fn built_in_presets() -> Vec<(&'static str, ChainSettings)> {
                 band(BandKind::Peak, 3600.0, 2.0, 1.0),
                 band(BandKind::HighShelf, 10000.0, 0.5, 0.707),
             ],
+            ..Default::default()
         },
         compressor: CompressorSettings {
             enabled: true,
@@ -1544,7 +1683,7 @@ pub fn built_in_presets() -> Vec<(&'static str, ChainSettings)> {
             sc_hpf_hz: 110.0,
             ..Default::default()
         },
-        limiter: LimiterSettings { enabled: true, ceiling_db: -1.0, release_ms: 60.0, true_peak: true },
+        limiter: LimiterSettings { enabled: true, ceiling_db: -1.0, release_ms: 60.0, true_peak: true, ..Default::default() },
         ..ChainSettings::default()
     };
 
@@ -1659,6 +1798,52 @@ impl SecondaryTap {
     }
 }
 
+/// Layout style for the floating In-Game Status OSD viewport.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum OsdStyle {
+    #[default]
+    Pill,
+    VuStrip,
+}
+impl OsdStyle {
+    pub const ALL: [OsdStyle; 2] = [OsdStyle::Pill, OsdStyle::VuStrip];
+    pub fn label(self) -> &'static str {
+        match self {
+            OsdStyle::Pill => "Status Pill",
+            OsdStyle::VuStrip => "Compact VU Strip",
+        }
+    }
+}
+
+/// Optional screen-corner anchor preset for the floating In-Game Status OSD.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum OsdCorner {
+    #[default]
+    Custom,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+impl OsdCorner {
+    pub const ALL: [OsdCorner; 5] = [
+        OsdCorner::Custom,
+        OsdCorner::TopLeft,
+        OsdCorner::TopRight,
+        OsdCorner::BottomLeft,
+        OsdCorner::BottomRight,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            OsdCorner::Custom => "Free / Draggable",
+            OsdCorner::TopLeft => "Top-Left",
+            OsdCorner::TopRight => "Top-Right",
+            OsdCorner::BottomLeft => "Bottom-Left",
+            OsdCorner::BottomRight => "Bottom-Right",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -1709,10 +1894,18 @@ pub struct AppConfig {
     pub sound_cues: bool,
     /// Play a subtle VAD-gated warning chime when speaking while muted
     pub muted_talk_alert: bool,
-    /// Floating in-game Aero status pill (Muted / Hot / PTT / Clipping)
+    /// Floating in-game Aero status pill / VU strip (Muted / Hot / PTT / Clipping + customizable badges)
     pub osd_enabled: bool,
     pub osd_click_through: bool,
     pub osd_pos: Option<[f32; 2]>,
+    pub osd_style: OsdStyle,
+    pub osd_corner: OsdCorner,
+    pub osd_scale: f32,
+    pub osd_opacity: f32,
+    pub osd_show_lufs: bool,
+    pub osd_show_preset: bool,
+    pub osd_show_gr: bool,
+    pub osd_show_app_profile: bool,
     pub tray_notifications: bool,
     pub start_minimized: bool,
     pub minimize_button_to_tray: bool,
@@ -1810,6 +2003,14 @@ impl Default for AppConfig {
             osd_enabled: false,
             osd_click_through: true,
             osd_pos: None,
+            osd_style: OsdStyle::Pill,
+            osd_corner: OsdCorner::Custom,
+            osd_scale: 1.0,
+            osd_opacity: 0.85,
+            osd_show_lufs: false,
+            osd_show_preset: false,
+            osd_show_gr: false,
+            osd_show_app_profile: false,
             tray_notifications: true,
             start_minimized: false,
             minimize_button_to_tray: false,
@@ -2067,6 +2268,8 @@ impl AppConfig {
         self.mic_vol_lock_pct = clean_f32(self.mic_vol_lock_pct, d.mic_vol_lock_pct, 1.0, 100.0);
         self.sidebar_width = clean_f32(self.sidebar_width, d.sidebar_width, 260.0, 440.0);
         self.ui_zoom = clean_f32(self.ui_zoom, d.ui_zoom, 0.80, 1.50);
+        self.osd_scale = clean_f32(self.osd_scale, d.osd_scale, 0.75, 1.60);
+        self.osd_opacity = clean_f32(self.osd_opacity, d.osd_opacity, 0.35, 1.0);
         self.api_port = self.api_port.max(1024);
 
         for opt in [
@@ -2424,6 +2627,8 @@ pub fn decode_shareable_preset(text: &str) -> Result<ChainSettings, String> {
         "limiter",
         "aec",
         "voiceprint",
+        "voice_fx",
+        "loudness_matched_bypass",
         "input_gain_db",
         "output_gain_db",
     ];
@@ -3142,5 +3347,74 @@ mod tests {
         assert!(read_bounded_string(&big, 256).is_ok());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_and_d_settings_defaults_round_trip_and_sanitize() {
+        let mut legacy: AppConfig = serde_json::from_str("{}").expect("legacy {} must parse");
+        legacy.sanitize();
+        assert_eq!(legacy, AppConfig::default());
+        assert!(!legacy.chain.loudness_matched_bypass);
+        assert!(!legacy.chain.noise.deharsh_enabled);
+        assert!(!legacy.chain.eq.sub_bass_enabled);
+        assert!(!legacy.chain.compressor.multiband_enabled);
+        assert!(!legacy.chain.compressor.upward_enabled);
+        assert!(!legacy.chain.limiter.soft_clip_enabled);
+        assert!(!legacy.chain.voice_fx.enabled);
+        assert_eq!(legacy.chain.voice_fx.mode, VoiceFxMode::Off);
+        assert_eq!(legacy.osd_style, OsdStyle::Pill);
+        assert_eq!(legacy.osd_corner, OsdCorner::Custom);
+        assert_eq!(legacy.osd_scale, 1.0);
+        assert_eq!(legacy.osd_opacity, 0.85);
+
+        let mut cfg = AppConfig {
+            osd_style: OsdStyle::VuStrip,
+            osd_corner: OsdCorner::BottomRight,
+            osd_scale: 9.0,
+            osd_opacity: -1.0,
+            osd_show_lufs: true,
+            osd_show_preset: true,
+            osd_show_gr: true,
+            osd_show_app_profile: true,
+            ..Default::default()
+        };
+        cfg.chain.loudness_matched_bypass = true;
+        cfg.chain.noise.deharsh_enabled = true;
+        cfg.chain.noise.deharsh_amount = 5.0;
+        cfg.chain.eq.sub_bass_enabled = true;
+        cfg.chain.eq.sub_bass = -2.0;
+        cfg.chain.compressor.multiband_enabled = true;
+        cfg.chain.compressor.mb_low_hz = 500.0;
+        cfg.chain.compressor.mb_high_hz = 600.0; // too close -> must clamp >= 1200 Hz
+        cfg.chain.compressor.mb_low_trim_db = 20.0;
+        cfg.chain.compressor.upward_enabled = true;
+        cfg.chain.compressor.upward_max_boost_db = 99.0;
+        cfg.chain.limiter.soft_clip_enabled = true;
+        cfg.chain.limiter.soft_clip_drive_db = 99.0;
+        cfg.chain.voice_fx = VoiceFxSettings {
+            enabled: true,
+            mode: VoiceFxMode::Pitch,
+            mix: 2.0,
+            pitch_semitones: -40.0,
+            radio_grit: f32::NAN,
+            reverb_decay: 9.0,
+        };
+        cfg.sanitize();
+        assert_eq!(cfg.osd_scale, 1.60);
+        assert_eq!(cfg.osd_opacity, 0.35);
+        assert_eq!(cfg.chain.noise.deharsh_amount, 1.0);
+        assert_eq!(cfg.chain.eq.sub_bass, 0.0);
+        assert_eq!(cfg.chain.compressor.mb_high_hz, 1200.0);
+        assert_eq!(cfg.chain.compressor.mb_low_trim_db, 6.0);
+        assert_eq!(cfg.chain.compressor.upward_max_boost_db, 16.0);
+        assert_eq!(cfg.chain.limiter.soft_clip_drive_db, 12.0);
+        assert_eq!(cfg.chain.voice_fx.mix, 1.0);
+        assert_eq!(cfg.chain.voice_fx.pitch_semitones, -12.0);
+        assert_eq!(cfg.chain.voice_fx.radio_grit, 0.45);
+        assert_eq!(cfg.chain.voice_fx.reverb_decay, 0.85);
+
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, cfg);
     }
 }

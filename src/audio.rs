@@ -7,7 +7,9 @@
 //!     [Chain, 10 ms blocks] ──┬──► out_ring ──► resample to output rate ──► output device (Pro Audio)
 //!                             └──► monitor_ring ──► resample ──► monitor headphones (Pro Audio)
 
-use crate::dsp::{self, db_to_lin, Chain, DcBlocker, LoudnessMeter, Resampler, BLOCK, DFN3_DELAY, FFT_SIZE, STFT_N};
+use crate::dsp::{
+    self, db_to_lin, Biquad, Chain, DcBlocker, LoudnessMeter, Resampler, BLOCK, DFN3_DELAY, FFT_SIZE, STFT_N,
+};
 use crate::settings::{
     self, AppConfig, ChainSettings, DenoiserEngine, ScreenShareIsolation, SecondaryTap, VoiceprintProfile, EQ_BANDS,
 };
@@ -469,6 +471,7 @@ pub struct Shared {
     pub muted_vad: AtomicF32,
     muted_talk_alert: AtomicBool,
     pub declick_red: AtomicF32,
+    pub deharsh_red: AtomicF32,
     pub deplosive_red: AtomicF32,
     pub expander_red: AtomicF32,
     pub expander_in: AtomicF32,
@@ -479,7 +482,11 @@ pub struct Shared {
     pub compressor_red: AtomicF32,
     pub compressor_in: AtomicF32,
     pub leveler_db: AtomicF32,
+    pub upward_boost: AtomicF32,
+    pub mb_gr: [AtomicF32; 3],
+    pub soft_clip_red: AtomicF32,
     pub limiter_red: AtomicF32,
+    pub bypass_match_db: AtomicF32,
     #[allow(dead_code)]
     pub voiceprint_match: AtomicF32,
     #[allow(dead_code)]
@@ -563,6 +570,7 @@ impl Shared {
             muted_vad: AtomicF32::default(),
             muted_talk_alert: AtomicBool::new(false),
             declick_red: AtomicF32::default(),
+            deharsh_red: AtomicF32::default(),
             deplosive_red: AtomicF32::default(),
             expander_red: AtomicF32::default(),
             expander_in: AtomicF32::default(),
@@ -572,7 +580,11 @@ impl Shared {
             compressor_red: AtomicF32::default(),
             compressor_in: AtomicF32::default(),
             leveler_db: AtomicF32::default(),
+            upward_boost: AtomicF32::default(),
+            mb_gr: std::array::from_fn(|_| AtomicF32::default()),
+            soft_clip_red: AtomicF32::default(),
             limiter_red: AtomicF32::default(),
+            bypass_match_db: AtomicF32::default(),
             voiceprint_match: AtomicF32::default(),
             voiceprint_red_db: AtomicF32::default(),
             underruns: AtomicU64::new(0),
@@ -1840,6 +1852,86 @@ pub fn is_auditioning(rec_mode: RecMode, s: &ChainSettings) -> bool {
             && ((s.deesser.enabled && s.deesser.audition) || (s.eq.enabled && s.eq.solo.is_some())))
 }
 
+const CALIB_PREROLL_BLOCKS: usize = 20; // 200 ms @ 48 kHz pre-roll for first-syllable plosive/onset capture
+
+/// Vocal-band (150–3500 Hz) speech-onset trigger with 200 ms pre-roll ring for Auto-Calibrate.
+/// Rejects sub-100 Hz desk thumps and brief <30 ms mouse/key clicks while capturing full word onsets.
+struct CalibVoiceTrigger {
+    hp1: Biquad,
+    hp2: Biquad,
+    lp: Biquad,
+    preroll: Box<[[f32; BLOCK]; CALIB_PREROLL_BLOCKS]>,
+    pos: usize,
+    filled: usize,
+    streak: u8,
+    in_voice: bool,
+}
+impl Default for CalibVoiceTrigger {
+    fn default() -> Self {
+        let mut hp1 = Biquad::default();
+        hp1.highpass(150.0, 0.541_196_1);
+        let mut hp2 = Biquad::default();
+        hp2.highpass(150.0, 1.306_563);
+        let mut lp = Biquad::default();
+        lp.lowpass(3500.0, std::f32::consts::FRAC_1_SQRT_2);
+        Self {
+            hp1,
+            hp2,
+            lp,
+            preroll: Box::new([[0.0; BLOCK]; CALIB_PREROLL_BLOCKS]),
+            pos: 0,
+            filled: 0,
+            streak: 0,
+            in_voice: false,
+        }
+    }
+}
+impl CalibVoiceTrigger {
+    fn reset(&mut self) {
+        self.hp1.reset_state();
+        self.hp2.reset_state();
+        self.lp.reset_state();
+        self.pos = 0;
+        self.filled = 0;
+        self.streak = 0;
+        self.in_voice = false;
+    }
+    fn vocal_rms(&mut self, block: &[f32; BLOCK]) -> f32 {
+        let mut sq = 0.0f64;
+        for &x in block {
+            let y = self.lp.process(self.hp2.process(self.hp1.process(x))) as f64;
+            sq += y * y;
+        }
+        (sq / BLOCK as f64).sqrt() as f32
+    }
+    fn push_preroll(&mut self, block: &[f32; BLOCK]) {
+        self.preroll[self.pos] = *block;
+        self.pos = (self.pos + 1) % CALIB_PREROLL_BLOCKS;
+        self.filled = (self.filled + 1).min(CALIB_PREROLL_BLOCKS);
+    }
+    fn flush_preroll(&mut self, dst: &mut Vec<f32>, max_samples: usize) {
+        if self.filled == 0 {
+            return;
+        }
+        let start = if self.filled < CALIB_PREROLL_BLOCKS {
+            0
+        } else {
+            self.pos
+        };
+        for i in 0..self.filled {
+            let rem = max_samples.saturating_sub(dst.len());
+            if rem == 0 {
+                break;
+            }
+            let idx = (start + i) % CALIB_PREROLL_BLOCKS;
+            let take = rem.min(BLOCK);
+            dst.extend_from_slice(&self.preroll[idx][..take]);
+        }
+        self.pos = 0;
+        self.filled = 0;
+    }
+}
+
 /// Dedicated real-time DSP worker thread: drains `raw_ring`, resamples to 48 kHz,
 /// runs the full filter chain (including DeepFilterNet3 / RNNoise), and feeds output & monitor rings.
 struct Processor {
@@ -1859,6 +1951,7 @@ struct Processor {
     was_live_muted_for_audition: bool,
     dsp_load_smooth: f32,
     calib_clip_det: ClipDetector,
+    calib_trig: CalibVoiceTrigger,
     muted_talk: MutedTalkTracker,
     aec_ref_buf: [f32; BLOCK],
     light_buf: [f32; BLOCK],
@@ -2009,6 +2102,9 @@ impl Processor {
 
         // Smart Auto-Calibrate 48 kHz raw pre-gain capture (zero-cost single atomic check when idle)
         if !is_looping {
+            if calib_mode != CalibCapMode::Voice && self.calib_trig.in_voice {
+                self.calib_trig.reset();
+            }
             match calib_mode {
                 CalibCapMode::Idle => {}
                 CalibCapMode::Quiet => {
@@ -2033,13 +2129,41 @@ impl Processor {
                     }
                 }
                 CalibCapMode::Voice => {
+                    if !self.calib_trig.in_voice {
+                        self.calib_trig.reset();
+                        self.calib_trig.in_voice = true;
+                    }
                     let thresh = sh.calib_voice_thresh_lin.load();
-                    let above = in_rms >= thresh;
-                    if above {
-                        sh.calib_voice_started.store(true, Ordering::Release);
+                    let vocal_rms = self.calib_trig.vocal_rms(block);
+                    let mut started = sh.calib_voice_started.load(Ordering::Acquire);
+                    let above = if started {
+                        vocal_rms >= thresh * 0.85
+                    } else {
+                        vocal_rms >= thresh
+                    };
+                    if !started {
+                        if above {
+                            self.calib_trig.streak = self.calib_trig.streak.saturating_add(1);
+                            if self.calib_trig.streak >= 3 {
+                                // 30 ms of sustained 150–3500 Hz speech: trigger and prepend 200 ms pre-roll
+                                // so the very first word's plosive & consonant onset are preserved intact.
+                                sh.calib_voice_started.store(true, Ordering::Release);
+                                sh.calib_voice_tail.store(18, Ordering::Relaxed);
+                                if let Ok(mut buf) = sh.calib_voice_buf.try_lock() {
+                                    self.calib_trig.flush_preroll(&mut buf, CALIB_VOICE_MAX_SAMPLES);
+                                }
+                                started = true;
+                            } else {
+                                self.calib_trig.push_preroll(block);
+                            }
+                        } else {
+                            self.calib_trig.streak = 0;
+                            self.calib_trig.push_preroll(block);
+                        }
+                    } else if above {
                         sh.calib_voice_tail.store(18, Ordering::Relaxed); // 180 ms syllable tail
                     }
-                    if sh.calib_voice_started.load(Ordering::Acquire) {
+                    if started {
                         if calib_clips > 0 {
                             sh.calib_clipped_samples.fetch_add(calib_clips, Ordering::Relaxed);
                         }
@@ -2069,6 +2193,7 @@ impl Processor {
                                     )
                                     .is_ok()
                             {
+                                self.calib_trig.reset();
                                 sh.calib_voice_ready.store(true, Ordering::Release);
                             }
                         }
@@ -2162,6 +2287,7 @@ impl Processor {
         sh.output_rms.fetch_max(out_rms);
         sh.vad.fetch_max(m.vad);
         sh.declick_red.fetch_max(-m.declick_db);
+        sh.deharsh_red.fetch_max(m.deharsh_db);
         sh.deplosive_red.fetch_max(-m.deplosive_db);
         sh.expander_red.fetch_max(-m.expander_db);
         sh.expander_in.fetch_max(db_to_lin(m.expander_in_db));
@@ -2173,7 +2299,13 @@ impl Processor {
         sh.compressor_red.fetch_max(-m.compressor_db);
         sh.compressor_in.fetch_max(db_to_lin(m.compressor_in_db));
         sh.leveler_db.store(m.leveler_db);
+        sh.upward_boost.fetch_max(m.upward_boost_db);
+        for i in 0..3 {
+            sh.mb_gr[i].fetch_max(m.mb_gr_db[i]);
+        }
+        sh.soft_clip_red.fetch_max(m.soft_clip_db);
         sh.limiter_red.fetch_max(-m.limiter_db);
+        sh.bypass_match_db.store(m.bypass_match_db);
         sh.aec_erle_db.store(m.aec_erle_db);
         sh.voiceprint_match.store(m.voiceprint_match);
         sh.voiceprint_red_db.store(m.voiceprint_red_db);
@@ -2854,6 +2986,7 @@ pub fn start(shared: Arc<Shared>, cfg: &AppConfig) -> Result<Engine, String> {
         was_live_muted_for_audition: false,
         dsp_load_smooth: 0.0,
         calib_clip_det: ClipDetector::default(),
+        calib_trig: CalibVoiceTrigger::default(),
         muted_talk: MutedTalkTracker::default(),
         aec_ref_buf: [0.0; BLOCK],
         light_buf: [0.0; BLOCK],
@@ -3936,6 +4069,7 @@ mod tests {
             was_live_muted_for_audition: false,
             dsp_load_smooth: 0.0,
             calib_clip_det: ClipDetector::default(),
+            calib_trig: CalibVoiceTrigger::default(),
             muted_talk: MutedTalkTracker::default(),
             aec_ref_buf: [0.0; BLOCK],
             light_buf: [0.0; BLOCK],
@@ -4012,6 +4146,7 @@ mod tests {
             was_live_muted_for_audition: false,
             dsp_load_smooth: 0.0,
             calib_clip_det: ClipDetector::default(),
+            calib_trig: CalibVoiceTrigger::default(),
             muted_talk: MutedTalkTracker::default(),
             aec_ref_buf: [0.0; BLOCK],
             light_buf: [0.0; BLOCK],
@@ -4040,6 +4175,75 @@ mod tests {
         assert!(mon_pk > 0.05, "Monitor should receive audition signal, got peak {mon_pk}");
         assert!(main_pk < 1e-6, "Main live output must be silent during monitor-only audition, got {main_pk}");
         assert!(sec_pk < 1e-6, "Secondary live output must be silent during monitor-only audition, got {sec_pk}");
+    }
+
+    #[test]
+    fn calib_voice_trigger_preroll_and_click_rejection() {
+        let cfg = AppConfig::default();
+        let sh = Shared::new(&cfg);
+        let mut proc = Processor {
+            shared: sh.clone(),
+            raw_ring: Arc::new(Ring::new(4096)),
+            raw_scratch: vec![0.0; 4096],
+            to_internal: Resampler::new(INTERNAL_RATE, INTERNAL_RATE),
+            dc_blocker: DcBlocker::default(),
+            pending: Vec::new(),
+            chain: Chain::new(cfg.chain),
+            loudness: LoudnessMeter::default(),
+            last_settings: cfg.chain,
+            seen_version: sh.version.load(Ordering::Acquire),
+            seen_prof_ver: sh.noise_profile_ver.load(Ordering::Acquire),
+            seen_vp_ver: sh.voiceprint_ver.load(Ordering::Acquire),
+            last_raw_override: false,
+            was_live_muted_for_audition: false,
+            dsp_load_smooth: 0.0,
+            calib_clip_det: ClipDetector::default(),
+            calib_trig: CalibVoiceTrigger::default(),
+            muted_talk: MutedTalkTracker::default(),
+            aec_ref_buf: [0.0; BLOCK],
+            light_buf: [0.0; BLOCK],
+            ring: Arc::new(Ring::new(INTERNAL_RATE as usize)),
+        };
+
+        sh.start_calib_voice(db_to_lin(-35.0));
+
+        // 1. Single 10 ms loud click + 5 blocks of sub-50 Hz desk thump must NOT trigger voice capture
+        let mut click = [0.0f32; BLOCK];
+        click[100] = 0.8;
+        click[101] = -0.8;
+        proc.process_block(&mut click);
+        assert!(!sh.calib_voice_status().0, "single 10 ms click falsely triggered voice calibration");
+
+        for b in 0..6 {
+            let mut thump = [0.0f32; BLOCK];
+            for (i, x) in thump.iter_mut().enumerate() {
+                let t = (b * BLOCK + i) as f32 / INTERNAL_RATE as f32;
+                *x = 0.12 * (std::f32::consts::TAU * 40.0 * t).sin();
+            }
+            proc.process_block(&mut thump);
+        }
+        assert!(!sh.calib_voice_status().0, "40 Hz desk thump falsely triggered voice calibration");
+
+        // 2. Push a distinct quiet pre-roll marker block, then 40 ms (4 blocks) of 400 Hz speech ->
+        //    must trigger on block 3 AND preserve the pre-roll marker at the start of calib_voice_buf!
+        let mut marker = [0.0005f32; BLOCK];
+        proc.process_block(&mut marker);
+        for b in 0..5 {
+            let mut speech = [0.0f32; BLOCK];
+            for (i, x) in speech.iter_mut().enumerate() {
+                let t = (b * BLOCK + i) as f32 / INTERNAL_RATE as f32;
+                *x = 0.15 * (std::f32::consts::TAU * 400.0 * t).sin();
+            }
+            proc.process_block(&mut speech);
+        }
+        assert!(sh.calib_voice_status().0, "sustained 400 Hz speech should trigger voice calibration");
+        let (captured, _) = sh.take_calib_voice_if_ready(true).expect("voice buffer");
+        // Pre-roll + 5 speech blocks should contain far more than just the post-trigger blocks
+        assert!(
+            captured.len() >= BLOCK * 10,
+            "expected pre-roll blocks prepended to voice capture, got {} samples",
+            captured.len()
+        );
     }
 
     #[test]

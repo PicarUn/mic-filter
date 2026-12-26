@@ -463,6 +463,27 @@ mod imp {
         }
     }
 
+    /// Primary monitor desktop work area (`[left, top, right, bottom]` in physical/logical px,
+    /// excluding the Windows taskbar) for snapping corner-anchored OSD overlays cleanly.
+    pub fn primary_work_area() -> [f32; 4] {
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SystemParametersInfoW, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA,
+        };
+        unsafe {
+            let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            if SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut rc as *mut RECT).cast(), 0) != 0
+                && rc.right > rc.left
+                && rc.bottom > rc.top
+            {
+                return [rc.left as f32, rc.top as f32, rc.right as f32, rc.bottom as f32];
+            }
+            let w = GetSystemMetrics(SM_CXSCREEN).max(1024) as f32;
+            let h = GetSystemMetrics(SM_CYSCREEN).max(768) as f32;
+            [0.0, 0.0, w, h]
+        }
+    }
+
     const TRAY_CLASS_NAME: &str = "MicFilterTrayWndClass";
     const INSTANCE_MUTEX_NAME: &str = "Local\\MicFilter_SingleInstance_Mutex";
 
@@ -5669,6 +5690,9 @@ mod imp {
     pub fn is_window_pos_visible(x: f32, y: f32, _w: f32, _h: f32) -> bool {
         x.is_finite() && y.is_finite() && x > -4000.0 && x < 7000.0 && y > -4000.0 && y < 4000.0
     }
+    pub fn primary_work_area() -> [f32; 4] {
+        [0.0, 0.0, 1920.0, 1040.0]
+    }
     pub struct SingleInstanceGuard;
     pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
         Some(SingleInstanceGuard)
@@ -5788,7 +5812,8 @@ pub use imp::{
     fix_endpoint_volume, get_endpoint_volume_info, get_start_with_windows, get_windows_ducking_disabled,
     get_windows_theme_and_accent, heal_start_with_windows_path, is_main_window_visible, is_window_pos_visible,
     open_classic_sound_panel, open_folder, open_url, open_windows_sound_settings, poll_hotkey_capture,
-    release_single_instance, reset_hotkey_capture, send_cli_to_running_instance, set_start_with_windows,
+    primary_work_area, release_single_instance, reset_hotkey_capture, send_cli_to_running_instance,
+    set_start_with_windows,
     set_window_click_through, set_windows_ducking_disabled, show_error_dialog, wait_for_pid_exit, AudioThreadGuard, MicVolumeWorker,
     SystemBridge, WasapiCaptureInfo, WasapiFormatInfo, WasapiInputStream, WasapiLoopbackInfo, WasapiLoopbackStream,
     WasapiOutputStream, WasapiRenderMode, WinEvent,
